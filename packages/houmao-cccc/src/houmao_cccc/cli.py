@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Sequence
-from importlib.metadata import version
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from collections.abc import Sequence
+from importlib.metadata import version
+from pathlib import Path
 from typing import Any, NoReturn, cast
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
-from pydantic import JsonValue, ValidationError
 from houmao.gateway.access import validate_gateway_base_url
 from houmao.gateway.client import (
     GatewayClient,
@@ -24,8 +23,10 @@ from houmao.gateway.client import (
     managed_self_agent_id,
     managed_self_gateway_client,
 )
+from houmao.gateway.plugins.recovery import recovery_fields, safe_recovery_detail
+from pydantic import JsonValue, ValidationError
 
-from houmao_cccc.client import MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, ProviderError, _SAFE_CODES
+from houmao_cccc.client import _SAFE_CODES, MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, ProviderError
 from houmao_cccc.configuration import (
     MAIL_MAX_BYTES,
     MAIL_MAX_LIMIT,
@@ -34,13 +35,10 @@ from houmao_cccc.configuration import (
     valid_group_assertion,
 )
 from houmao_cccc.direct import invoke_direct, load_direct_profile
-from houmao_cccc.models import JSON_OBJECT, QUEUE_TOKEN_MAX_LENGTH
+from houmao_cccc.direct_handles import DirectHandles
+from houmao_cccc.models import INSTANCE_PATTERN, JSON_OBJECT, MESSAGE_HANDLE, QUEUE_TOKEN_MAX_LENGTH
 
-
-_INSTANCE_PATTERN = r"[a-z][a-z0-9-]{0,62}"
-_PLUGIN_ROUTE = re.compile(rf"^/v1/plugins/{_INSTANCE_PATTERN}(?:/|$)")
-_MESSAGE_HANDLE = re.compile(rf"msg_(?P<instance>{_INSTANCE_PATTERN})\.[A-Za-z0-9_-]{{1,128}}")
-_INBOX_RECEIPT = re.compile(rf"ack_(?P<instance>{_INSTANCE_PATTERN})\.[A-Za-z0-9_.~-]+")
+_PLUGIN_ROUTE = re.compile(rf"^/v1/plugins/{INSTANCE_PATTERN}(?:/|$)")
 _OPTION_NAME = re.compile(r"--?[A-Za-z][A-Za-z0-9-]{0,63}")
 _INBOX_MAX_BYTES = 1048576
 _GATEWAY_URL_GUIDANCE = (
@@ -53,11 +51,11 @@ _DIRECT_GROUP_GUIDANCE = "Select a --direct-profile for the intended Group."
 _INBOX_GUIDE = """\
   houmao-cccc chat inbox
   houmao-cccc chat details --handle "$HANDLE"
-  houmao-cccc chat ack --receipt "$RECEIPT"
+  houmao-cccc chat ack --handle "$HANDLE"
   houmao-cccc chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Reviewed.'
 
   Select a handle from the inbox, or event.handle from your send result.
-  Use the receipt from the final detail page to acknowledge an inbox message.
+  Mark one inbox message as read using its handle. Reading or replying leaves it unread.
   Use a fresh reply ID for each new reply and reuse it to retry that reply.
 """
 _COMMON_COMMANDS = (
@@ -68,6 +66,8 @@ Gateway commands (verified managed self):
   houmao-cccc chat send --to "$ACTOR_ID" --operation-id "$SEND_ID" --text 'Please review this.'
   houmao-cccc chat history --limit 20
   houmao-cccc chat deliveries --handle "$HANDLE"
+  houmao-cccc chat deliveries --handle "$HANDLE" --recipient "$PEER"
+  houmao-cccc chat mark-processed --handle "$HANDLE"
 """
     + _INBOX_GUIDE
     + """
@@ -81,11 +81,11 @@ Gateway commands (verified managed self):
 Direct commands (explicit Actor profile):
   houmao-cccc --direct-profile "$PROFILE" members --group "$GROUP_ID"
   houmao-cccc --direct-profile "$PROFILE" chat pull
-  houmao-cccc --direct-profile "$PROFILE" chat ack --receipt "$RECEIPT"
-  houmao-cccc --direct-profile "$PROFILE" chat reply --event-ref "$EVENT_REF" --operation-id "$REPLY_ID" --text 'Reviewed.'
+  houmao-cccc --direct-profile "$PROFILE" chat ack --handle "$HANDLE"
+  houmao-cccc --direct-profile "$PROFILE" chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Reviewed.'
   houmao-cccc --direct-profile "$PROFILE" chat deliveries --event-id "$EVENT_ID"
 
-  Use the event_ref from direct chat pull to reply. For deliveries use the
+  Use the item handle from direct chat pull to acknowledge it or reply. For deliveries use the
   native event ID from chat history or a send result. Unmanaged direct
   callers must also set --agent-id before the command.
 """
@@ -120,7 +120,8 @@ class _ArgumentParser(argparse.ArgumentParser):
     ) -> NoReturn:
         """Emit only a fixed message and a safe option identifier."""
 
-        detail = {"error_code": code, "guidance": guidance or f"Run {self.prog} --help."}
+        detail = recovery_fields(code, False)
+        detail["guidance"] = guidance or f"Run {self.prog} --help."
         if option is not None and _OPTION_NAME.fullmatch(option):
             detail["option"] = option
         self.exit(2, json.dumps(detail) + "\n")
@@ -166,7 +167,7 @@ class _InstalledVersion(argparse.Action):
 
 
 class _SingleTarget(argparse.Action):
-    """Require one occurrence of a receipt selector."""
+    """Require one occurrence of a message selector."""
 
     def __call__(
         self,
@@ -290,14 +291,12 @@ def _parser() -> _ArgumentParser:
     send.add_argument("--mode", choices=("send", "request_reply"), default="send")
     reply = chat.add_parser(
         "reply",
-        description="Reply using a handle from the gateway inbox or an event reference from direct pull. "
+        description="Reply using a handle from the gateway inbox or direct pull. "
         "Reuse the same operation ID when retrying the same reply.",
     )
     _mutation_arguments(reply)
     _text_arguments(reply)
-    target = reply.add_mutually_exclusive_group(required=True)
-    target.add_argument("--handle", help="Short gateway message handle")
-    target.add_argument("--event-ref", help="Actor-scoped CCCC reference from a direct pull")
+    reply.add_argument("--handle", action=_SingleTarget, required=True, help="Short message handle")
     retry = chat.add_parser("retry")
     retry.add_argument("--binding-id", help="Current CCCC binding in gateway mode")
     _target_arguments(retry)
@@ -327,6 +326,11 @@ def _parser() -> _ArgumentParser:
     details.add_argument("--handle", required=True)
     details.add_argument("--max-bytes", type=int, help="Response byte budget")
     details.add_argument("--cursor", help="Continuation from the preceding body page")
+    trace = chat.add_parser(
+        "trace", description="Inspect restricted signed evidence for one managed message."
+    )
+    trace.add_argument("--handle", required=True)
+    trace.add_argument("--cursor", help="Continuation from the preceding trace page")
     deliveries = chat.add_parser(
         "deliveries",
         description="List delivery attempts for one event, newest first by creation. "
@@ -345,16 +349,22 @@ def _parser() -> _ArgumentParser:
     deliveries.add_argument(
         "--limit", type=int, default=50, help="Return up to this many newest attempts (1 to 100)."
     )
-    pull = chat.add_parser("pull", help="Claim one direct pull batch")
+    deliveries.add_argument("--recipient", help="Gateway mode: inspect this addressed Actor")
+    deliveries.add_argument("--cursor", help="Gateway mode: continue the recipient page")
+    processed = chat.add_parser(
+        "mark-processed", help="Privately report handling a message through the managed gateway"
+    )
+    processed.add_argument("--handle", action=_SingleTarget, required=True)
+    pull = chat.add_parser(
+        "pull", help="Pull a bounded list of independently selectable chat items"
+    )
     pull.add_argument("--limit", type=int)
     pull.add_argument("--max-bytes", type=int)
     ack = chat.add_parser(
         "ack",
-        description="Acknowledge one gateway inbox message or an exact batch from direct pull.",
+        description="Mark one addressed message as read using its inbox or direct pull handle.",
     )
-    ack.add_argument(
-        "--receipt", required=True, help="Receipt from the final detail page or direct pull"
-    )
+    ack.add_argument("--handle", action=_SingleTarget, required=True, help="Short message handle")
     _mail_arguments(commands)
     return parser
 
@@ -466,13 +476,7 @@ def _inbox_request(
     """Build a scoped inbox request or an explicit direct acknowledgment."""
 
     if action == "ack":
-        receipt = cast(str, arguments.receipt)
-        if not 1 <= len(receipt) <= QUEUE_TOKEN_MAX_LENGTH:
-            raise _CliInputError(
-                "invalid_receipt",
-                "Use the exact receipt from the final detail page or direct pull.",
-            )
-        return "POST", "/chat/ack", {"receipt": receipt}
+        return "POST", "/chat/ack", {"handle": arguments.handle}
     if direct:
         raise _CliInputError(
             "gateway_inbox_requires_gateway",
@@ -537,6 +541,17 @@ def _request(
         return "POST", "/chat/pull", selected
     if action in {"inbox", "details", "ack"}:
         return _inbox_request(action, arguments, direct=direct)
+    if action == "trace":
+        if direct:
+            raise _CliInputError("managed_gateway_required", "Select the owning gateway.")
+        trace_params: dict[str, JsonValue] = {}
+        if arguments.cursor is not None:
+            if not 1 <= len(arguments.cursor) <= 8192:
+                raise _CliInputError(
+                    "invalid_cursor", "Use the exact cursor from the previous page."
+                )
+            trace_params["cursor"] = arguments.cursor
+        return "GET", "/messages/" + quote(arguments.handle, safe="") + "/trace", trace_params
     if action == "deliveries":
         params = _delivery_target(arguments, direct)
         if not 1 <= arguments.limit <= 100:
@@ -544,7 +559,20 @@ def _request(
                 "invalid_delivery_limit", "Use --limit with an integer from 1 to 100."
             )
         params["limit"] = arguments.limit
+        if arguments.recipient is not None or arguments.cursor is not None:
+            if direct:
+                raise _CliInputError(
+                    "invalid_delivery_target", "Recipient progress uses the gateway."
+                )
+            if arguments.recipient is not None:
+                params["recipient"] = arguments.recipient
+            if arguments.cursor is not None:
+                params["cursor"] = arguments.cursor
         return "GET", "/chat/deliveries", params
+    if action == "mark-processed":
+        if direct:
+            raise _CliInputError("gateway_inbox_requires_gateway", "Use the managed gateway.")
+        return "POST", "/chat/processed", {"handle": arguments.handle}
     if action == "history":
         params = {
             key: value
@@ -588,16 +616,18 @@ def _request(
                 body["connection_token"] = arguments.connection_token
             body.update(to=arguments.to, mode=arguments.mode)
         else:
-            name = "event_ref" if direct else "handle"
-            target = getattr(arguments, name)
-            if not target:
-                raise ValueError("Select a reply target for the chosen connection")
-            body[name] = target
+            body["handle"] = arguments.handle
     return "POST", "/chat/" + action, body
 
 
 def _failure_detail(
-    raw: dict[str, JsonValue], status: int, operation_id: JsonValue = None, *, direct: bool = False
+    raw: dict[str, JsonValue],
+    status: int,
+    operation_id: JsonValue = None,
+    *,
+    direct: bool = False,
+    chat: bool = False,
+    mutation: bool = False,
 ) -> dict[str, JsonValue]:
     """Preserve allowlisted uncertainty metadata without echoing error bodies."""
 
@@ -683,6 +713,22 @@ def _failure_detail(
             result["read_ref"] = read_ref
     if isinstance(operation_id, str):
         result["operation_id"] = operation_id
+    if chat:
+        selected = safe_recovery_detail(detail)
+        if selected is not None:
+            # Preserve the same sanitized recovery classification as the gateway.
+            result.update(selected)
+        elif isinstance(code := result.get("error_code"), str):
+            outcome = result.get("dispatch_outcome")
+            if outcome is None:
+                outcome = "unknown" if mutation and (status >= 500 or status == 408) else "not_sent"
+            result.update(
+                recovery_fields(
+                    code,
+                    result.get("retryable") is True,
+                    outcome if isinstance(outcome, str) else "not_sent",
+                )
+            )
     return result
 
 
@@ -705,11 +751,26 @@ def run(
             if arguments.signer_binding is not None or arguments.instance is not None:
                 raise ValueError("Direct mode uses only its selected Actor profile")
             _, route, body = _request(arguments, direct=True)
-            configuration, token = _direct_profile(arguments)
+            configuration, token, handles = _direct_profile(arguments)
             result = asyncio.run(
-                invoke_direct(configuration, token, route, body, transport=provider_transport)
+                invoke_direct(
+                    configuration,
+                    token,
+                    route,
+                    body,
+                    handles=handles,
+                    transport=provider_transport,
+                )
             )
-            print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+            if route == "/chat/pull":
+                sys.stdout.buffer.write(
+                    json.dumps(
+                        result, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+            else:
+                print(json.dumps(result, ensure_ascii=True, allow_nan=False))
             return 0
         if arguments.agent_id is not None:
             raise ValueError("--agent-id selects a direct profile owner")
@@ -736,7 +797,7 @@ def run(
                 discovered_token = None
             else:
                 if not 200 <= status < 300:
-                    failure = _failure_detail(members, status, body.get("operation_id"))
+                    failure = _failure_detail(members, status, body.get("operation_id"), chat=True)
                     failure["dispatch_outcome"] = "not_sent"
                     print(json.dumps(failure))
                     return 1
@@ -758,13 +819,15 @@ def run(
         status, raw = request(method, route, body)
         if not 200 <= status < 300:
             failure = _failure_detail(
-                raw, status, body.get("operation_id", getattr(arguments, "operation_id", None))
+                raw,
+                status,
+                body.get("operation_id", getattr(arguments, "operation_id", None)),
+                chat=arguments.command == "chat",
+                mutation=method == "POST",
             )
             if method == "POST":
                 if isinstance(body.get("expected_binding_id"), str):
                     failure["expected_binding_id"] = body["expected_binding_id"]
-                if isinstance(supplied_token, str):
-                    failure["connection_token"] = supplied_token
                 if (status >= 500 or status == 408) and "dispatch_outcome" not in failure:
                     failure["dispatch_outcome"] = "unknown"
             if arguments.command == "mail" and arguments.action == "read":
@@ -787,7 +850,12 @@ def run(
             print(json.dumps(result, ensure_ascii=True, allow_nan=False))
         return 0
     except _CliInputError as exc:
-        print(json.dumps({"error_code": exc.m_error_code, "message": str(exc)}), file=sys.stderr)
+        detail = (
+            recovery_fields(exc.m_error_code, False)
+            if arguments.command == "chat"
+            else {"error_code": exc.m_error_code}
+        )
+        print(json.dumps({**detail, "message": str(exc)}), file=sys.stderr)
         return 1
     except ProviderError as exc:
         failure = _failure_detail(
@@ -795,6 +863,7 @@ def run(
             exc.status_code,
             body.get("operation_id", getattr(arguments, "operation_id", None)),
             direct=arguments.direct_profile is not None,
+            chat=arguments.command == "chat",
         )
         failure["error_code"] = exc.code
         if arguments.command == "mail" and (
@@ -809,14 +878,14 @@ def run(
             "retryable": True,
             "dispatch_outcome": "unknown" if request_started and method == "POST" else "not_sent",
         }
+        if arguments.command == "chat":
+            outcome = "unknown" if request_started and method == "POST" else "not_sent"
+            connection_failure.update(recovery_fields("gateway_unavailable", True, outcome))
         operation_id = body.get("operation_id", getattr(arguments, "operation_id", None))
         if isinstance(operation_id, str):
             connection_failure["operation_id"] = operation_id
         if method == "POST" and isinstance(body.get("expected_binding_id"), str):
             connection_failure["expected_binding_id"] = body["expected_binding_id"]
-        supplied_token = getattr(arguments, "connection_token", None)
-        if request_started and method == "POST" and isinstance(supplied_token, str):
-            connection_failure["connection_token"] = supplied_token
         if arguments.command == "mail" and arguments.action == "read" and body:
             connection_failure["expected_binding_id"] = body["expected_binding_id"]
             connection_failure["outcome"] = "unknown"
@@ -834,14 +903,14 @@ def run(
                 invalid["operation_id"] = body["operation_id"]
             if isinstance(body.get("expected_binding_id"), str):
                 invalid["expected_binding_id"] = body["expected_binding_id"]
-            supplied_token = getattr(arguments, "connection_token", None)
-            if isinstance(supplied_token, str):
-                invalid["connection_token"] = supplied_token
             if arguments.command == "mail" and arguments.action == "read":
                 invalid["expected_binding_id"] = body["expected_binding_id"]
                 invalid["outcome"] = "unknown"
         if request_started and arguments.command == "mail" and arguments.action == "reads":
             invalid.update(operation_id=arguments.operation_id, outcome="unknown")
+        if arguments.command == "chat":
+            outcome = "unknown" if request_started and method == "POST" else "not_sent"
+            invalid.update(recovery_fields(str(invalid["error_code"]), False, outcome))
         print(json.dumps(invalid), file=sys.stderr)
         return 1
 
@@ -850,26 +919,12 @@ def _plugin_instance(arguments: argparse.Namespace) -> str:
     """Route scoped targets to their issuing instance on the selected gateway."""
 
     explicit = cast(str | None, arguments.instance)
-    if explicit is not None and not re.fullmatch(_INSTANCE_PATTERN, explicit):
+    if explicit is not None and not re.fullmatch(INSTANCE_PATTERN, explicit):
         raise ValueError("Invalid plugin instance")
     handle = cast(str | None, getattr(arguments, "handle", None))
     if handle is None:
-        receipt = cast(str | None, getattr(arguments, "receipt", None))
-        if receipt is None:
-            return explicit or "cccc"
-        match = _INBOX_RECEIPT.fullmatch(receipt)
-        if match is None:
-            raise _CliInputError(
-                "invalid_receipt", "Use the exact receipt from the final detail page."
-            )
-        selected = match.group("instance")
-        if explicit is not None and explicit != selected:
-            raise _CliInputError(
-                "receipt_instance_mismatch",
-                "Use the receipt with its own CCCC plugin instance.",
-            )
-        return selected
-    match = _MESSAGE_HANDLE.fullmatch(handle)
+        return explicit or "cccc"
+    match = MESSAGE_HANDLE.fullmatch(handle)
     if match is None:
         raise _CliInputError("invalid_message_handle", "Use the exact message handle.")
     selected = match.group("instance")
@@ -880,7 +935,7 @@ def _plugin_instance(arguments: argparse.Namespace) -> str:
     return selected
 
 
-def _direct_profile(arguments: argparse.Namespace) -> tuple[CcccConfiguration, str]:
+def _direct_profile(arguments: argparse.Namespace) -> tuple[CcccConfiguration, str, DirectHandles]:
     """Select a local owner and validate the explicitly named profile before CCCC access."""
 
     owner = cast(str | None, arguments.agent_id)
@@ -901,9 +956,11 @@ def _direct_profile(arguments: argparse.Namespace) -> tuple[CcccConfiguration, s
             "direct_owner_required", "Supply the selected profile's owner with --agent-id."
         )
     try:
-        return load_direct_profile(
-            Path.cwd() / arguments.direct_profile, agent_id=owner, timeout_seconds=arguments.timeout
+        source = Path.cwd() / arguments.direct_profile
+        configuration, token = load_direct_profile(
+            source, agent_id=owner, timeout_seconds=arguments.timeout
         )
+        return configuration, token, DirectHandles(source, owner)
     except ValueError:
         raise _CliInputError(
             "invalid_direct_profile", "Select a valid owner-bound private CCCC profile."

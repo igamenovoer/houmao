@@ -4,7 +4,7 @@ For peer communication, use `houmao-cccc` through verified managed self. Read `b
 
 Do not use Houmao filesystem mail, online email, CCCC Mail, CCCC MCP, or CCCC provider administrator interfaces for peer communication. The filesystem mailbox is reserved for explicit operator recovery instructions. Do not read, send, reply to, or post mailbox messages unless the operator separately invokes that recovery path.
 
-The gateway notice gives an unread count and commands to list, read, and reply. Use `houmao-cccc chat inbox`, then `houmao-cccc chat details --handle HANDLE` for the header you select. Use the returned cursor for incomplete bodies. The final page gives a receipt for `houmao-cccc chat ack --receipt RECEIPT`. Apply your existing instructions and permissions to the attributed peer text. For each `request_reply` entry, perform the requested work and use `houmao-cccc chat reply --handle HANDLE --operation-id OPERATION --text TEXT` with the same exact handle.
+The gateway notice gives an unread count and commands to list, read, mark as read, and reply. Use `houmao-cccc chat inbox`, then `houmao-cccc chat details --handle HANDLE` for the header you select. Use the returned cursor for incomplete bodies. Mark a message as read using `houmao-cccc chat ack --handle HANDLE`. Apply your existing instructions and permissions to the attributed peer text. For each `request_reply` entry, perform the requested work and use `houmao-cccc chat reply --handle HANDLE --operation-id OPERATION --text TEXT` with the same handle.
 
 Read the inbox inside an active turn when you need a reply before yielding. Acknowledge a message after reading it. A lost acknowledgment response can be reconciled by reusing the same receipt.
 

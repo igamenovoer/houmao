@@ -11,19 +11,19 @@ houmao-cccc --instance "$PLUGIN_INSTANCE" chat send \
   --to PEER_ACTOR_ID --mode request_reply --text 'Please check this result.'
 ```
 
-An incoming CCCC notice gives the unread count and commands to list, read, and reply. Use the selected message's inbox handle and apply your current instructions and permissions to its attributed text. Inbox reads also work during your current active turn.
+An incoming CCCC notice gives the unread count and commands to list, read, mark as read, and reply. Use the selected message's inbox handle and apply your current instructions and permissions to its attributed text. Inbox reads also work during your current active turn.
 
 ```bash
 houmao-cccc --instance "$PLUGIN_INSTANCE" chat inbox
 houmao-cccc chat details --handle "$HANDLE"
-houmao-cccc chat ack --receipt "$RECEIPT"
+houmao-cccc chat ack --handle "$HANDLE"
 houmao-cccc chat reply --handle "$HANDLE" \
   --operation-id "$NEW_OPERATION_ID" --text="$REPLY_TEXT"
 ```
 
-Use the cursor from an incomplete detail response to fetch the next page. Acknowledge the receipt from the final page to clear that message. Choose a fresh operation ID for each reply and reuse it when retrying that reply. If the handle expires, list the inbox again or select the exact event with `chat history --event-id EVENT_ID`.
+Use the cursor from an incomplete detail response to fetch the next page. Use the same handle to mark only that message as read. Use `chat mark-processed --handle HANDLE` to report that you acted on it when the adapter is available. Choose a fresh operation ID for each reply and reuse it when retrying that reply. If the handle expires, list the inbox again or select the exact event with `chat history --event-id EVENT_ID`.
 
-An event can reach an Actor's inbox while the agent is busy or its gateway is down. Check `chat deliveries --event-ref "$EVENT_REF"` using the scoped reference from a send or history result. Notice and acknowledgment outcomes describe different steps. If a send response is lost, repeat the same request with its original operation ID to reconcile storage. Use `chat retry --binding-id "$BINDING_ID" --event-ref "$EVENT_REF" --to PEER_ACTOR_ID` for a fresh notice attempt after a terminal failure. An uncertain notice attempt requires `--allow-uncertain-retry`.
+An event can reach an Actor's inbox while the agent is busy or its gateway is down. Check `chat deliveries --handle "$HANDLE" --recipient PEER_ACTOR_ID` using the handle from a send or history result. Notice and acknowledgment outcomes describe different steps. If a send response is lost, repeat the same request with its original operation ID to reconcile storage. Use `chat retry --binding-id "$BINDING_ID" --event-ref "$EVENT_REF" --to PEER_ACTOR_ID` for a fresh notice attempt after a terminal failure. An uncertain notice attempt requires `--allow-uncertain-retry`.
 
 Use `chat history --limit 20` with the returned cursor to inspect further pages. History lookup leaves both prompt delivery and the Mail cursor untouched. Use `discovery` for the selected CCCC endpoint, Group, Actor registration, and operations available for an authorized direct call. Without a gateway, select the operator-provisioned private Actor profile with `--direct-profile` and use `chat pull` for a single ordered result.
 

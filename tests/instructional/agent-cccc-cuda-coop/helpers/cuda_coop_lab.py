@@ -27,6 +27,7 @@ from pathlib import Path
 from statistics import geometric_mean
 from threading import Event
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -606,6 +607,54 @@ def command_show_manifest(args: argparse.Namespace) -> int:
     return 0
 
 
+def progress_configuration(
+    args: argparse.Namespace, private_root: Path
+) -> tuple[str, Path, Path] | None:
+    """Validate an optional owner-private progress adapter selection before provisioning."""
+
+    endpoint, selected, socket = (
+        args.progress_endpoint,
+        args.progress_config,
+        args.progress_daemon_socket,
+    )
+    if endpoint is None and selected is None and socket is None:
+        return None
+    if endpoint is None or selected is None or socket is None:
+        raise LabError("Select the progress endpoint, private config path, and daemon socket.")
+    private_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    metadata = private_root.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_mode & 0o077
+    ):
+        raise LabError("Progress adapter configuration requires an owner-private root.")
+    selected = selected.expanduser().absolute()
+    if (
+        selected == private_root
+        or not selected.is_relative_to(private_root)
+        or selected.resolve() != selected
+        or selected.exists()
+        or os.path.lexists(selected.with_name(selected.name + ".state"))
+    ):
+        raise LabError("Select a fresh progress config path inside the external private root.")
+    socket = socket.expanduser()
+    if not socket.is_absolute():
+        raise LabError("Select an absolute local CCCC daemon socket.")
+    sock = socket.lstat()
+    if not stat.S_ISSOCK(sock.st_mode) or sock.st_uid != os.geteuid():
+        raise LabError("Select the run-owned local CCCC daemon socket.")
+    try:
+        from houmao_cccc.configuration import normalize_endpoint
+
+        endpoint = normalize_endpoint(endpoint)
+    except (ImportError, ValueError):
+        raise LabError(
+            "Select a credential-free URL with a matching CCCC CLI installation."
+        ) from None
+    return endpoint, selected, socket
+
+
 def command_configure(args: argparse.Namespace) -> int:
     """Provision one 4-actor CCCC Group, seed the CUDA workspace, and attach gateways."""
     manifest = load_manifest(args.manifest, args.problem)
@@ -644,6 +693,8 @@ def command_configure(args: argparse.Namespace) -> int:
     private_parent = args.private_root.expanduser().resolve()
     if private_parent.is_relative_to(REPO_ROOT):
         raise LabError("CCCC_PRIVATE_ROOT must be outside the checkout")
+    progress = progress_configuration(args, private_parent)
+    progress_registrations: list[dict[str, str]] = []
     tag = "cuda-coop-" + secrets.token_hex(6)
     private_run = private_parent / tag
     if private_run.exists():
@@ -672,6 +723,7 @@ def command_configure(args: argparse.Namespace) -> int:
         "grants": {},
         "bindings": {},
         "gateways": {},
+        "verify_trace_after_reattach": args.verify_trace_after_reattach,
         "plugin_configs": {},
         "private_run": str(private_run),
         "evidence_root": str(args.evidence_root.resolve()),
@@ -731,6 +783,26 @@ def command_configure(args: argparse.Namespace) -> int:
                 if provision.returncode != 0:
                     raise LabError(f"CCCC grant export failed for peer {peer}")
                 grant = json.loads(provision.stdout)
+                plugin_config = {
+                    "endpoint": meta["endpoint"],
+                    "group_id": group_id,
+                    "actor_id": actor_id,
+                    "actor_generation": grant["actor_generation"],
+                }
+                if progress is not None:
+                    token = secrets.token_urlsafe(32)
+                    document = read_json(credential, label="private CCCC credential")
+                    document["progress_token"] = token
+                    write_json(credential, document)
+                    plugin_config["progress_endpoint"] = progress[0]
+                    progress_registrations.append(
+                        {
+                            "group_id": group_id,
+                            "actor_id": actor_id,
+                            "generation": grant["actor_generation"],
+                            "token": token,
+                        }
+                    )
                 meta["grants"][peer] = {
                     "grant_id": grant["grant_id"],
                     "credential_file": str(credential),
@@ -748,12 +820,7 @@ def command_configure(args: argparse.Namespace) -> int:
                                 "cccc": {
                                     "implementation": "cccc",
                                     "credential_ref": {"file": str(credential)},
-                                    "config": {
-                                        "endpoint": meta["endpoint"],
-                                        "group_id": group_id,
-                                        "actor_id": actor_id,
-                                        "actor_generation": grant["actor_generation"],
-                                    },
+                                    "config": plugin_config,
                                 }
                             }
                         },
@@ -824,6 +891,16 @@ def command_configure(args: argparse.Namespace) -> int:
                     "team_submission": "team/solution.cu",
                     "cuda_arch": gpu_info["arch"],
                     "protocol": "Use CCCC chat for team discussion",
+                },
+            )
+        if progress is not None:
+            _, config_file, socket = progress
+            write_json(
+                config_file,
+                {
+                    "daemon_socket": str(socket),
+                    "state_dir": str(config_file.with_name(config_file.name + ".state")),
+                    "registrations": progress_registrations,
                 },
             )
         meta["status"] = "configured"
@@ -1201,8 +1278,14 @@ def capture_peer(
     return result
 
 
-def watch_peer(meta: dict[str, Any], peer: str, directory: Path, stop: Event) -> None:
-    """Sample public receiver state without consuming messages or holding up the clock."""
+def watch_peer(
+    meta: dict[str, Any],
+    peer: str,
+    directory: Path,
+    stop: Event,
+    prior_events: frozenset[str],
+) -> None:
+    """Sample receiver state and the newest Send without consuming messages."""
     with (directory / f"{peer}-observations.jsonl").open("x", encoding="utf-8") as stream:
         while not stop.is_set():
             sample: dict[str, Any] = {"started_ns": time.time_ns()}
@@ -1227,6 +1310,30 @@ def watch_peer(meta: dict[str, Any], peer: str, directory: Path, stop: Event) ->
                     sample[key] = response
                 except (LabError, ValueError) as exc:
                     sample[key] = {"error": str(exc)}
+            try:
+                scope = "/v1/plugins/cccc/chat"
+                history = gateway_get(meta, peer, f"{scope}/history?limit=12")
+                sent = next(
+                    (
+                        event
+                        for event in history["messages"]
+                        if event.get("by") == meta["actors"][peer]
+                        and event.get("data", {}).get("message_mode") in {"send", "request_reply"}
+                        and event.get("event_id") not in prior_events
+                        and isinstance(event.get("handle"), str)
+                    ),
+                    None,
+                )
+                if sent is not None:
+                    target = urlencode({"handle": sent["handle"], "limit": 30})
+                    status = gateway_get(meta, peer, f"{scope}/deliveries?{target}")
+                    sample["sender_progress"] = {
+                        "event_id": sent["event_id"],
+                        "observed_ns": time.time_ns(),
+                        "progress": status.get("progress"),
+                    }
+            except (KeyError, LabError, ValueError) as exc:
+                sample["sender_progress"] = {"error": str(exc)}
             try:
                 sample["journals"] = journal_offsets(Path(meta["runs"][peer]), before_kickoff=True)
             except (LabError, OSError) as exc:
@@ -1273,8 +1380,8 @@ def introduction_prompt(meta: dict[str, Any], peer: str) -> str:
         "for each listed message. Use one shell call per detail or acknowledgment so the "
         "JSON tool result can be verified. For every 'Hello, I am ...', use sender from the "
         f"detail result as SENDER, then send this exact peer acknowledgment once:\n{ack}\n\n"
-        "Acknowledge each retrieved greeting or ACK using houmao-cccc chat ack --receipt RECEIPT "
-        "with its detail receipt. An ACK needs no text reply. Drain the listed setup messages "
+        "Mark each retrieved greeting or ACK as read with houmao-cccc chat ack --handle HANDLE. "
+        "An ACK needs no text reply. Drain the listed setup messages "
         "and finish the turn. Your CUDA assignment comes later."
     )
 
@@ -1487,7 +1594,17 @@ def command_window(args: argparse.Namespace) -> int:
     )
     stop = Event()
     with ThreadPoolExecutor(max_workers=len(_PEERS) * 3) as pool:
-        watchers = [pool.submit(watch_peer, meta, peer, directory, stop) for peer in _PEERS]
+        watchers = [
+            pool.submit(
+                watch_peer,
+                meta,
+                peer,
+                directory,
+                stop,
+                frozenset(event["event_id"] for event in history[peer]),
+            )
+            for peer in _PEERS
+        ]
         try:
             start = time.monotonic()
             start_ns = time.time_ns()
@@ -1530,12 +1647,160 @@ def command_window(args: argparse.Namespace) -> int:
     return 0
 
 
+def select_trace_send(
+    messages: list[dict[str, Any]], actor_id: str, release: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Choose one original Send by this actor during the timed task."""
+
+    for message in messages:
+        data = message.get("data")
+        if (
+            message.get("by") != actor_id
+            or message.get("kind") != "chat.message"
+            or not isinstance(data, dict)
+            or data.get("message_mode") not in {"send", "request_reply"}
+            or data.get("reply_to") is not None
+            or not isinstance(message.get("ts"), str)
+        ):
+            continue
+        try:
+            timestamp = datetime.fromisoformat(message["ts"])
+            if timestamp.tzinfo is None:
+                continue
+            sent_at = int(timestamp.timestamp() * 1_000_000_000)
+        except (OverflowError, ValueError):
+            continue
+        if release["start_ns"] <= sent_at <= release["cutoff_ns"]:
+            return message
+    return None
+
+
+def verify_trace_after_reattach(
+    run_meta: Path, meta: dict[str, Any], peer: str, message: dict[str, Any]
+) -> dict[str, Any]:
+    """Renew one run-owned gateway and return only safe verification evidence."""
+
+    event_id = message["event_id"]
+    result: dict[str, Any] = {"peer": peer, "event_id": event_id, "status": "blocked"}
+    stage = "establish native body and gateway selection"
+    try:
+        from houmao.agents.realm_controller.gateway_access_runtime import (
+            owner_gateway_client_binding,
+        )
+        from houmao.agents.realm_controller.gateway_client import GatewayClient
+        from houmao.gateway.plugins import (
+            PLUGIN_ATTESTATION_NAMESPACE,
+            verify_plugin_attestation,
+        )
+
+        run_dir, agent_id = peer_run(meta, peer)
+        config = Path(meta["plugin_configs"][peer])
+        if config != run_dir / "cccc-plugins.json":
+            raise LabError("Trace verification must use the run-owned gateway configuration")
+        before = body_snapshot(run_dir)
+        durable_binding = meta["bindings"][peer]["binding_id"]
+        command = ["agents", "single", "--agent-id", agent_id, "gateway"]
+        endpoint = run_env(run_dir)
+        stage = "detach the selected gateway"
+        manager_json(endpoint, [*command, "detach"], timeout=60)
+        stage = "reattach the selected gateway with the retained plugin configuration"
+        attached = manager_json(
+            endpoint,
+            [*command, "attach", "--background", "--plugins-config", str(config)],
+            timeout=120,
+        )
+        stage = "restore live gateway coordinates in the run metadata"
+        meta["gateways"][peer] = update_gateway_run(run_dir, attached)
+        write_json(run_meta, meta)
+        result["gateway_reattached"] = True
+        stage = "verify unchanged native body and CCCC Actor binding"
+        current = wait_binding(meta, peer)
+        if current["binding_id"] != durable_binding:
+            raise LabError("Reattached gateway changed the CCCC Actor binding")
+        assert_same_body(before, body_snapshot(run_dir))
+        meta["bindings"][peer] = current
+        write_json(run_meta, meta)
+        result["native_body_preserved"] = True
+        stage = "select verified managed-self authority for the reattached gateway"
+        signer, incarnation = owner_gateway_client_binding(
+            Path(before["manifest_path"]),
+            port=attached["gateway_port"],
+            private=True,
+            prefer_self=True,
+        )
+        if signer is None:
+            raise LabError("Reattached gateway has no managed-self signer")
+        client = GatewayClient(binding=signer, target_incarnation=incarnation, timeout_seconds=20)
+        stage = "resolve the retained native event to a fresh message handle"
+        history = client.request_plugin_json(
+            "GET", "/v1/plugins/cccc/chat/history?" + urlencode({"event_id": event_id})
+        )
+        exact = history["messages"]
+        if len(exact) != 1 or exact[0]["event_id"] != event_id:
+            raise LabError("Exact lookup did not return the original event")
+        stage = "inspect the retained trace with signed gateway authority"
+        trace = client.request_plugin_json(
+            "GET", f"/v1/plugins/cccc/messages/{exact[0]['handle']}/trace"
+        )
+        if trace["event_id"] != event_id:
+            raise LabError("Trace returned evidence for another event")
+        stage = "verify the detached signature and native event correlation"
+        records = [
+            record
+            for record in trace["records"]
+            if record.get("state") == "verified"
+            and record.get("metadata", {}).get("operation") == "send"
+        ]
+        if len(records) != 1:
+            raise LabError("Trace did not return one verified logical Send")
+        record = records[0]
+        signed = record["metadata"]
+        public = record["verification_key"]
+        canonical = json.dumps(
+            signed, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+        ).encode("ascii")
+        digest = hashlib.sha256(message["data"]["text"].encode("utf-8")).hexdigest()
+        if (
+            record["namespace"] != PLUGIN_ATTESTATION_NAMESPACE
+            or signed["event_id"] != event_id
+            or signed["binding_id"] != durable_binding
+            or signed["group_id"] != meta["group_id"]
+            or signed["actor_id"] != meta["actors"][peer]
+            or signed["actor_generation"] != meta["grants"][peer]["actor_generation"]
+            or signed["content_sha256"] != digest
+            or signed["signer_key_id"] != public["key_id"]
+            or not verify_plugin_attestation(public["public_key"], canonical, record["signature"])
+        ):
+            raise LabError("Trace signature or event correlation did not verify")
+        result.update(
+            status="verified",
+            operation="send",
+            caller_kind=signed["caller"]["kind"],
+            signer_fingerprint=public["key_id"],
+        )
+    except (
+        ImportError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ):
+        # Error bodies can contain submitted values. Retain only the blocked step.
+        result["reason"] = stage
+    return result
+
+
 def command_collect(args: argparse.Namespace) -> int:
     """Collect scoped CCCC events, handoff attempts and bounded native journal excerpts."""
     meta = load_meta(args.run_meta)
     directory = Path(meta["evidence_root"]) / "window"
     baseline = read_json(directory / "baseline.json", label="baseline")
     cutoff = read_json(directory / "cutoff.json", label="cutoff")
+    verify_trace = meta.get("verify_trace_after_reattach") is True
+    release = read_json(directory / "release.json", label="release") if verify_trace else {}
+    trace_candidate: tuple[str, dict[str, Any]] | None = None
     errors: list[str] = []
     for peer in _PEERS:
         folder = directory / "communication" / peer
@@ -1575,6 +1840,10 @@ def command_collect(args: argparse.Namespace) -> int:
             write_json(
                 folder / "history.json", {"observed_ns": time.time_ns(), "messages": messages}
             )
+            if verify_trace and trace_candidate is None:
+                candidate = select_trace_send(messages, meta["actors"][peer], release)
+                if candidate is not None:
+                    trace_candidate = (peer, candidate)
             for msg in messages:
                 if msg.get("by") != meta["actors"][peer]:
                     continue
@@ -1594,8 +1863,17 @@ def command_collect(args: argparse.Namespace) -> int:
                     errors.append(f"{peer} {msg['event_id']} deliveries: {exc}")
         except (LabError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             errors.append(f"{peer} history: {exc}")
-    write_json(directory / "collection.json", {"errors": errors})
-    print(json.dumps({"window": str(directory), "errors": errors}))
+    summary: dict[str, Any] = {"errors": errors}
+    if verify_trace:
+        checked = (
+            verify_trace_after_reattach(args.run_meta, meta, *trace_candidate)
+            if trace_candidate is not None
+            else {"status": "blocked", "reason": "no original timed Send available in history"}
+        )
+        write_json(directory / "trace-after-reattach.json", checked)
+        summary["trace_after_reattach"] = checked
+    write_json(directory / "collection.json", summary)
+    print(json.dumps({"window": str(directory), **summary}))
     return int(bool(errors))
 
 
@@ -1824,10 +2102,18 @@ def build_parser() -> argparse.ArgumentParser:
     configure.add_argument("--problem")
     configure.add_argument("--endpoint", required=True)
     configure.add_argument("--private-root", type=Path, required=True)
+    configure.add_argument("--progress-endpoint", help="Explicit Houmao progress adapter URL")
+    configure.add_argument("--progress-config", type=Path, help="Fresh private adapter config path")
+    configure.add_argument("--progress-daemon-socket", type=Path, help="Local CCCC daemon socket")
     configure.add_argument("--service-runtime", type=Path)
     configure.add_argument("--provider-binary", type=Path)
     configure.add_argument("--run-meta", type=Path, required=True)
     configure.add_argument("--evidence-root", type=Path, required=True)
+    configure.add_argument(
+        "--verify-trace-after-reattach",
+        action="store_true",
+        help="Allow collect to reattach one run-owned gateway and verify a retained Send trace",
+    )
     configure.set_defaults(handler=command_configure)
 
     doctor = commands.add_parser("doctor")

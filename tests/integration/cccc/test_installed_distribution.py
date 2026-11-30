@@ -85,6 +85,7 @@ def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> Non
             "validated_broad_listener",
             "open_and_key_required_controls",
             "verified_private_callers",
+            "signed_message_trace",
             "signed_deferred_mail",
             "busy_chat_waits",
             "live_push_asap",

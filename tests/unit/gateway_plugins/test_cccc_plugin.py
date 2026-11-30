@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 import importlib
 import json
 from pathlib import Path
@@ -16,11 +17,20 @@ from fastapi import FastAPI
 import httpx
 from pydantic import ValidationError
 import pytest
+from starlette.requests import Request
 
+from houmao.gateway.access_models import GatewayOwner, GatewayTarget
+from houmao.gateway.authorization_models import (
+    AuthorizationActor,
+    AuthorizationDecision,
+    Permission,
+)
 from houmao.gateway.plugins import (
+    PLUGIN_ATTESTATION_NAMESPACE,
     PluginDispatchError,
     PluginDispatchResult,
     PluginOwner,
+    verify_plugin_attestation,
 )
 
 
@@ -55,6 +65,9 @@ class Service:
         self.m_failures: dict[str, Exception] = {}
         self.m_clients: list[Client] = []
         self.m_history: dict[str, Any] = {"messages": [], "has_more": False}
+        self.m_stored_events: dict[str, dict[str, Any]] = {}
+        self.m_chat_operations: dict[tuple[str, str], dict[str, Any]] = {}
+        self.m_lose_chat_response: bool = False
         self.m_block_send: asyncio.Event | None = None
         self.m_send_started: asyncio.Event = asyncio.Event()
         self.m_binding: dict[str, Any] = {
@@ -195,6 +208,8 @@ class Client:
         if operation in {"lease.renew", "lease.release"}:
             return {"ok": True}
         if operation == "chat.history":
+            if stored := service.m_stored_events.get(arguments.get("event_id")):
+                return {"messages": [stored], "has_more": False}
             return service.m_history
         if operation == "members":
             return {
@@ -213,11 +228,41 @@ class Client:
             service.m_send_started.set()
             if service.m_block_send is not None:
                 await service.m_block_send.wait()
-            return {"stored": True, "event": event("outgoing"), "deliveries": []}
+            key = (operation, arguments["operation_id"])
+            if previous := service.m_chat_operations.get(key):
+                return {"stored": True, "event": previous, "deliveries": [], "duplicate": True}
+            outgoing = event("outgoing")
+            outgoing["by"] = "a1"
+            outgoing["data"]["text"] = arguments["text"]
+            if operation == "chat.reply":
+                outgoing["data"]["reply_to"] = arguments["event_id"]
+            service.m_stored_events[outgoing["id"]] = outgoing
+            service.m_chat_operations[key] = outgoing
+            if service.m_lose_chat_response:
+                service.m_lose_chat_response = False
+                from houmao_cccc.client import ProviderError
+
+                raise ProviderError("provider_unavailable", 503, True, outcome="unknown")
+            return {"stored": True, "event": outgoing, "deliveries": []}
         if operation == "chat.deliveries":
+            identifier = arguments["event_id"]
+            original = service.m_stored_events.get(identifier) or next(
+                (item for item in service.m_history["messages"] if item["id"] == identifier),
+                None,
+            )
+            records = []
+            if original is not None:
+                for actor_id in original["data"]["to"]:
+                    records.append(
+                        {
+                            "state": "uncertain",
+                            "actor_id": actor_id,
+                            "actor_generation": "gen1" if actor_id == "a1" else "gen2",
+                        }
+                    )
             return {
-                "event_id": arguments["event_id"],
-                "deliveries": [{"state": "uncertain", "actor_id": "a2"}],
+                "event_id": identifier,
+                "deliveries": records,
                 "has_more": False,
             }
         if operation == "chat.retry":
@@ -293,6 +338,24 @@ def event(identifier: str) -> dict[str, Any]:
         "ts": "2026-01-01T00:00:00Z",
         "data": {"text": "Synthetic text", "to": ["a1"], "message_mode": "send"},
     }
+
+
+def admitted(permissions: tuple[Permission, ...]) -> AuthorizationDecision:
+    """Supply a pre-admitted open request in a plugin-only test gateway."""
+
+    return AuthorizationDecision(
+        actor=AuthorizationActor(kind="anonymous"),
+        target=GatewayTarget(
+            owner=GatewayOwner(agent_id="owner1", context_id="context1"),
+            incarnation="runtime1",
+        ),
+        listener_id="listener1",
+        permissions=permissions,
+        basis="open",
+        policy_id="policy",
+        policy_revision=0,
+        open_epoch=0,
+    )
 
 
 def offer(**overrides: Any) -> dict[str, Any]:
@@ -383,6 +446,22 @@ async def harness(
     )
     plugin = implementation.CcccPlugin.from_config(context, config)
     app = FastAPI()
+
+    @app.middleware("http")
+    async def admit_test_caller(request: Request, call_next: Any) -> Any:
+        """Supply a gateway-style decision for this standalone plugin router."""
+
+        action = (
+            "plugin.cccc.messages.trace.read"
+            if request.url.path.endswith("/trace")
+            and request.headers.get("x-test-chat-only") is None
+            else "plugin.cccc.chat.send"
+        )
+        request.state.gateway_grant = admitted(
+            permissions=(Permission(action=action, resource="plugin:team:binding1"),)
+        )
+        return await call_next(request)
+
     app.include_router(plugin.router, prefix="/v1/plugins/team")
     async with plugin.lifespan():
         async with httpx.AsyncClient(
@@ -450,10 +529,13 @@ def test_status_members_and_capabilities_are_safe(
         """Read actual routes while observing the scripted provider."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            before = len(h.service.m_calls)
-            binding = await h.http.get("/v1/plugins/team/binding")
-            capabilities = await h.http.get("/v1/plugins/team/capabilities")
-            assert len(h.service.m_calls) == before
+            # The background lease can renew while either foreground route runs.
+            foreground = AsyncMock(side_effect=AssertionError("Snapshot called the provider"))
+            with monkeypatch.context() as snapshot:
+                snapshot.setattr(h.plugin, "_call", foreground)
+                binding = await h.http.get("/v1/plugins/team/binding")
+                capabilities = await h.http.get("/v1/plugins/team/capabilities")
+            foreground.assert_not_awaited()
             assert binding.json()["agent_id"] == "owner1"
             assert "token" not in binding.text
             assert "mail.read" not in capabilities.json()["operations"]
@@ -664,6 +746,191 @@ def test_send_and_reply_preserve_actor_and_native_references(
     asyncio.run(exercise())
 
 
+def test_message_trace_verifies_only_with_its_own_permission(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep detached evidence private and verify an attestation after key rotation."""
+
+    async def exercise() -> None:
+        """Send, reply, and inspect the exact child and parent across rotation."""
+
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            historical = h.plugin._mint_handle("old-event")
+            old = await h.http.get(f"/v1/plugins/team/messages/{historical}/trace")
+            assert old.json()["state"] == "historical_evidence_unavailable"
+            reply = await h.http.post(
+                "/v1/plugins/team/chat/reply",
+                json={"handle": historical, "operation_id": "reply-op", "text": "Private note"},
+            )
+            assert reply.status_code == 200
+            assert "signature" not in reply.json()["event"]
+            child = reply.json()["event"]["handle"]
+            route = f"/v1/plugins/team/messages/{child}/trace"
+            denied = await h.http.get(route, headers={"x-test-chat-only": "1"})
+            assert denied.status_code == 403 and "signature" not in denied.text
+            replacement_key = h.plugin._trace_store().rotate()
+            result = await h.http.get(route)
+            assert result.status_code == 200 and "Private note" not in result.text
+            evidence = result.json()["records"][0]
+            assert evidence["state"] == "verified"
+            assert evidence["namespace"] == PLUGIN_ATTESTATION_NAMESPACE
+            metadata = evidence["metadata"]
+            assert metadata["caller"]["kind"] == "anonymous"
+            assert metadata["caller"]["basis"] == "open"
+            assert metadata["operation"] == "reply" and metadata["operation_id"] == "reply-op"
+            assert metadata["parent_event_id"] == "old-event"
+            assert metadata["event_id"] == reply.json()["event"]["id"]
+            assert metadata["actor_generation"] == "gen1"
+            assert metadata["content_sha256"] == sha256(b"Private note").hexdigest()
+            key = evidence["verification_key"]
+            assert key["key_id"] != replacement_key and key["retired_at"] is not None
+            canonical = json.dumps(
+                metadata, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+            ).encode("ascii")
+            assert verify_plugin_attestation(key["public_key"], canonical, evidence["signature"])
+            assert not verify_plugin_attestation(
+                key["public_key"], canonical + b" ", evidence["signature"]
+            )
+
+    asyncio.run(exercise())
+
+
+def test_failed_trace_finalization_reconciles_without_resending(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Recover a committed outcome after an interrupted signing step."""
+
+    async def exercise() -> None:
+        """Retry the same operation and observe read-only provider calls."""
+
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            payload = {
+                "connection_token": h.plugin.m_connection_token,
+                "operation_id": "send-recovery",
+                "to": ["a2"],
+                "text": "Synthetic trace recovery",
+            }
+            route = "/v1/plugins/team/chat/send"
+            trace_type = type(h.plugin._trace_store())
+            with monkeypatch.context() as broken:
+                broken.setattr(
+                    trace_type,
+                    "_sign_pending",
+                    Mock(side_effect=implementation.ProviderError("message_trace_unavailable")),
+                )
+                failed = await h.http.post(route, json=payload)
+                assert failed.status_code == 503
+                assert failed.json()["detail"]["dispatch_outcome"] == "unknown"
+                handle = h.plugin._mint_handle("outgoing")
+                pending = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
+                assert pending.json()["records"] == [{"state": "pending", "operation": "send"}]
+            recovered = await h.http.post(route, json=payload)
+            assert recovered.status_code == 200
+            assert recovered.json()["duplicate"] is True
+            operations = [operation for operation, _ in h.service.m_calls]
+            assert operations.count("chat.send") == 1
+            assert "chat.history" in operations
+            assert "chat.deliveries" in operations
+            handle = recovered.json()["event"]["handle"]
+            evidence = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
+            assert [row["state"] for row in evidence.json()["records"]] == ["verified"]
+
+    asyncio.run(exercise())
+
+
+def test_trace_cursors_cannot_select_evidence_for_a_second_event(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Page through distinct signed observations only within the selected message."""
+
+    async def exercise() -> None:
+        """Record two independently signed observations and continue one event page."""
+
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            for identifier in ("queued-evidence", "presented-evidence"):
+                intent = h.plugin._trace_begin(
+                    None,
+                    "progress",
+                    identifier,
+                    event_id="event1",
+                    evidence_kind="harness_observed",
+                )
+                h.plugin._trace_finish(intent, "event1", {"evidence_id": identifier})
+            first_handle = h.plugin._mint_handle("event1")
+            second_handle = h.plugin._mint_handle("event2")
+            route = "/v1/plugins/team/messages"
+            first = await h.http.get(f"{route}/{first_handle}/trace", params={"limit": 1})
+            assert first.status_code == 200
+            document = first.json()
+            assert document["records"][0]["metadata"]["operation_id"] == "queued-evidence"
+            cursor = document["next_cursor"]
+            second = await h.http.get(f"{route}/{first_handle}/trace", params={"cursor": cursor})
+            assert second.json()["records"][0]["metadata"]["operation_id"] == "presented-evidence"
+            assert second.json()["next_cursor"] is None
+            foreign = await h.http.get(f"{route}/{second_handle}/trace", params={"cursor": cursor})
+            assert foreign.status_code == 422 and "signature" not in foreign.text
+
+    asyncio.run(exercise())
+
+
+def test_trace_signing_must_be_available_before_a_chat_operation(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A signing initialization failure leaves the native operation unsent."""
+
+    async def exercise() -> None:
+        """Use an unsafe state directory and exercise the actual chat route."""
+
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            path = tmp_path / "message-trace"
+            path.mkdir()
+            path.chmod(0o755)
+            result = await h.http.post(
+                "/v1/plugins/team/chat/send",
+                json={
+                    "connection_token": h.plugin.m_connection_token,
+                    "operation_id": "send-fails-closed",
+                    "to": ["a2"],
+                    "text": "Synthetic failure",
+                },
+            )
+            assert result.status_code == 503
+            assert result.json()["detail"]["dispatch_outcome"] == "not_sent"
+            assert all(operation != "chat.send" for operation, _ in h.service.m_calls)
+
+    asyncio.run(exercise())
+
+
+def test_trace_recovers_a_lost_provider_result_via_native_idempotency(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Resolve an unconfirmed transport outcome using the retained native operation ID."""
+
+    async def exercise() -> None:
+        """Lose the first committed result and use the same operation for recovery."""
+
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            h.service.m_lose_chat_response = True
+            payload = {
+                "connection_token": h.plugin.m_connection_token,
+                "operation_id": "send-reconcile",
+                "to": ["a2"],
+                "text": "Synthetic lost response recovery",
+            }
+            route = "/v1/plugins/team/chat/send"
+            failed = await h.http.post(route, json=payload)
+            assert failed.status_code == 503 and len(h.service.m_chat_operations) == 1
+            assert failed.json()["detail"]["dispatch_outcome"] == "unknown"
+            recovered = await h.http.post(route, json=payload)
+            assert recovered.status_code == 200 and recovered.json()["duplicate"] is True
+            assert len(h.service.m_chat_operations) == 1
+            handle = recovered.json()["event"]["handle"]
+            evidence = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
+            assert [row["state"] for row in evidence.json()["records"]] == ["verified"]
+
+    asyncio.run(exercise())
+
+
 def test_stale_binding_and_foreign_reference_fail_before_provider(
     implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -686,7 +953,7 @@ def test_stale_binding_and_foreign_reference_fail_before_provider(
                 "/v1/plugins/team/chat/reply",
                 json={
                     "operation_id": "reply1",
-                    "handle": "foreign",
+                    "handle": "msg_other.foreign",
                     "text": "Synthetic",
                 },
             )
@@ -784,7 +1051,7 @@ def test_count_notice_leaves_original_chat_available(
             assert inbox["unread_count"] == 2
             handle = inbox["messages"][0]["handle"]
             detail = (await h.http.get(f"/v1/plugins/team/messages/{handle}")).json()
-            assert detail["text"] == "/compact" and detail["receipt"]
+            assert detail["text"] == "/compact" and "receipt" not in detail
 
     asyncio.run(exercise())
 
@@ -1192,6 +1459,7 @@ def test_rotation_preserves_reference_scope_and_retires_old_client(
         async with harness(implementation, monkeypatch, tmp_path) as h:
             old_client = h.plugin.m_client
             old_epoch = h.plugin.m_epoch
+            h.service.m_history = {"messages": [event("before-rotation")], "has_more": False}
             old_ref = h.plugin._references().encode("event", {"event_id": "before-rotation"})
             old_handle = h.plugin._mint_handle("before-rotation")
             h.context.credentials.read.return_value["token"] = "synthetic-rotated-grant"
@@ -1383,7 +1651,7 @@ def test_real_host_keeps_core_health_and_protects_receipts(
         host.stage(app)
         allow_receipts = True
 
-        def admit(*, operation: GatewayOperation, **_kwargs: Any) -> None:
+        def admit(*, operation: GatewayOperation, **_kwargs: Any) -> AuthorizationDecision | None:
             """Use a scoped test policy at the runtime admission boundary."""
 
             permission = operation.permission
@@ -1394,6 +1662,11 @@ def test_real_host_keeps_core_health_and_protects_receipts(
             if permission is not None and permission.action == "plugin.cccc.chat.inbox.ack":
                 assert permission.resource == host.instance_resource("team")
                 raise GatewayAccessError(403, "insufficient_authority")
+            if permission is not None and permission.action == "plugin.cccc.messages.trace.read":
+                assert permission.resource == host.instance_resource("team")
+                if not allow_receipts:
+                    raise GatewayAccessError(403, "insufficient_authority")
+            return admitted((permission,)) if permission is not None else None
 
         app.add_middleware(
             GatewayAdmissionMiddleware,
@@ -1427,13 +1700,18 @@ def test_real_host_keeps_core_health_and_protects_receipts(
                     allow_receipts = False
                     denied = await http.get(route, params={"handle": handle})
                     assert denied.status_code == 403
+                    trace_route = f"/v1/plugins/team/messages/{handle}/trace"
+                    assert (await http.get(trace_route)).status_code == 403
                     assert all(op != "chat.deliveries" for op, _ in service.m_calls)
                     allow_receipts = True
                     receipt = await http.get(route, params={"handle": handle})
                     assert receipt.status_code == 200 and receipt.json()["event_id"] == "event1"
                     assert (await http.get("/v1/plugins/team/chat/inbox")).status_code == 200
+                    assert (await http.get(trace_route)).json()["state"] == (
+                        "historical_evidence_unavailable"
+                    )
                     denied_ack = await http.post(
-                        "/v1/plugins/team/chat/ack", json={"receipt": "ack_team.scope.receipt"}
+                        "/v1/plugins/team/chat/ack", json={"handle": handle}
                     )
                     assert denied_ack.status_code == 403
                     assert all(op != "chat.inbox.ack" for op, _ in service.m_calls)

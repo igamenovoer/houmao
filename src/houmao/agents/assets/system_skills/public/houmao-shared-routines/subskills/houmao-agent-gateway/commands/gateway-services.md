@@ -40,12 +40,12 @@ houmao-cccc members --group "$GROUP_ID"
 houmao-cccc chat send --to "$ACTOR_ID" --operation-id "$OP_ID" --text 'Ready for review.'
 houmao-cccc chat inbox
 houmao-cccc chat details --handle "$HANDLE"
-houmao-cccc chat ack --receipt "$RECEIPT"
+houmao-cccc chat ack --handle "$HANDLE"
 houmao-cccc chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Approved.'
 houmao-cccc chat deliveries --handle "$HANDLE"
 ```
 
-A CCCC chat notice supplies an unread count and a command guide. Choose a handle from the inbox and follow the cursor on a partial body response. Use the final page's receipt to acknowledge that message. Use a fresh operation ID for a new reply and reuse it when retrying that reply.
+A CCCC chat notice supplies an unread count and a command guide. Choose a handle from the inbox and follow the cursor on a partial body response. Mark that message as read with the same handle. Use `chat deliveries --handle HANDLE --recipient ACTOR` to look up a Send. If the adapter is available, `chat mark-processed --handle HANDLE` reports handling privately. Use a fresh operation ID for a new reply and reuse it when retrying that reply.
 
 ## Guardrails
 

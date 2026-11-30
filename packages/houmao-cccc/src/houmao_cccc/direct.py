@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Literal, cast
@@ -19,6 +20,7 @@ from houmao_cccc.configuration import (
     valid_group_assertion,
     validate_credentials,
 )
+from houmao_cccc.direct_handles import DirectClaim, DirectHandles
 from houmao_cccc.mail import (
     MailBatch,
     MailCursor,
@@ -42,21 +44,26 @@ class _DirectChatOffer(BaseModel):
     actor_generation: str
     lease_generation: int
     sequence: int = Field(gt=0)
+    event_id: str = Field(min_length=1, max_length=512)
+    attempt_id: str = Field(min_length=1, max_length=512)
     sender: str = Field(min_length=1, max_length=256)
     timestamp: str = Field(min_length=1, max_length=128)
     message_mode: Literal["send", "request_reply"]
     text: str = Field(min_length=1, max_length=65536)
     event_ref: str = Field(min_length=1, max_length=16384)
+    reply_to: str | None = Field(default=None, max_length=512)
 
-    def message(self) -> dict[str, JsonValue]:
-        """Expose display fields and the CCCC reference usable in a later invocation."""
+    def message(self, handle: str) -> dict[str, JsonValue]:
+        """Expose native metadata and a short alias for a later invocation."""
 
         return {
+            "event_id": self.event_id,
             "sender": self.sender,
             "timestamp": self.timestamp,
             "mode": self.message_mode,
             "text": self.text,
-            "event_ref": self.event_ref,
+            "reply_to": self.reply_to,
+            "handle": handle,
         }
 
 
@@ -117,8 +124,9 @@ async def _pull(
     configuration: CcccConfiguration,
     capabilities: dict[str, JsonValue],
     body: dict[str, JsonValue],
+    handles: DirectHandles,
 ) -> dict[str, JsonValue]:
-    """Claim one bounded snapshot, then release intake while its receipt remains usable."""
+    """Assemble one ordered result from independently acknowledgeable claims."""
 
     _require_operations(capabilities, "lease.acquire", "lease.next", "lease.release", "chat.ack")
     features = capabilities.get("features")
@@ -133,6 +141,12 @@ async def _pull(
     )
     count = _bounded_selection(body.get("limit"), maximum, maximum)
     budget = _bounded_selection(body.get("max_bytes"), max_bytes, max_bytes)
+    messages: list[JsonValue] = []
+    # Reserve the longest selection status so an interruption can always be reported.
+    result: dict[str, JsonValue] = {"messages": messages, "selection": "interrupted"}
+    if _size(result) > budget:
+        raise ProviderError("content_limit", 422, minimum_bytes=_size(result))
+    handles.prepare()
     try:
         lease = ReceiverLease.model_validate(
             await client.request("lease.acquire", {"transport": "pull", "receiver": "direct"})
@@ -143,9 +157,40 @@ async def _pull(
         "lease_id": lease.lease_id,
         "lease_generation": lease.lease_generation,
     }
+    deadline = asyncio.get_running_loop().time() + min(
+        lease.expires_in_seconds, configuration.request_timeout_seconds
+    )
+    sequence = 0
+    result["selection"] = "limit"
     try:
-        result = await client.request("lease.next", {**scope, "limit": count, "max_bytes": budget})
-        return _pull_result(result, count, configuration, lease)
+        for _ in range(count):
+            remaining = budget - _size({**result, "selection": "interrupted"})
+            if remaining < _size({"ok": True, "result": {"offers": [], "receipt": None}}):
+                result["selection"] = "budget"
+                break
+            try:
+                async with asyncio.timeout_at(deadline):
+                    raw = await client.request(
+                        "lease.next", {**scope, "limit": 1, "max_bytes": remaining}
+                    )
+                claimed = _singleton(raw, configuration, lease, sequence)
+                if claimed is None:
+                    result["selection"] = "no_offer"
+                    break
+                sequence, message = _retain_claim(
+                    handles, configuration, *claimed, max_bytes=remaining
+                )
+            except (ProviderError, TimeoutError) as exc:
+                if not messages:
+                    if isinstance(exc, TimeoutError):
+                        raise ProviderError(
+                            "provider_unavailable", 503, True, outcome="unknown"
+                        ) from None
+                    raise
+                result["selection"] = "interrupted"
+                break
+            messages.append(message)
+        return result
     finally:
         try:
             await client.request("lease.release", scope)
@@ -154,37 +199,90 @@ async def _pull(
             pass
 
 
-def _pull_result(
-    result: dict[str, JsonValue], count: int, configuration: CcccConfiguration, lease: ReceiverLease
-) -> dict[str, JsonValue]:
-    """Validate one exact receipt and preserve original sequence order in the result."""
+def _size(value: dict[str, JsonValue]) -> int:
+    """Measure the UTF-8 compact JSON printed for a pull."""
+
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def _singleton(
+    result: dict[str, JsonValue],
+    configuration: CcccConfiguration,
+    lease: ReceiverLease,
+    previous_sequence: int,
+) -> tuple[_DirectChatOffer, str] | None:
+    """Validate a provider selection and reject historical multi-item envelopes."""
 
     offers, receipt = result.get("offers"), result.get("receipt")
     if (
         not isinstance(offers, list)
-        or len(offers) > count
+        or len(offers) > 1
         or (not offers and receipt is not None)
         or (offers and (not isinstance(receipt, str) or not 1 <= len(receipt) <= 16384))
     ):
         raise ProviderError("invalid_provider_response", outcome="unknown")
+    if not offers:
+        return None
     try:
-        messages: list[JsonValue] = []
-        previous_sequence = 0
-        for value in offers:
-            offer = _DirectChatOffer.model_validate(value)
-            if (
-                offer.sequence <= previous_sequence
-                or offer.group_id != configuration.group_id
-                or offer.actor_id != configuration.actor_id
-                or offer.actor_generation != configuration.actor_generation
-                or offer.lease_generation != lease.lease_generation
-            ):
-                raise ValueError("Direct pull offers are out of sequence or scope")
-            previous_sequence = offer.sequence
-            messages.append(offer.message())
+        offer = _DirectChatOffer.model_validate(offers[0])
+        if (
+            offer.sequence <= previous_sequence
+            or offer.group_id != configuration.group_id
+            or offer.actor_id != configuration.actor_id
+            or offer.actor_generation != configuration.actor_generation
+            or offer.lease_generation != lease.lease_generation
+        ):
+            raise ValueError("Direct pull offer is out of sequence or scope")
     except (ValueError, ValidationError):
         raise ProviderError("invalid_provider_response", outcome="unknown") from None
-    return {"messages": messages, "receipt": receipt}
+    return offer, cast(str, receipt)
+
+
+def _retain_claim(
+    handles: DirectHandles,
+    configuration: CcccConfiguration,
+    offer: _DirectChatOffer,
+    receipt: str,
+    *,
+    max_bytes: int,
+) -> tuple[int, dict[str, JsonValue]]:
+    """Store the private claim before rendering the exact bounded public item."""
+
+    sample = offer.message("msg_direct." + "x" * 16)
+    # One delimiter may be needed after the previous message in the array.
+    try:
+        projected_bytes = _size(sample) + 1
+    except UnicodeEncodeError:
+        raise ProviderError("invalid_provider_response", outcome="unknown") from None
+    if projected_bytes > max_bytes:
+        raise ProviderError("invalid_provider_response", outcome="unknown")
+    handle = handles.store(
+        DirectClaim(
+            owner=handles.owner,
+            endpoint=configuration.endpoint,
+            group_id=configuration.group_id,
+            actor_id=configuration.actor_id,
+            actor_generation=configuration.actor_generation,
+            event_id=offer.event_id,
+            event_ref=offer.event_ref,
+            receipt=receipt,
+            attempt_ids=[offer.attempt_id],
+        )
+    )
+    return offer.sequence, offer.message(handle)
+
+
+async def _acknowledge(client: ProviderClient, claim: DirectClaim) -> dict[str, JsonValue]:
+    """Settle one singleton receipt and keep the provider's receipt and ID private."""
+
+    result = await client.request("chat.ack", {"receipt": claim.receipt})
+    if (
+        result.get("receipt") != claim.receipt
+        or result.get("acknowledged") is not True
+        or result.get("attempt_ids") != claim.attempt_ids
+    ):
+        raise ProviderError("invalid_provider_response", outcome="unknown")
+    return {"event_id": claim.event_id, "acknowledged": True}
 
 
 async def _mail(
@@ -295,6 +393,7 @@ async def invoke_direct(
     route: str,
     body: dict[str, JsonValue],
     *,
+    handles: DirectHandles,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, JsonValue]:
     """Verify the selected Actor then invoke exactly one common provider operation."""
@@ -321,24 +420,26 @@ async def invoke_direct(
                 "operations": capabilities["operations"],
             }
         if route == "/chat/pull":
-            return await _pull(client, configuration, capabilities, body)
+            return await _pull(client, configuration, capabilities, body, handles)
         if route.startswith("/mail/"):
             return await _mail(
                 client, configuration, capabilities, route.removeprefix("/mail/"), body
             )
         operation = route.lstrip("/").replace("/", ".")
         _require_operations(capabilities, operation)
+        if operation in {"chat.ack", "chat.reply"}:
+            claim = handles.resolve(cast(str, body["handle"]), configuration)
+            if operation == "chat.ack":
+                return await _acknowledge(client, claim)
+            body = {**body, "event_ref": claim.event_ref}
+            del body["handle"]
         result = await client.request(operation, body)
-        if operation == "chat.ack":
-            identities = result.get("attempt_ids")
-            if (
-                result.get("receipt") != body.get("receipt")
-                or result.get("acknowledged") is not True
-                or not isinstance(identities, list)
-                or not 1 <= len(identities) <= MAX_BATCH_MESSAGES
-                or any(not isinstance(item, str) or not item for item in identities)
-            ):
-                raise ProviderError("invalid_provider_response", outcome="unknown")
+        if operation == "chat.deliveries":
+            result["coverage"] = {
+                "receipts": "receiver",
+                "native_status": "unavailable",
+                "vendor_progress": "unavailable",
+            }
         return result
     finally:
         await client.aclose()

@@ -23,17 +23,17 @@ houmao-mgr --help
 
 ## Output Style Control
 
-`houmao-mgr` supports three output modes via root-level flags:
+`houmao-mgr` supports three output modes. Place the print flag before the command or after the final subcommand's arguments.
 
 - `--print-plain` — Human-readable aligned text (default).
 - `--print-json` — Machine-readable JSON (`indent=2`, `sort_keys=True`).
 - `--print-fancy` — Rich-formatted output with tables, panels, and colors.
 
-Set `HOUMAO_CLI_PRINT_STYLE=plain|json|fancy` for persistent preference without repeating the flag. Resolution order: explicit flag → env var → `plain`.
+The last explicit print flag takes precedence over `HOUMAO_CLI_PRINT_STYLE`. Set the environment variable to `plain`, `json`, or `fancy` for a persistent preference. The default is `plain`.
 
 High-traffic commands such as `agents global list`, `agents single ... state`, `agents self state`, and scoped gateway status/prompt commands have curated plain and fancy renderers. All other commands use generic fallback renderers that auto-detect payload shape (flat key-value dict, single-list-key table, or nested structure).
 
-Scripts and CI pipelines that parse `houmao-mgr` output as JSON must add `--print-json` or set `HOUMAO_CLI_PRINT_STYLE=json`.
+Scripts and CI pipelines that parse `houmao-mgr` output as JSON must add `--print-json` or set `HOUMAO_CLI_PRINT_STYLE=json`. Usage errors write one JSON document to stderr with the recognized command path and a help command. [Help and usage errors](cli/houmao-mgr.md#help-and-usage-errors)
 
 ## Common Runtime Flags
 

@@ -109,7 +109,7 @@ The integration SHALL read credentials only from its selected private reference 
 
 ### Requirement: Connection Lifecycle Is Supervised and Bounded
 
-A configured instance SHALL support connect, disconnect, reconnect, and selected-source credential refresh within its binding. Service unavailability SHALL produce bounded reconnect progress and safe connection status while core gateway operations remain available. Shutdown SHALL revoke intake and close supervised resources, return unstarted chat to CCCC, and preserve confirmed or uncertain outcomes for started work.
+A configured instance SHALL support connect, disconnect, reconnect, and selected-source credential refresh. An unavailable service SHALL leave core gateway control available with bounded reconnect progress. Shutdown SHALL revoke the intake lease, retire supervised resources, and reconcile any started notice with CCCC. The provider owns unread messages across these transitions.
 
 #### Scenario: CCCC Is Unavailable at Gateway Startup
 
@@ -119,13 +119,13 @@ A configured instance SHALL support connect, disconnect, reconnect, and selected
 
 #### Scenario: Gateway Shuts Down During Delivery
 
-- **WHEN** a gateway stops with pending chat and a started attempt
-- **THEN** its receiver lease and workers retire and CCCC preserves the started outcome or records uncertainty when handoff cannot be established
-- **AND THEN** unstarted chat remains eligible at CCCC and no payload survives locally for a replacement process
+- **WHEN** the gateway stops with a notice in flight and unread entries in CCCC
+- **THEN** the old lease and workers retire, and CCCC preserves definite or uncertain notice outcomes
+- **AND** the replacement reconciles count and notice evidence before notifying and can retrieve the retained entries
 
 ### Requirement: Binding State Contains No Retry Inbox
 
-Private durable state SHALL remain scoped to owner, runtime, plugin instance, and CCCC binding and retain only non-message connection or observation metadata. A receiver SHALL stage only a bounded working set in memory under its active generation. Credential rotation SHALL preserve compatible durable state. Actor or endpoint replacement SHALL reject old targeting references and cursors.
+Private durable gateway state SHALL contain only connection and observation metadata scoped to owner, runtime, instance, and binding. The gateway SHALL keep bounded notice observations and request-local body pages. CCCC SHALL own unread membership and acknowledgment decisions. Same-registration credential rotation preserves recipient state. Actor or endpoint replacement invalidates prior targeting authority.
 
 #### Scenario: Instance Name Is Reused for Another Actor
 
@@ -140,9 +140,9 @@ Private durable state SHALL remain scoped to owner, runtime, plugin instance, an
 
 #### Scenario: The Gateway Reaches Its Staging Budget
 
-- **WHEN** staged deliveries reach the selected instance's count or byte budget
-- **THEN** the receiver limits intake and CCCC retains excess unstarted chat for later delivery
-- **AND THEN** a replacement gateway reconciles work through CCCC's authoritative attempt state
+- **WHEN** the provider outpaces the gateway’s bounded notice intake
+- **THEN** the gateway coalesces or resynchronizes from CCCC’s authoritative count and watermark
+- **AND** a subsequent inbox request can find retained work beyond the gateway’s last observation
 
 ### Requirement: Operational Projections Are Safe and Independent
 
@@ -179,7 +179,7 @@ CCCC SHALL operate through the validated gateway plugin deployment policy. The p
 
 ### Requirement: Delivery Settings Apply Per CCCC Instance
 
-`houmao-mgr` launch arguments SHALL set delivery settings per selected CCCC plugin instance. The gateway SHALL expose authorized `GET` and `PUT /v1/plugins/{instance}/delivery` operations to inspect or update the same settings for the current gateway run. The gateway SHALL validate updates against the current settings revision, selected binding, and qualified provider capabilities.
+`houmao-mgr` launch options and authorized `GET` and `PUT /v1/plugins/{instance}/delivery` SHALL select and inspect revision-checked per-instance settings. Transport and timing settings SHALL control automatic notice eligibility. Authorized inbox and detail reads SHALL be available independently of the polling interval, push window, and body readiness.
 
 #### Scenario: An Operator Starts Two CCCC Instances
 
@@ -206,15 +206,25 @@ CCCC SHALL operate through the validated gateway plugin deployment policy. The p
 
 #### Scenario: An Operator Changes Delivery Transport
 
-- **WHEN** an authorized update changes an active instance between pull and push
-- **THEN** the gateway reports the transition, stops old intake, and finishes or classifies the in-flight handoff within a finite bound
-- **AND THEN** it retires the previous intake generation before the new transport can claim deliveries
-- **AND THEN** CCCC retains unstarted work for the active receiver and preserves or reconciles started outcomes
+- **WHEN** an authorized update changes push to pull or pull to push
+- **THEN** the gateway reports the transition, fences the old intake generation and reconciles in-flight notice evidence
+- **AND** unread entries remain available and confirmed coverage cannot become eligible solely from the switch
 
 #### Scenario: An Operator Edits a Live Push Policy
 
-- **WHEN** an authorized caller changes the push policy or its timing while a batch is open
-- **THEN** the gateway closes that batch under the previous settings and applies the new policy to subsequent offers
+- **WHEN** an operator changes timing with an open notice window
+- **THEN** the existing window closes under the previous settings, the new policy applies to subsequent arrivals, and pending coverage is coalesced before dispatch
+
+#### Scenario: A Push Burst Has a Finite Notification Window
+
+- **WHEN** push uses the batch policy and the first new arrival opens a window
+- **THEN** notice eligibility occurs at the earlier of the quiet interval after the last new arrival or maximum wait after the first
+- **AND** a repeated observation does not extend either deadline, and a busy body receives the refreshed count only after ordinary admission
+
+#### Scenario: A Peer Checks Between Scheduled Polls
+
+- **WHEN** a peer queries the inbox before the next scheduled gateway poll
+- **THEN** the provider-backed result includes the peer’s currently available messages, with no wait for a notice
 
 ### Requirement: Authorized Discovery Identifies the Selected CCCC Actor
 

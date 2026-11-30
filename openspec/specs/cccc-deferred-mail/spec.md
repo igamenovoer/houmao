@@ -212,7 +212,7 @@ Capabilities SHALL expose deferred-batch consumption and its supported native op
 
 ### Requirement: Mail Notices Remain Deferred and Ordinary
 
-CCCC Mail notices SHALL follow the provider's qualified bounded, content-free policy and immediate ordinary gateway admission. The gateway SHALL process typed Mail notices independently of chat batches and their staging capacity. Inspection or synchronization SHALL NOT consume Mail or schedule body work. Refused notices SHALL NOT be retained by the plugin, and notice delivery SHALL NOT execute email reset, compaction, or archive workflows.
+CCCC Mail notices SHALL retain their qualified content-free, immediate ordinary-admission policy. The gateway SHALL process them independently of chat inbox notification timing, unread state, and receipts. Only an explicit consuming Mail read SHALL advance its cursor. Refused Mail notices SHALL follow the native Mail policy independently of chat recovery.
 
 #### Scenario: Notice Arrives While Body Is Busy
 
@@ -227,14 +227,20 @@ CCCC Mail notices SHALL follow the provider's qualified bounded, content-free po
 
 #### Scenario: A Mail Notice Arrives During Chat Batching
 
-- **WHEN** a qualified Mail notice becomes eligible while chat is accumulating or waiting at its staging limit
-- **THEN** the gateway evaluates the notice through its separate immediate admission path without adding the notice to a chat batch
-- **AND THEN** notice handling leaves both the chat batch boundary and the Mail cursor unchanged
+- **WHEN** a Mail notice becomes eligible while a chat notice is coalescing or waiting on readiness
+- **THEN** the gateway evaluates the Mail notice under the Mail policy
+- **AND** the chat notification watermark, chat unread count, and Mail cursor stay independent
 
 #### Scenario: A Direct Client Pulls Ordinary Chat
 
 - **WHEN** the agent uses direct `houmao-cccc` to pull chat while deferred Mail exists for the same Actor
 - **THEN** the direct pull returns only eligible chat and leaves deferred Mail available for a separate explicit Mail read
+
+#### Scenario: The Same Actor Has Pending Chat and Mail
+
+- **WHEN** the Actor lists chat, opens and acknowledges a chat item, then explicitly consumes a Mail batch
+- **THEN** only the selected chat item leaves its chat inbox and only the explicit Mail read advances its Mail cursor
+- **AND** chat notice reconciliation leaves the ordinary Mail notice policy and offline and online email reminder state intact
 
 ### Requirement: Existing Email Reminders Stay Independent
 

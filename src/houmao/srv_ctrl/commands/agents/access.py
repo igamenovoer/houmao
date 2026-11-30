@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-import json
 from pathlib import Path
-import re
-import time
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import click
 from pydantic import TypeAdapter
@@ -33,7 +33,7 @@ from houmao.agents.realm_controller.gateway_storage import (
 )
 from houmao.agents.realm_controller.self_manifest import resolve_self_manifest
 from houmao.cao.rest_client import CaoApiError
-from houmao.gateway._access_sshsig import PrivateKey
+from houmao.gateway._access_sshsig import PrivateKey, key_fingerprint
 from houmao.gateway.access import (
     GatewayAccessError,
     GatewayAccessPolicy,
@@ -50,7 +50,6 @@ from houmao.gateway.access import (
     sshsig_header,
     validate_gateway_base_url,
 )
-from houmao.gateway._access_sshsig import key_fingerprint
 from houmao.gateway.access_models import (
     MANAGED_SELF_PATH,
     GatewaySelfKey,
@@ -94,6 +93,7 @@ from houmao.gateway.deployment import (
     owner_gateway_base_url,
 )
 from houmao.gateway.operations import CORE_PERMISSIONS, supports_mail_permission
+from houmao.gateway.plugins.recovery import recovery_fields, safe_recovery_detail
 from houmao.passive_server.admission import PASSIVE_PERMISSIONS
 from houmao.passive_server.client import PassiveServerClient
 from houmao.passive_server.models import PassiveProofEndpoint
@@ -1380,11 +1380,41 @@ def signed_peer_request(
 ) -> None:
     """Call a supported gateway JSON operation using the source's enrolled peer key."""
 
+    try:
+        payload = json.load(body) if body is not None else None
+    except (OSError, ValueError):
+        raise click.BadOptionUsage("--body", "Expected a JSON object.") from None
+    if body is not None and not isinstance(payload, dict):
+        raise click.BadOptionUsage("--body", "Expected a JSON object.")
     with _access_errors():
         endpoint = _verified_endpoint(url, context_id, generation, presence, ca_bundle)
         source = _source_access(source_agent_id)
         signer = _peer_signer_path(source)
-        payload = json.load(body) if body is not None else None
-        if body is not None and not isinstance(payload, dict):
-            raise click.UsageError("--body must contain a JSON object.")
-        emit(endpoint.signed_client(signer).request_json(method, path, body=payload))
+        try:
+            result = endpoint.signed_client(signer).request_json(method, path, body=payload)
+        except GatewayHttpError as error:
+            detail = None
+            if path.startswith("/v1/plugins/"):
+                try:
+                    detail = safe_recovery_detail(json.loads(error.detail))
+                except ValueError:
+                    pass
+                if detail is None and error.status_code is None:
+                    may_have_committed = (
+                        method != "GET"
+                        and error.method == method
+                        and urlsplit(error.url).path.endswith(urlsplit(path).path)
+                    )
+                    detail = recovery_fields(
+                        "gateway_unavailable", True, "unknown" if may_have_committed else "not_sent"
+                    )
+            if detail is None:
+                raise
+            context = click.get_current_context()
+            if context.obj["output"].style == "json":
+                click.echo(json.dumps(detail), err=True)
+                context.exit(1)
+            recovery = detail["recovery"]
+            assert isinstance(recovery, dict)
+            raise click.ClickException(str(recovery["guidance"])) from None
+        emit(result)

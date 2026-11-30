@@ -41,6 +41,7 @@ def test_actual_direct_cli_keeps_chat_pull_and_mail_read_separate(
     monkeypatch.syspath_prepend(str(source))
     monkeypatch.delenv("HOUMAO_MANIFEST_PATH", raising=False)
     cli = importlib.import_module("houmao_cccc.cli")
+    provider_client = importlib.import_module("houmao_cccc.client").ProviderClient
     client, group, (sender, receiver) = actors
     owner = str(uuid.uuid4())
     profile = tmp_path / "receiver.json"
@@ -69,33 +70,65 @@ def test_actual_direct_cli_keeps_chat_pull_and_mail_read_separate(
         return dict(json.loads(captured.out))
 
     event_id = _send(client, sender, "actual direct CLI Mail")["event"]["id"]
-    sent = [
-        _result(
-            _rpc(
-                client,
-                sender,
-                "chat.send",
-                {
-                    "operation_id": uuid.uuid4().hex,
-                    "to": ["receiver"],
-                    "text": f"chat-{index}",
-                    "mode": "request_reply",
-                },
-            )
-        )["event"]
-        for index in range(2)
-    ]
-    pulled = run("chat", "pull")
-    assert [message["text"] for message in pulled["messages"]] == ["chat-0", "chat-1"]
+
+    def send_chat(index: int) -> dict[str, Any]:
+        """Send one distinct chat item through the native provider."""
+
+        return dict(
+            _result(
+                _rpc(
+                    client,
+                    sender,
+                    "chat.send",
+                    {
+                        "operation_id": uuid.uuid4().hex,
+                        "to": ["receiver"],
+                        "text": f"chat-{index}",
+                        "mode": "request_reply",
+                    },
+                )
+            )["event"]
+        )
+
+    sent = [send_chat(0), send_chat(1)]
+    provider_request = provider_client.request
+
+    async def with_late_arrival(self: Any, operation: str, arguments: Any = None) -> Any:
+        """Publish an arrival after the first claimed snapshot completes."""
+
+        result = await provider_request(self, operation, arguments)
+        if operation == "lease.next" and len(sent) == 2:
+            assert arguments["limit"] == 1 and len(result["offers"]) == 1
+            sent.append(send_chat(2))
+        return result
+
+    with monkeypatch.context() as instrumented:
+        instrumented.setattr(provider_client, "request", with_late_arrival)
+        pulled = run("chat", "pull")
+    assert [message["text"] for message in pulled["messages"]] == ["chat-0", "chat-1", "chat-2"]
     assert [message["timestamp"] for message in pulled["messages"]] == [
         event["ts"] for event in sent
     ]
-    assert run("chat", "ack", "--receipt", pulled["receipt"])["acknowledged"] is True
+    handle = pulled["messages"][1]["handle"]
+    assert "receipt" not in pulled and "event_ref" not in pulled["messages"][1]
+    ack = {"acknowledged": True, "event_id": sent[1]["id"]}
+    assert run("chat", "ack", "--handle", handle) == ack
+    assert run("chat", "ack", "--handle", handle) == ack
+    outcomes = [
+        _result(_rpc(client, sender, "chat.deliveries", {"event_id": event["id"]}))["deliveries"][0]
+        for event in sent
+    ]
+    assert [row["inbox_state"] for row in outcomes] == [
+        "available_unread",
+        "available_read",
+        "available_unread",
+    ]
+    assert outcomes[1]["state"] == "direct_read"
     chat_reply = run(
         "chat",
         "reply",
-        "--event-ref",
-        pulled["messages"][1]["event_ref"],
+        "--handle",
+        handle,
         "--operation-id",
         uuid.uuid4().hex,
         "--text",

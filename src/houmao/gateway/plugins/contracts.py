@@ -38,6 +38,9 @@ class PluginState(Protocol):
 class PluginEventDispatcher(Protocol):
     """Dispatch one notification immediately or report a typed failure."""
 
+    async def observe_model_input(self, result_digests: frozenset[str]) -> dict[str, str]:
+        """Return only native evidence IDs for up to 64 matching tool result digests."""
+
     async def wait_until_ready(self, *, timeout_seconds: float) -> PluginPromptReadiness | None:
         """Observe current prompt readiness or report timeout or context loss."""
 

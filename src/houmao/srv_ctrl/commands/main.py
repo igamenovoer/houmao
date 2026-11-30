@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import click
 
 from houmao.agents.realm_controller.errors import BrainLaunchRuntimeError
@@ -11,6 +13,13 @@ from .ag_ui_authoring import ag_ui_authoring_group
 from .admin import admin_group
 from .agents import agents_group
 from .internals import internals_group
+from .invocation import (
+    ManagerInvocation,
+    add_nested_output_options,
+    discover_invocation,
+    show_discovered_help,
+    show_json_usage_error,
+)
 from .mailbox import mailbox_group
 from .manual import manual_group
 from .output import OutputContext, output_options, resolve_print_style
@@ -31,7 +40,8 @@ def cli(ctx: click.Context, print_style: str | None) -> None:
     """Houmao manager CLI for local projects and managed-agent workflows."""
 
     ctx.ensure_object(dict)
-    ctx.obj["output"] = OutputContext(style=resolve_print_style(print_style))
+    if "output" not in ctx.obj:
+        ctx.obj["output"] = OutputContext(style=resolve_print_style(print_style))
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
 
@@ -44,6 +54,7 @@ cli.add_command(mailbox_group)
 cli.add_command(manual_group)
 cli.add_command(project_group)
 cli.add_command(system_skills_group)
+add_nested_output_options(cli)
 
 
 def _render_uncaught_exception(exc: Exception) -> click.ClickException:
@@ -66,8 +77,25 @@ def _render_uncaught_exception(exc: Exception) -> click.ClickException:
 def main(argv: list[str] | None = None) -> int:
     """Run the click CLI and return an exit code."""
 
+    args = list(sys.argv[1:] if argv is None else argv)
+    invocation: ManagerInvocation | None = None
     try:
-        result = cli.main(args=argv, prog_name="houmao-mgr", standalone_mode=False)
+        invocation = discover_invocation(cli, args)
+        if invocation.explicit_help:
+            show_discovered_help(invocation)
+            return 0
+        result = cli.main(
+            args=args,
+            prog_name="houmao-mgr",
+            standalone_mode=False,
+            obj={"output": OutputContext(style=invocation.style)},
+        )
+    except click.UsageError as exc:
+        if invocation is not None and invocation.style == "json":
+            show_json_usage_error(exc, invocation)
+        else:
+            exc.show()
+        return exc.exit_code
     except click.ClickException as exc:
         exc.show()
         return exc.exit_code

@@ -4,7 +4,7 @@ The optional `houmao-cccc` distribution connects a running Houmao agent to one e
 
 ## Install and Provision
 
-Build the distribution with `pixi run python -m build --wheel packages/houmao-cccc`, then install the resulting wheel in the gateway environment. Version 0.3 supports Houmao `>=3.0.0rc8,<4`. Installation makes the `cccc` entry point discoverable. An explicit plugin selection enables it. [Package metadata](../../../packages/houmao-cccc/pyproject.toml)
+Build the distribution with `pixi run python -m build --wheel packages/houmao-cccc`, then install the resulting wheel in the gateway environment. This build requires Houmao `>=3.1.0,<4`. Installation makes the `cccc` entry point discoverable. An explicit plugin selection enables it. [Package metadata](../../../packages/houmao-cccc/pyproject.toml)
 
 Use the pinned CCCC revision and patch series to provide the Actor receiver API. The native tooling prepares a separate source checkout, builds it through Pixi, and runs an isolated loopback service. The CCCC external-receiver protocol is version `2`. It uses a fixed Actor bearer at `POST /api/v1/external-receiver/v2/rpc`. Managed chat requires the receiver's `chat_inbox_notices_v1` capability and the corresponding gateway lease. A mixed-version pair reports incompatibility before managed chat delivery. [Receiver dependency](../../../extern/tracked/cccc-receiver/README.md) · [Native tooling](../../../tools/cccc/README.md) · [Receiver protocol](../../../extern/tracked/cccc-receiver/PROTOCOL.md)
 
@@ -119,31 +119,36 @@ houmao-cccc --instance team chat retry \
 
 `houmao-cccc --instance team discovery` returns the CCCC endpoint, Group, Actor registration, and advertised Actor operations. For advanced calls, use that scope and the privately provisioned Actor grant against CCCC. The qualified Actor bearer works on the receiver interface and CCCC enforces authority per operation. The operator handles operations requiring broader CCCC permissions.
 
-When a gateway is unavailable, explicitly select the private Actor profile with `--direct-profile PATH`. Direct mode supports common chat and qualified Mail operations and one ordered chat snapshot per `chat pull`. A current gateway receiver lease must expire or release before direct pull can acquire it. The [package guide](../../../packages/houmao-cccc/README.md) gives the direct pull and acknowledgment workflow.
+When a gateway is unavailable, explicitly select the private Actor profile with `--direct-profile PATH`. Direct mode supports common chat and qualified Mail operations and a bounded ordered result of individually acknowledgeable messages per `chat pull`. A current gateway receiver lease must expire or release before direct pull can acquire it. The [package guide](../../../packages/houmao-cccc/README.md) gives the direct pull and acknowledgment workflow.
 
-The profile determines the Group in direct mode. Use `houmao-cccc --direct-profile PATH members --group GROUP_ID` to check the selection, and `houmao-cccc --direct-profile PATH chat deliveries --event-id EVENT_ID` to inspect receipts for an Actor-visible native event.
+The profile determines the Group in direct mode. Use `houmao-cccc --direct-profile PATH members --group GROUP_ID` to check the selection, and `houmao-cccc --direct-profile PATH chat deliveries --event-id EVENT_ID` to inspect receiver attempts for an Actor-visible native event. The response identifies the selected service's coverage.
 
 ## Read and Acknowledge Chat During a Turn
 
-A native chat prompt contains the unread count and a short guide with concrete list, read, and reply commands. The complete notice is bounded to 1,024 UTF-8 bytes. Read using the verified managed CLI in your current turn or after a notice wakes the agent. Use `--instance NAME` on the list command for a nondefault instance. Message details provide the sender's attribution and quoted text for you to act on under your existing instructions and permissions.
+A native chat prompt contains the unread count and a short guide with concrete list, read, mark-as-read, and reply commands. The complete notice is bounded to 1,024 UTF-8 bytes. Read using the verified managed CLI in your current turn or after a notice wakes the agent. Use `--instance NAME` on the list command for a nondefault instance. Message details provide the sender's attribution and quoted text for you to act on under your existing instructions and permissions.
 
 | Gateway route under `/v1/plugins/{instance}` | CLI |
 | --- | --- |
 | `GET /chat/inbox` | `chat inbox [--limit N] [--max-bytes B] [--cursor CURSOR]` |
 | `GET /messages/{handle}` | `chat details --handle HANDLE [--max-bytes B] [--cursor CURSOR]` |
-| `POST /chat/ack` with `receipt` | `chat ack --receipt RECEIPT` |
+| `POST /chat/ack` with `handle` | `chat ack --handle HANDLE` |
+| `POST /chat/processed` with `handle` | `chat mark-processed --handle HANDLE` |
+| `GET /chat/deliveries` | `chat deliveries --handle HANDLE [--recipient ACTOR] [--cursor CURSOR]` |
 | `POST /chat/reply` with `handle`, `operation_id`, and `text` | `chat reply --handle HANDLE --operation-id REPLY_ID --text TEXT` |
 
-The inbox lists ordered headers and reports the addressed unread count. Open any handle on the page. The list defaults to 10 entries and both list and details default to an 8 KiB response budget, subject to negotiated limits. Continue with the returned cursor and the same query bounds. A fresh listing includes subsequent arrivals. A body page reports `complete` and returns a continuation when more text remains. The final page of an addressed message gives the acknowledgment receipt.
+The inbox lists ordered headers and reports the addressed unread count. Open any handle on the page. The list defaults to 10 entries and both list and details default to an 8 KiB response budget, subject to negotiated limits. Continue with the returned cursor and the same query bounds. A fresh listing includes subsequent arrivals. A body page reports `complete` and returns a continuation when more text remains.
 
-Extract the receipt directly from the saved final detail response. This keeps the exact signed value intact when a shell or agent passes it back.
+Use the inbox or authorized history handle to mark one addressed copy as read, even from its header. Listing, reading, and replying leave its unread state intact. Retry a lost acknowledgment with the same handle. Resolve the same event in authorized history if the handle expires. Use a fresh operation ID for new replies and keep it when reconciling a retry. A reply to a broadcast addresses its original author by default.
 
-```sh
-receipt=$(jq -er '.receipt' detail.json)
-houmao-cccc chat ack --receipt "$receipt"
-```
+## Inspect Recipient Progress
 
-Listing, reading, and replying leave an entry unread. Acknowledge the final-page receipt to clear that one message. After a lost body response, repeat the same detail request. After a lost acknowledgment response, retry the same receipt. If a handle expires, refresh it through a fresh inbox listing or authorized history. If an unsettled receipt expires, open the same message for a fresh receipt. For each new reply, choose a fresh operation ID and reuse it when retrying that reply.
+`chat deliveries --handle HANDLE` shows the newest provider attempts and a bounded recipient page. Use `--recipient ACTOR` to select one row or `--cursor CURSOR` to continue the page. The sender can query its addressed registrations and each addressed recipient can query its own registration. The separately granted `plugin.cccc.chat.deliveries.inspect` action and adapter permission authorize wider inspection.
+
+The recipient row gives CCCC's native status, available provider inbox facts, and independently evidenced Houmao milestones. A count notice confirms the notice handoff. The native message can still have an empty transport state. The `queued` milestone requires an exact durable gateway queue entry. The `presented` milestone requires evidence of the full body in model input. A verified managed recipient can use `chat mark-processed --handle HANDLE` to report that it acted on the message. The report preserves unread status and creates no new chat or prompt. The coverage fields identify unavailable native data, incomplete vendor indexing, and truncated attempts.
+
+An owner can opt in to Codex app-server model-input evidence through the native rollout trace. Houmao matches the returned detail pages against a successful inference for that managed session. Kimi Web's journal can verify a tool result but leaves exact model presentation unknown. [Codex rollout evidence](../run-phase/codex-app-server-service.md) · [Kimi Web journal coverage](../run-phase/kimi-web.md)
+
+The optional adapter runs alongside CCCC under the daemon's local operator account. Give each gateway binding a distinct high-entropy adapter token. Set `progress_endpoint` on the plugin instance and `progress_token` in its existing private credential document. The adapter's owner-private JSON configuration selects `daemon_socket`, `state_dir`, and a list of `registrations`. Each registration contains `group_id`, `actor_id`, `generation`, and `token`. Grant `may_inspect` only to bindings authorized for wider lookup. Start the adapter on loopback with `python -m houmao_cccc.progress_adapter --config PATH --port PORT` from the installed environment. Serve remote connections through an authenticated HTTPS endpoint that forwards only the adapter routes. The daemon socket stays local.
 
 ## Recover History Without Redelivery
 
@@ -156,6 +161,24 @@ houmao-cccc --gateway-url http://127.0.0.1:PORT chat history --event-id EVENT_ID
 History, exact event lookup, and delivery receipt reads are bounded and non-consuming. Page limits range from 1 to 100, subject to negotiated response byte caps. Opaque event references and cursors bind to the owner, instance, Actor generation, and query. Altered or foreign references fail before provider access. Preserve the page query when continuing a cursor. History cursors and receipt references survive a gateway-only restart for the same binding. Message handles are scoped to the current connection.
 
 History reads cannot activate old chat as prompts and do not advance native Mail cursors. The integration offers [explicit deferred Mail](cccc-mail.md) when the provider advertises its complete bounded-read and durable-receipt contract. Content-free native Mail notices use ordinary admission and never consume a batch or import email reminder rules.
+
+## Inspect Signed Message Traces
+
+Use an authorized caller with `plugin.cccc.messages.trace.read` on the selected instance binding. Inspect the current message handle with the CLI or the signed manager path.
+
+```bash
+houmao-cccc --gateway-url "$TARGET_GATEWAY_URL" --signer-binding "$SIGNER_BINDING" \
+    chat trace --handle "$HANDLE"
+
+houmao-mgr --print-json agents single --agent-id "$TARGET_AGENT_ID" access request \
+    --url "$TARGET_GATEWAY_URL" --context-id "$TARGET_CONTEXT_ID" \
+    --generation "$TARGET_GENERATION" --presence "$TARGET_GATEWAY_PRESENCE" \
+    GET "/v1/plugins/$INSTANCE/messages/$HANDLE/trace"
+```
+
+Use the returned `next_cursor` to continue inspection with `--cursor` on the CLI or `cursor` in the HTTP query. A verified record contains the operation, native event, reply parent when applicable, registration, admitted caller, and content or outcome digests. The detached SSHSIG covers the `metadata` object serialized as compact ASCII JSON with sorted keys. Use the returned public key and signature namespace to verify it. Evidence can also be pending, fail verification, or be unavailable for a historical event.
+
+The gateway stores trace evidence in the owner-private state for the selected binding. It rotates the Ed25519 attestation key after 90 days of use and keeps retired public keys for verification. Trace records expire after 180 days by default. Set `trace_retention_days` in the plugin configuration to change that window. Recover a known committed outcome using its retained correlation. Ordinary chat returns message and delivery fields only. [Gateway Authorization Policy](operations/authorization-policy.md)
 
 ## Qualification and Cleanup
 

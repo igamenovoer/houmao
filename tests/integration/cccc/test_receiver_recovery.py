@@ -7,20 +7,22 @@ loopback port, and disposable home. No shared development service is stopped.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
-from typing import Any
 import uuid
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
+from houmao_cccc.progress_adapter import unix_daemon
 
 from tests.integration.cccc.test_receiver_provider import _BINDING_TAG, _gateway_args
 
@@ -431,6 +433,12 @@ def test_lost_ack_and_detail_responses_are_recipient_scoped(provider: _Provider)
         "receiver": "available_read",
         "other": "available_unread",
     }
+    reply_args = {"event_id": event, "operation_id": uuid.uuid4().hex, "text": "Reviewed"}
+    reply = _result(provider.rpc("receiver", "chat.reply", reply_args))
+    assert reply["event"]["data"]["reply_to"] == event
+    assert {row["actor_id"] for row in reply["deliveries"]} == {"sender"}
+    repeat = _result(provider.rpc("receiver", "chat.reply", reply_args))
+    assert repeat["duplicate"] and repeat["event"]["id"] == reply["event"]["id"]
 
 
 def test_group_stop_retires_intake_without_controlling_external_body(provider: _Provider) -> None:
@@ -588,35 +596,56 @@ def test_legacy_receiver_image_imports_only_pending_chat(provider: _Provider) ->
 def test_direct_receipt_expiry_fences_old_generation_and_leaves_no_replay(
     provider: _Provider,
 ) -> None:
-    """A retained direct exposure becomes uncertain after its independent receipt expires."""
+    """Expire one singleton claim while preserving each sibling's independent decision."""
 
     grant = _result(
         provider.rpc("receiver", "lease.acquire", {"transport": "pull", "receiver": "direct"})
     )
     lease = {key: grant[key] for key in ("lease_id", "lease_generation")}
-    event = provider.send()
-    batch = _result(provider.rpc("receiver", "lease.next", lease))
+    events = [provider.send() for _ in range(3)]
+    batches = [
+        _result(provider.rpc("receiver", "lease.next", {**lease, "limit": 1})) for _ in events
+    ]
+    assert [[offer["event_id"] for offer in batch["offers"]] for batch in batches] == [
+        [event] for event in events
+    ]
     _result(provider.rpc("receiver", "lease.release", lease))
+    middle = {"receipt": batches[1]["receipt"]}
+    acknowledged = _result(provider.rpc("receiver", "chat.ack", middle))
     state_path = (
         provider.m_root / "data" / "groups" / provider.group / "state" / "external_receiver.json"
     )
     provider.crash()
     # Restore the same receipt image with only its clock deadline elapsed.
     state = json.loads(state_path.read_bytes())
-    read = next(item for item in state["direct_reads"] if item["receipt"] == batch["receipt"])
+    read = next(item for item in state["direct_reads"] if item["receipt"] == batches[0]["receipt"])
     read["expires_ms"] = 0
     for attempt in state["attempts"]:
         if attempt["id"] in read["attempt_ids"]:
             attempt["deadline_ms"] = 0
     state_path.write_text(json.dumps(state))
     provider.start()
-    receipt = {"receipt": batch["receipt"]}
+    receipt = {"receipt": batches[0]["receipt"]}
     expired = provider.rpc("receiver", "chat.ack", receipt)
     assert expired.status_code == 422 and expired.json()["error"]["code"] == "receipt_expired"
+    assert _result(provider.rpc("receiver", "chat.ack", middle)) == acknowledged
     new_lease = provider.lease("receiver")
+    assert provider.status("receiver", new_lease)["unread_count"] == 2
+    sibling = {"receipt": batches[2]["receipt"]}
+    assert _result(provider.rpc("receiver", "chat.ack", sibling))["acknowledged"] is True
     assert provider.status("receiver", new_lease)["unread_count"] == 1
-    row = provider.receipts(event)[0]
+    row = provider.receipts(events[0])[0]
     assert row["state"] == "uncertain" and row["inbox_state"] == "available_unread"
+    daemon = unix_daemon(provider.m_root / "data" / "daemon" / "ccccd.sock")
+    native = asyncio.run(
+        daemon("ledger_statuses", {"group_id": provider.group, "event_ids": [events[0]]})
+    )
+    assert native["statuses"][events[0]]["obligation_status"]["receiver"]["delivery_state"] == (
+        "ambiguous"
+    )
+    for event in events[1:]:
+        row = provider.receipts(event)[0]
+        assert row["state"] == "direct_read" and row["inbox_state"] == "available_read"
     _result(provider.client.delete(f"/api/v1/groups/{provider.group}/actors/receiver"))
     provider.add_actor("receiver")
     assert provider.rpc("receiver", "chat.ack", receipt).status_code == 404

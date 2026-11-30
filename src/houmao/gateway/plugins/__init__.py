@@ -1,5 +1,12 @@
 """Versioned public SDK for independently installed trusted gateway plugins."""
 
+from houmao.gateway.plugins.attestation import (
+    PLUGIN_ATTESTATION_NAMESPACE,
+    PluginAttestationKey,
+    PluginCaller,
+    plugin_request_caller,
+    verify_plugin_attestation,
+)
 from houmao.gateway.plugins.configuration import load_plugin_configuration
 from houmao.gateway.plugins.contracts import (
     GatewayPlugin,
@@ -39,12 +46,15 @@ from houmao.gateway.plugins.models import (
 from houmao.gateway.plugins.routes import plugin_route_action
 
 __all__ = [
+    "PLUGIN_ATTESTATION_NAMESPACE",
     "PLUGIN_ENTRY_POINT_GROUP",
     "PLUGIN_SDK_VERSION",
     "GatewayPlugin",
     "GatewayPluginConfiguration",
     "GatewayPluginStatusResponse",
     "LoadedPluginDefinition",
+    "PluginAttestationKey",
+    "PluginCaller",
     "PluginChatInboxNotice",
     "PluginConfigurationError",
     "PluginConnectionState",
@@ -70,5 +80,7 @@ __all__ = [
     "PluginWorkerSupervisor",
     "load_plugin_configuration",
     "load_plugin_definition",
+    "plugin_request_caller",
     "plugin_route_action",
+    "verify_plugin_attestation",
 ]

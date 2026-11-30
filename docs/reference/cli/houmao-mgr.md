@@ -25,7 +25,7 @@ Both `houmao-mgr --help` and bare `houmao-mgr` point to the packaged operator ma
 
 ## Output Style
 
-All `houmao-mgr` commands support three output modes controlled by root-level flags:
+All `houmao-mgr` commands support three output modes. Place the print flag before the command or after the final subcommand's arguments.
 
 | Flag | Description |
 |---|---|
@@ -33,11 +33,15 @@ All `houmao-mgr` commands support three output modes controlled by root-level fl
 | `--print-json` | Machine-readable JSON with stable formatting (`indent=2`, `sort_keys=True`). |
 | `--print-fancy` | Rich-formatted output with tables, panels, and colors (requires a terminal that supports ANSI escape codes). |
 
-The flags are mutually exclusive. When none is provided, the `HOUMAO_CLI_PRINT_STYLE` environment variable selects the active mode. Valid values are `plain`, `json`, and `fancy` (case-insensitive). When neither a flag nor the environment variable is set, the default is `plain`.
-
-Resolution precedence: explicit CLI flag → `HOUMAO_CLI_PRINT_STYLE` → `plain`.
+The last explicit print flag wins. Without a flag, `HOUMAO_CLI_PRINT_STYLE` selects `plain`, `json`, or `fancy` (case-insensitive). The default is `plain`. A print flag spelling used as an option value or as a positional argument after `--` stays part of the command input.
 
 Scripts and automation that previously relied on JSON-by-default output must add `--print-json` or set `HOUMAO_CLI_PRINT_STYLE=json` to preserve machine-readable output.
+
+## Help and Usage Errors
+
+Use `--help` on the full command path to discover arguments and inherited options before selecting an agent, initializing a project, or connecting to a service. For example, `houmao-mgr agents single access request --help` shows the request arguments and the parent agent selectors. Executing the request still requires a selector.
+
+In JSON mode, a usage error exits nonzero, leaves stdout empty, and writes one JSON document to stderr. Its `error` object includes the stable `code` (`usage_error`), `reason`, `message`, the deepest recognized `command_path`, any recognized `parameters`, and a copyable `help_command`. Parameters are declared argument and option labels. The diagnostic omits submitted values. Plain and fancy modes show human-readable Click diagnostics.
 
 ## Command Groups
 

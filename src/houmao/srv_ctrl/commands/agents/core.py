@@ -212,6 +212,7 @@ from ..common import (
     set_managed_agent_scope_context,
 )
 from ..output import emit
+from ..invocation import SelectorUsageError
 from ..renderers.receipts import emit_receipt
 from ..project_aware_wording import (
     describe_mailbox_root_selection,
@@ -1657,7 +1658,11 @@ def agents_global_group() -> None:
 
 
 @click.group(name="single")
-@click.option("--agent-id", default=None, help="Authoritative managed-agent id.")
+@click.option(
+    "--agent-id",
+    default=None,
+    help="Authoritative managed-agent ID. Choose one of --agent-id or --agent-name.",
+)
 @click.option(
     "--agent-name",
     default=None,
@@ -1679,10 +1684,15 @@ def agents_single_group(
 
     if target_tmux_session is not None:
         if ctx.invoked_subcommand != "gateway":
-            raise click.UsageError("`--target-tmux-session` requires a gateway command.")
+            raise SelectorUsageError(
+                "`--target-tmux-session` requires a gateway command.", "--target-tmux-session"
+            )
         if agent_id is not None or agent_name is not None:
-            raise click.UsageError(
-                "Use exactly one of `--agent-id`, `--agent-name`, or `--target-tmux-session`."
+            raise SelectorUsageError(
+                "Use exactly one of `--agent-id`, `--agent-name`, or `--target-tmux-session`.",
+                "--agent-id",
+                "--agent-name",
+                "--target-tmux-session",
             )
     selected_agent_id, selected_agent_name = resolve_managed_agent_selector(
         agent_id=agent_id,

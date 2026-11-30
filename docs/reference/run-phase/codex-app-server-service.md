@@ -27,6 +27,10 @@ The native approval policy applies to the whole service. The owner declines requ
 
 Qualified managed usage comes from the native rollout's response records for the exact turn. The authenticated gateway and passive server return those records by managed request ID. The collector waits for the corresponding rollout boundary before finalizing usage. [Usage Records](usage-records.md)
 
+## CCCC Model-Input Evidence
+
+To observe when an addressed CCCC message reaches the model through a command result, set `CODEX_ROLLOUT_TRACE_ROOT` in the launch environment to an existing owner-private directory. Codex writes native traces to that directory, including prompt and tool content. The gateway checks successful provider requests for the current service incarnation and shares only matching evidence IDs with the plugin. Supported compressed trace bundles require the local `zstd` executable. Missing, incomplete, oversized, or unsupported native evidence leaves the presentation milestone unknown.
+
 ## Detach and Exact Resume
 
 Gateway detach leaves the native connection under the owner. `interrupt` targets the current turn on the recorded thread. Stop closes the owned process. Exact relaunch establishes a new service incarnation after verifying the saved native thread and its workspace in the private home.

@@ -2,7 +2,7 @@
 
 ## Why
 
-Senders need to see what happened to a Send in the CCCC interface and ask their own gateway for recipient details without asking each peer to reply. In the four-agent CUDA run all 47 addressed copies reached their inboxes, yet two agents made 24 rejected attempts to transcribe signed ACK receipts. CCCC also recorded C’s linked reply to B while the original Send had no native transport receipt for C. [Run report](../../../.imsight-arts/project-mgr/agent-driven-testing/reports/20261129T160817Z-WXFssGng.md) · [Original Send in the retained group](http://127.0.0.1:8853/?group=g_eaa1dcb77dff&event=500e03e42b3948f89d6ff0a7fd10e87a)
+Senders need to see what happened to a Send in the CCCC interface and ask their own gateway for recipient details without asking each peer to reply. In the four-agent CUDA run all 47 addressed copies reached their inboxes, yet two agents made 24 rejected attempts to transcribe signed ACK receipts. CCCC also recorded C’s linked reply to B while the original Send had no native transport receipt for C. [Run report](../../../../.imsight-arts/project-mgr/agent-driven-testing/reports/20261129T160817Z-WXFssGng.md) · [Original Send in the retained group](http://127.0.0.1:8853/?group=g_eaa1dcb77dff&event=500e03e42b3948f89d6ff0a7fd10e87a)
 
 ## What Changes
 
@@ -33,4 +33,4 @@ All changes extend existing capabilities.
 
 All implementation work belongs in Houmao, including a trusted adapter at the CCCC daemon for native status lookup and vendor ledger access. The CCCC source, Web interface, receiver patch series, and wire protocol require zero changes. Managed inboxes use the already-qualified receiver. The native status and vendor extension contracts also receive coverage against stock CCCC. Qualification includes the stock interface, a 100-member broadcast, independent package installs, and the four-peer instructional case.
 
-This change builds on the implemented, unarchived `replace-cccc-chat-prompts-with-inbox-notices`. Its deltas use that change as the effective baseline. Integrate its specs first, then these deltas, so the earlier final-page receipt requirement cannot overwrite the handle contract. [Predecessor](../replace-cccc-chat-prompts-with-inbox-notices/proposal.md)
+This change builds on the implemented, unarchived `replace-cccc-chat-prompts-with-inbox-notices`. Its deltas use that change as the effective baseline. Integrate its specs first, then these deltas, so the earlier final-page receipt requirement cannot overwrite the handle contract. [Predecessor](../../replace-cccc-chat-prompts-with-inbox-notices/proposal.md)

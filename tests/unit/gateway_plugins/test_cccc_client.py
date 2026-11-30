@@ -399,7 +399,21 @@ def test_delivery_lookup_preserves_provider_order(
         {"attempt_id": "z", "state": "accepted"},
         {"attempt_id": "a", "state": "refused"},
     ]
-    plugin._call = AsyncMock(return_value={"deliveries": deliveries, "has_more": True})
+    plugin._call = AsyncMock(
+        side_effect=[
+            {"deliveries": deliveries, "has_more": True},
+            {
+                "messages": [
+                    {
+                        "by": plugin._config().actor_id,
+                        "data": {
+                            "client_id": f"external:{plugin._config().actor_generation}:chat.send:op"
+                        },
+                    }
+                ]
+            },
+        ]
+    )
     app = FastAPI()
     app.include_router(plugin.router, prefix="/v1/plugins/team")
     with TestClient(app) as gateway:
@@ -407,7 +421,10 @@ def test_delivery_lookup_preserves_provider_order(
             "/v1/plugins/team/chat/deliveries", params={"event_ref": event_ref, "limit": 2}
         )
 
-    plugin._call.assert_awaited_once_with("chat.deliveries", {"event_id": "event-1", "limit": 2})
+    assert [entry.args for entry in plugin._call.await_args_list] == [
+        ("chat.deliveries", {"event_id": "event-1", "limit": 2}),
+        ("chat.history", {"event_id": "event-1"}),
+    ]
     assert response.status_code == 200
     assert response.json()["deliveries"] == deliveries
     assert response.json()["has_more"] is True
@@ -506,11 +523,10 @@ def test_cli_delivery_scope_errors_guide_to_authorized_history(
     args = ["--gateway-url", "http://127.0.0.1:9000", "chat", "deliveries", option, target]
     assert modules.cli.run(args, transport=transport) == 1
     output = capsys.readouterr().out
-    assert json.loads(output) == {
-        "error_code": code,
-        "status": status,
-        "guidance": "Select the exact message in authorized CCCC chat history.",
-    }
+    failure = json.loads(output)
+    assert failure["error_code"] == code and failure["status"] == status
+    assert failure["dispatch_outcome"] == "not_sent" and failure["retryable"] is False
+    assert failure["recovery"]["action"] == "refresh_handle"
     assert target not in output and "private-guidance" not in output
 
 
@@ -532,12 +548,12 @@ def test_cli_help_and_version_are_local(
     gateway, direct = help_text.split("Direct commands", maxsplit=1)
     assert "Gateway commands" in gateway and "--signer-binding" in gateway
     assert "The instance selects the Group" in gateway and "event.handle" in gateway
-    assert len([line for line in gateway.splitlines() if line.startswith("  houmao-cccc ")]) == 9
-    assert "chat reply --event-ref" in direct and "chat deliveries --event-id" in direct
+    assert "chat deliveries --handle \"$HANDLE\" --recipient \"$PEER\"" in gateway
+    assert "chat mark-processed --handle" in gateway
+    assert "chat reply --handle" in direct and "chat deliveries --event-id" in direct
     for line in help_text.splitlines():
         if line.startswith("  houmao-cccc "):
-            shell = line.replace("$RECEIPT", "ack_cccc.example")
-            arguments = modules.cli._parser().parse_args(shlex.split(shell)[1:])
+            arguments = modules.cli._parser().parse_args(shlex.split(line)[1:])
             modules.cli._request(arguments, direct=arguments.direct_profile is not None)
 
     for command, expected in [
@@ -713,6 +729,53 @@ def test_cli_uses_exact_signer_bound_https_base(
     open_request.assert_not_called()
 
 
+def test_cli_trace_uses_shared_proof_for_the_exact_selected_message(
+    modules: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bind the explicit trace route and continuation to the selected caller proof."""
+
+    base_url = "https://gateway.example/agent"
+    signer_binding = tmp_path / "signer.json"
+    signer_binding.write_text(
+        json.dumps(
+            {
+                "base_url": base_url,
+                "owner": {"agent_id": "agent", "context_id": "context"},
+                "purpose": "caller",
+                "private_key_path": str(tmp_path / "key"),
+            }
+        )
+    )
+    signer_binding.chmod(0o600)
+    proof = Mock(return_value={})
+    open_request = Mock(return_value=b'{"records":[]}')
+    monkeypatch.setattr(modules.cli.GatewayClient, "caller_proof_headers", proof)
+    monkeypatch.setattr(modules.cli.GatewayClient, "_open_request", open_request)
+    handle = "msg_team.AAAAAAAAAAAAAAAA"
+    assert (
+        modules.cli.run(
+            [
+                "--signer-binding",
+                str(signer_binding),
+                "chat",
+                "trace",
+                "--handle",
+                handle,
+                "--cursor",
+                "next-page",
+            ]
+        )
+        == 0
+    )
+    target = f"/v1/plugins/team/messages/{handle}/trace?cursor=next-page"
+    proof.assert_called_once_with("GET", target, b"")
+    assert open_request.call_args.kwargs["request_obj"].full_url == base_url + target
+    assert json.loads(capsys.readouterr().out) == {"records": []}
+
+
 def test_cli_uses_unsigned_loopback_https_proxy_prefix(
     modules: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -747,7 +810,6 @@ def test_managed_cli_notice_commands_use_scoped_gateway(
     monkeypatch.setattr(modules.cli, "managed_self_gateway_client", selected)
     monkeypatch.setattr(modules.cli, "invoke_direct", direct)
     handle = f"msg_{instance}.example"
-    receipt = f"ack_{instance}.provider-receipt"
     inbox_flags = ["--instance", instance] if instance != "cccc" else []
     reply = [
         "chat",
@@ -773,13 +835,13 @@ def test_managed_cli_notice_commands_use_scoped_gateway(
             "GET",
             f"/messages/{handle}",
             None,
-            {"text": "Read this.", "complete": True, "receipt": receipt},
+            {"text": "Read this.", "complete": True},
         ),
         (
-            ["chat", "ack", "--receipt", receipt],
+            ["chat", "ack", "--handle", handle],
             "POST",
             "/chat/ack",
-            {"receipt": receipt},
+            {"handle": handle},
             {"event_id": "event-1", "acknowledged": True},
         ),
         (
@@ -945,10 +1007,10 @@ def test_cli_retires_managed_queue_commands(
         (["chat", "inbox", "--limit", "0"], "invalid_inbox_limit"),
         (["chat", "inbox", "--max-bytes", "1048577"], "invalid_byte_budget"),
         (["chat", "details", "--handle", "msg_team.example", "--cursor", ""], "invalid_cursor"),
-        (["chat", "ack", "--receipt", "private-legacy-receipt"], "invalid_receipt"),
+        (["chat", "ack", "--handle", "private-legacy-receipt"], "invalid_message_handle"),
         (
-            ["--instance", "team", "chat", "ack", "--receipt", "ack_cccc.private"],
-            "receipt_instance_mismatch",
+            ["--instance", "team", "chat", "ack", "--handle", "msg_cccc.private"],
+            "handle_instance_mismatch",
         ),
     ],
 )
@@ -959,7 +1021,7 @@ def test_cli_rejects_invalid_inbox_arguments_before_transport(
     flags: list[str],
     error_code: str,
 ) -> None:
-    """Keep bounds, instance scope, and private receipt input local."""
+    """Keep bounds, instance scope, and malformed handles local."""
 
     load = Mock(side_effect=AssertionError("unexpected gateway resolution"))
     monkeypatch.setattr(modules.cli, "_bound_client", load)
@@ -969,10 +1031,30 @@ def test_cli_rejects_invalid_inbox_arguments_before_transport(
     load.assert_not_called()
 
 
-def test_cli_ack_loss_preserves_receipt_for_an_explicit_retry(
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["ack", "--receipt", "private-retired-receipt"],
+        ["ack", "--handle", "msg_team.aaa", "--handle", "msg_team.bbb"],
+        ["reply", "--event-ref", "private-retired-ref", "--operation-id", "one", "--text", "x"],
+    ],
+)
+def test_cli_rejects_retired_chat_selectors(
+    modules: SimpleNamespace, capsys: pytest.CaptureFixture[str], args: list[str]
+) -> None:
+    """Reject retired and repeated options without exposing their input values."""
+
+    with pytest.raises(SystemExit) as failure:
+        modules.cli.run(["chat", *args])
+    assert failure.value.code == 2
+    error = capsys.readouterr().err
+    assert "private" not in error and "msg_team" not in error
+
+
+def test_cli_ack_loss_preserves_explicit_handle_retry(
     modules: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A lost acknowledgement response sends no automatic retry and hides the receipt."""
+    """A lost acknowledgment response sends no automatic retry and hides the handle."""
 
     calls = []
 
@@ -988,18 +1070,15 @@ def test_cli_ack_loss_preserves_receipt_for_an_explicit_retry(
             "http://127.0.0.1:9000",
             "chat",
             "ack",
-            "--receipt",
-            "ack_team.private-receipt",
+            "--handle",
+            "msg_team.private-handle",
         ],
         transport=httpx.MockTransport(lose_response),
     )
     assert result == 1 and calls == ["/v1/plugins/team/chat/ack"]
     error = capsys.readouterr().err
-    assert json.loads(error) == {
-        "error_code": "gateway_unavailable",
-        "retryable": True,
-        "dispatch_outcome": "unknown",
-    }
+    assert json.loads(error)["error_code"] == "gateway_unavailable"
+    assert json.loads(error)["dispatch_outcome"] == "unknown"
     assert "private" not in error
 
 
@@ -1052,7 +1131,7 @@ def test_managed_cli_gets_send_token_through_one_selected_client(
         ("forbidden", 0, "gateway_request_failed", "not_sent"),
         ("discovery_lost", 0, "gateway_unavailable", "not_sent"),
         ("malformed_token", 0, "invalid_members_response", "not_sent"),
-        ("stale_token", 1, "stale_connection_token", None),
+        ("stale_token", 1, "stale_connection_token", "not_sent"),
         ("lost_mutation", 1, "gateway_unavailable", "unknown"),
     ],
 )
@@ -1156,14 +1235,11 @@ def test_cli_retains_safe_uncertainty_and_caller_operation_id(
     )
     output = capsys.readouterr().out
     assert result == 1
-    assert json.loads(output) == {
-        "error_code": "provider_unavailable",
-        "status": 503,
-        "retryable": True,
-        "dispatch_outcome": "unknown",
-        "operation_id": "operation-1",
-        "connection_token": "connection",
-    }
+    failure = json.loads(output)
+    assert failure["error_code"] == "provider_unavailable" and failure["status"] == 503
+    assert failure["retryable"] is False and failure["dispatch_outcome"] == "unknown"
+    assert failure["operation_id"] == "operation-1" and "connection_token" not in failure
+    assert failure["recovery"]["action"] == "reconcile"
     assert "private" not in output
 
 
@@ -1900,13 +1976,23 @@ def test_cli_direct_members_and_native_delivery_target(
         == 0
     )
     assert calls[-1] == ("chat.deliveries", {"event_id": "native-event", "limit": 2})
-    assert json.loads(capsys.readouterr().out) == replies["chat.deliveries"]
+    result = json.loads(capsys.readouterr().out)
+    assert result.pop("coverage") == {
+        "receipts": "receiver",
+        "native_status": "unavailable",
+        "vendor_progress": "unavailable",
+    }
+    assert result == replies["chat.deliveries"]
 
 
-def test_direct_pull_keeps_batch_order_and_reference_across_invocations(
-    modules: SimpleNamespace, direct_profile: list[str], capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("tail", ["empty", "lost_response", "retired_batch"])
+def test_direct_pull_keeps_order_and_singleton_handles_across_invocations(
+    modules: SimpleNamespace,
+    direct_profile: list[str],
+    capsys: pytest.CaptureFixture[str],
+    tail: str,
 ) -> None:
-    """Release the temporary claim lease, then acknowledge and reply by exact references."""
+    """Claim individually, then acknowledge the middle message and retry its linked reply."""
 
     calls: list[tuple[str, dict[str, Any]]] = []
     lease = {"lease_id": "lease-1", "lease_generation": 7}
@@ -1915,13 +2001,19 @@ def test_direct_pull_keeps_batch_order_and_reference_across_invocations(
             **_PROVIDER_BINDING,
             "lease_generation": 7,
             "sequence": sequence,
+            "event_id": f"event-{sequence}",
+            "attempt_id": f"attempt-{sequence}",
             "sender": sender,
             "timestamp": timestamp,
             "message_mode": "request_reply",
             "text": f"text-{sequence}",
             "event_ref": f"ref-{sequence}",
         }
-        for sequence, sender, timestamp in [(8, "alice", "t2"), (9, "bob", "t1")]
+        for sequence, sender, timestamp in [
+            (8, "alice", "t2"),
+            (9, "bob", "t1"),
+            (10, "cara", "t3"),
+        ]
     ]
     replies = {
         "binding": _PROVIDER_BINDING,
@@ -1938,62 +2030,75 @@ def test_direct_pull_keeps_batch_order_and_reference_across_invocations(
             "limits": {"max_batch_messages": 4, "max_batch_bytes": 8192},
         },
         "lease.acquire": {**lease, "expires_in_seconds": 45},
-        "lease.next": {"offers": offers, "receipt": "receipt-8-9"},
         "lease.release": {"released": True},
-        "chat.ack": {"receipt": "receipt-8-9", "acknowledged": True, "attempt_ids": ["a", "b"]},
+        "chat.ack": {"receipt": "receipt-9", "acknowledged": True, "attempt_ids": ["attempt-9"]},
         "chat.reply": {"stored": True},
     }
+    next_offers = iter(offers)
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/prefix/api/v1/external-receiver/v2/rpc"
         assert request.headers["Authorization"] == "Bearer synthetic-grant"
         envelope = json.loads(request.content)
-        calls.append((envelope["operation"], envelope["arguments"]))
-        return httpx.Response(200, json={"ok": True, "result": replies[envelope["operation"]]})
+        operation = envelope["operation"]
+        calls.append((operation, envelope["arguments"]))
+        if operation == "lease.next":
+            offer = next(next_offers, None)
+            if offer is None and tail == "lost_response":
+                raise httpx.ReadError("Private transport error", request=request)
+            if offer is None and tail == "retired_batch":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"offers": offers[:2], "receipt": "historic"}},
+                )
+            result = (
+                {"offers": [offer], "receipt": f"receipt-{offer['sequence']}"}
+                if offer
+                else {"offers": [], "receipt": None}
+            )
+        else:
+            result = replies[operation]
+        return httpx.Response(200, json={"ok": True, "result": result})
 
     transport = httpx.MockTransport(handler)
-    assert modules.cli.run([*direct_profile, "chat", "pull"], provider_transport=transport) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result == {
-        "messages": [
-            {
-                "sender": "alice",
-                "timestamp": "t2",
-                "mode": "request_reply",
-                "text": "text-8",
-                "event_ref": "ref-8",
-            },
-            {
-                "sender": "bob",
-                "timestamp": "t1",
-                "mode": "request_reply",
-                "text": "text-9",
-                "event_ref": "ref-9",
-            },
-        ],
-        "receipt": "receipt-8-9",
-    }
-    assert calls[2:] == [
-        ("lease.acquire", {"receiver": "direct", "transport": "pull"}),
-        ("lease.next", {**lease, "limit": 4, "max_bytes": 8192}),
-        ("lease.release", lease),
+    pull = [*direct_profile, "chat", "pull", "--max-bytes", "4096"]
+    assert modules.cli.run(pull, provider_transport=transport) == 0
+    public = capsys.readouterr().out
+    result = json.loads(public)
+    assert result["selection"] == ("no_offer" if tail == "empty" else "interrupted")
+    assert len(public.encode().rstrip(b"\n")) <= 4096
+    assert [message["event_id"] for message in result["messages"]] == [
+        "event-8",
+        "event-9",
+        "event-10",
     ]
+    assert [message["timestamp"] for message in result["messages"]] == ["t2", "t1", "t3"]
+    assert len({message["handle"] for message in result["messages"]}) == 3
+    assert "receipt" not in public and "ref-9" not in public
+    assert calls[2] == ("lease.acquire", {"receiver": "direct", "transport": "pull"})
+    assert [op for op, _ in calls[3:-1]] == ["lease.next"] * 4
+    assert all(arguments["limit"] == 1 for _, arguments in calls[3:-1])
+    budgets = [arguments["max_bytes"] for _, arguments in calls[3:-1]]
+    assert budgets == sorted(budgets, reverse=True) and len(set(budgets)) == 4
+    assert calls[-1] == ("lease.release", lease)
+    handle = result["messages"][1]["handle"]
     assert (
         modules.cli.run(
-            [*direct_profile, "chat", "ack", "--receipt", result["receipt"]],
+            [*direct_profile, "chat", "ack", "--handle", handle],
             provider_transport=transport,
         )
         == 0
     )
-    assert calls[-1] == ("chat.ack", {"receipt": "receipt-8-9"})
+    assert calls[-1] == ("chat.ack", {"receipt": "receipt-9"})
+    assert json.loads(capsys.readouterr().out) == {"event_id": "event-9", "acknowledged": True}
     assert (
         modules.cli.run(
             [
                 *direct_profile,
                 "chat",
                 "reply",
-                "--event-ref",
-                result["messages"][1]["event_ref"],
+                "--handle",
+                handle,
                 "--operation-id",
                 "reply-9",
                 "--text",
@@ -2007,6 +2112,26 @@ def test_direct_pull_keeps_batch_order_and_reference_across_invocations(
         "chat.reply",
         {"event_ref": "ref-9", "operation_id": "reply-9", "text": "done"},
     )
+    capsys.readouterr()
+
+    profile = Path(direct_profile[1])
+    state = profile.with_name(f".{profile.name}.chat-handles")
+    assert state.stat().st_mode & 0o777 == 0o700
+    record = state / handle
+    assert record.stat().st_mode & 0o777 == 0o600
+    original = record.read_bytes()
+    retired = {**json.loads(original), "attempt_ids": ["attempt-8", "attempt-9"]}
+    record.write_text(json.dumps(retired))
+    first = len(calls)
+    ack_again = [*direct_profile, "chat", "ack", "--handle", handle]
+    assert modules.cli.run(ack_again, provider_transport=transport) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "message_handle_stale"
+    assert [op for op, _ in calls[first:]] == ["binding", "capabilities"]
+    record.write_bytes(original)
+    os.utime(record, (1, 1))
+    assert modules.cli.run(ack_again, provider_transport=transport) == 1
+    assert json.loads(capsys.readouterr().err)["error_code"] == "message_handle_stale"
+    assert calls[-1][0] == "capabilities"
 
 
 def test_direct_profile_rejects_local_and_provider_actor_mismatch(

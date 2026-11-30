@@ -7,9 +7,9 @@ import re
 from typing import TYPE_CHECKING, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from houmao.gateway.plugins import plugin_route_action
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from houmao.gateway.plugins import plugin_route_action
 from houmao_cccc.client import ProviderError
 
 if TYPE_CHECKING:
@@ -21,14 +21,15 @@ _MAX_MESSAGES = 100
 _MAX_RESPONSE_BYTES = 1048576
 _DEFAULT_MESSAGES = 10
 _DEFAULT_RESPONSE_BYTES = 8192
+_MAX_ACK_PAGES = 4096
 _TOKEN = re.compile(r"[A-Za-z0-9_.~-]+")
 
 
 class InboxAckRequest(BaseModel):
-    """Select one exact receipt issued for a complete detail result."""
+    """Select a live handle for one addressed copy."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    receipt: str = Field(min_length=1, max_length=_MAX_TOKEN_LENGTH)
+    handle: str = Field(min_length=1, max_length=128)
 
 
 class InboxHeader(BaseModel):
@@ -257,16 +258,28 @@ class ChatInbox:
         event_id = plugin._handle_event_id(handle)
         self._require()
         budget = self._byte_budget(max_bytes)
-        instance = plugin._context().instance_id
-        receipt_prefix = f"ack_{instance}."
-        selector = "" if instance == "cccc" else f" --instance {instance}"
-        ack_command = f"houmao-cccc{selector} chat ack --receipt RECEIPT"
-        response_reserve = (
-            self._handle_reserve()
-            + len(receipt_prefix)
-            + _response_size({"ack_command": ack_command})
-            - 1
-        )
+        guidance: dict[str, JsonValue] = {
+            "ack_command": "houmao-cccc chat ack --handle HANDLE",
+            "processed_command": "houmao-cccc chat mark-processed --handle HANDLE",
+            "deliveries_command": "houmao-cccc chat deliveries --handle HANDLE",
+        }
+        reserve = self._handle_reserve() + _response_size(guidance) - 1
+        try:
+            detail = await self._provider_detail(event_id, budget, cursor, reserve)
+            result = detail.model_dump(mode="json", exclude={"receipt"})
+            result.update(guidance, handle=handle)
+            response = self._checked_response(result, budget)
+            plugin._remember_body_page(request, cursor, response)
+            return response
+        except ProviderError as exc:
+            raise self._error(exc) from None
+
+    async def _provider_detail(
+        self, event_id: str, budget: int, cursor: str | None, response_reserve: int = 0
+    ) -> InboxDetail:
+        """Validate one bounded provider page while keeping its receipt private."""
+
+        plugin = self._plugin()
         arguments: dict[str, JsonValue] = {
             "binding_tag": plugin._binding_tag(),
             "event_id": event_id,
@@ -284,45 +297,78 @@ class ChatInbox:
                 or (not detail.complete and (not detail.text or detail.cursor == cursor))
                 or (
                     detail.receipt is not None
-                    and (
-                        not detail.complete
-                        or len(receipt_prefix) + len(detail.receipt) > _MAX_TOKEN_LENGTH
-                        or _TOKEN.fullmatch(detail.receipt) is None
-                    )
+                    and (not detail.complete or _TOKEN.fullmatch(detail.receipt) is None)
                 )
             ):
                 raise ProviderError("invalid_provider_response")
-            result = detail.model_dump(mode="json")
-            result["handle"] = handle
-            if detail.receipt is not None:
-                result["receipt"] = receipt_prefix + detail.receipt
-                result["ack_command"] = ack_command
-            return self._checked_response(result, budget)
+            return detail
         except (ValidationError, UnicodeEncodeError):
-            raise self._error(ProviderError("invalid_provider_response")) from None
-        except ProviderError as exc:
-            raise self._error(exc) from None
+            raise ProviderError("invalid_provider_response") from None
+
+    async def _ack_receipt(self, event_id: str) -> str:
+        """Follow a bounded chain of private pages until the provider can issue a receipt."""
+
+        budget = self.limits()["max_inbox_bytes"]
+        cursor = None
+        body_bytes: int | None = None
+        served_bytes = 0
+        seen_cursors: set[str] = set()
+        for _ in range(_MAX_ACK_PAGES):
+            detail = await self._provider_detail(event_id, budget, cursor)
+            if body_bytes is None:
+                body_bytes = detail.body_bytes
+            served_bytes += len(detail.text.encode())
+            if detail.body_bytes != body_bytes or served_bytes > body_bytes:
+                raise ProviderError("invalid_provider_response")
+            cursor = detail.cursor
+            if cursor is None:
+                if served_bytes != body_bytes:
+                    raise ProviderError("invalid_provider_response")
+                if detail.receipt is None:
+                    raise ProviderError("message_not_addressed", 403)
+                return detail.receipt
+            if cursor in seen_cursors:
+                raise ProviderError("invalid_provider_response")
+            seen_cursors.add(cursor)
+        raise ProviderError("content_limit", 422)
+
+    async def _acknowledge_event(self, event_id: str, receipt: str) -> dict[str, JsonValue]:
+        """Commit one private receipt and confirm it names the selected event."""
+
+        plugin = self._plugin()
+        raw = await plugin._call(
+            "chat.inbox.ack",
+            {"binding_tag": plugin._binding_tag(), "receipt": receipt},
+            mutation=True,
+        )
+        try:
+            result = InboxAck.model_validate(raw)
+            if result.event_id != event_id:
+                raise ValueError("The result selects a different message")
+            return result.model_dump(mode="json")
+        except (ValueError, ValidationError):
+            raise ProviderError("invalid_provider_response", outcome="unknown") from None
 
     async def acknowledge(self, request: Request, body: InboxAckRequest) -> dict[str, JsonValue]:
         """Commit or reconcile an acknowledgment under this exact logical binding."""
 
         plugin = self._plugin()
         plugin._queries(request, set())
-        prefix = f"ack_{plugin._context().instance_id}."
-        raw = body.receipt.removeprefix(prefix)
-        if raw == body.receipt or _TOKEN.fullmatch(raw) is None:
-            raise HTTPException(422, detail={"error_code": "receipt_scope_error"})
+        event_id = plugin._handle_event_id(body.handle)
         self._require()
         try:
-            result = await plugin._call(
-                "chat.inbox.ack",
-                {"binding_tag": plugin._binding_tag(), "receipt": raw},
-                mutation=True,
-            )
-            return InboxAck.model_validate(result).model_dump(mode="json")
-        except ValidationError:
-            raise self._error(
-                ProviderError("invalid_provider_response", outcome="unknown")
-            ) from None
+            intent = plugin._trace_begin(request, "ack", event_id, event_id=event_id)
+            receipt = await self._ack_receipt(event_id)
+            plugin._handle_event_id(body.handle)
+            try:
+                result = await self._acknowledge_event(event_id, receipt)
+            except ProviderError as exc:
+                if exc.code != "inbox_receipt_expired" or exc.outcome != "not_sent":
+                    raise
+                receipt = await self._ack_receipt(event_id)
+                plugin._handle_event_id(body.handle)
+                result = await self._acknowledge_event(event_id, receipt)
+            plugin._trace_finish(intent, event_id, result)
+            return result
         except ProviderError as exc:
             raise self._error(exc) from None

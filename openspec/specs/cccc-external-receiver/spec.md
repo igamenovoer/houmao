@@ -8,18 +8,24 @@ Define the provider-side contract that lets an external gateway receive CCCC del
 
 ### Requirement: Receiver Compatibility Is Explicitly Negotiated
 
-The integration SHALL verify external receiver protocol v2, the capabilities required for the selected transport and client, the selected Actor generation, and finite limits before enabling delivery. Incompatibility SHALL produce an explicit diagnostic and leave the affected receiver operation unavailable.
+The integration SHALL verify protocol v2, Actor generation, negotiated limits and the existing operations required by each receiver mode. Gateway chat SHALL require `chat_inbox_notices_v1`. Houmao SHALL implement handles and progress against the shipped CCCC interfaces and vendor namespace without an additional CCCC patch.
 
 #### Scenario: Stock Service Lacks the Receiver Interface
 
 - **WHEN** a healthy CCCC service does not advertise the required receiver contract
-- **THEN** the client reports receiver incompatibility before receiving chat
+- **THEN** the client reports managed receiver incompatibility before receiving chat, independently of support for native status and vendor ledger events on stock CCCC
 - **AND THEN** it excludes human Web messaging, administrator MCP, terminal injection, and body-specific native receivers as substitutes
 
 #### Scenario: Protocol Version Is Unsupported
 
 - **WHEN** the service advertises an unsupported protocol version or omits a required capability for the selected transport or client
-- **THEN** the affected operations remain unavailable with a safe compatibility diagnostic
+- **THEN** the affected operations remain unavailable with a safe compatibility diagnostic before any claim or mutation
+
+#### Scenario: Either End Has Only Full-Message Gateway Delivery
+
+- **WHEN** a new plugin connects to an older receiver or an old gateway requests a chat lease from the upgraded provider
+- **THEN** gateway chat fails with a compatibility diagnostic before any full-body offer or prompt
+- **AND** independently qualified direct pull and Mail remain separately identified
 
 ### Requirement: Provider Credentials Authorize One Actor Registration
 
@@ -47,13 +53,12 @@ An externally controlled Actor SHALL identify its receive capability separately 
 
 ### Requirement: One Current Receiver Lease Controls Intake
 
-CCCC SHALL allow one active intake lease per Actor registration across gateways and direct clients. Each lease SHALL authorize one transport for a finite generation. CCCC SHALL fence retired polls, streams, batch starts, and gateway outcomes. Replacement receivers SHALL wait for release or expiry, with early takeover reserved to a CCCC operator.
+CCCC SHALL allow one active intake lease per Actor registration across gateway and direct clients. Each lease SHALL authorize a transport and fence retired streams, polls, notice starts and settlements, or direct claims. A replacement SHALL wait for release or expiry unless a CCCC operator authorizes takeover.
 
 #### Scenario: Two Receivers Claim the Same Actor
 
-- **WHEN** a gateway or direct CLI tries to acquire intake while another receiver holds a valid lease for the same Actor
-- **THEN** the second receiver receives an explicit lease conflict
-- **AND THEN** one lease exclusively authorizes claiming and starting each delivery
+- **WHEN** a gateway or direct client requests intake while another holds the valid lease
+- **THEN** it receives a lease conflict and the current receiver retains exclusive intake authority
 
 #### Scenario: Gateway Crashes Before Its Lease Expires
 
@@ -86,56 +91,22 @@ CCCC SHALL allow one active intake lease per Actor registration across gateways 
 
 ### Requirement: Delivery Offers Are Bounded and Attempt-Scoped
 
-Each chat offer SHALL identify the Actor registration, lease generation, attempt, native event, delivery order, original CCCC timestamp, delivery mode, and finite validity. It SHALL carry the sender, text, and reply ancestry when present. The provider and receiver SHALL enforce negotiated limits on payloads and outstanding offers. Expired or invalid offers SHALL be ineligible for body dispatch.
+Managed gateway offers SHALL contain bounded count and notice-correlation data for the current registration and lease. Direct pull offers SHALL contain the existing bounded sender, text, timestamp, mode, ancestry and delivery reference. Each receiver SHALL validate scope and validity for its selected contract.
 
 #### Scenario: Offer Exceeds the Event Envelope Limit
 
-- **WHEN** a delivery offer cannot fit the negotiated gateway envelope budget
-- **THEN** the attempt reports a permanent size error without partial prompt delivery
+- **WHEN** the addressed event is larger than the notice budget or the selected detail page size
+- **THEN** its gateway notice still carries only count information and the stored body is retrievable in bounded pages
+- **AND** direct pull continues to enforce its own negotiated offer size
 
 #### Scenario: Offer Deadline Expires Before Dispatch
 
-- **WHEN** a staged chat offer loses its validity before handoff starts
-- **THEN** the receiver discards the stale offer and can claim still-pending work only through a current lease
-
-### Requirement: Success Means Confirmed Ordinary Handoff
-
-Before attempting body delivery, a receiver SHALL durably register with CCCC the exact ordered set of attempts it will dispatch together. CCCC SHALL settle that set together after confirmed ordinary handoff to the body that passed its final readiness check. Houmao-local queue admission, stream or pull receipt, and provider storage SHALL remain distinct from confirmed handoff and task completion.
-
-#### Scenario: Ready Body Confirms Handoff
-
-- **WHEN** a current receiver confirms ordinary handoff of a registered batch to a ready body
-- **THEN** CCCC records accepted handoff for every exact attempt in that batch
-- **AND THEN** the provider tracks any later reply or task completion separately
-
-#### Scenario: Adapter Can Only Confirm Queued Work
-
-- **WHEN** a body adapter reports queued work without qualified native handoff evidence by the confirmation deadline
-- **THEN** the receiver reports failure or uncertainty according to whether the adapter can establish that no handoff occurred
-
-#### Scenario: Readiness Changes Before Any Handoff
-
-- **WHEN** a registered batch encounters a definitive ready-only refusal before the body can receive it
-- **THEN** CCCC records the dispatch as having had no handoff and allows the same receiver to defer that exact batch until readiness returns
-- **AND THEN** only a new fenced start can authorize the later dispatch
-
-#### Scenario: Hermes Accepts an Exact Registered Batch Into Its Native Queue
-
-- **WHEN** a current receiver dispatches a registered ordered batch to a Hermes TUI that passed its native idle check
-- **AND WHEN** Houmao verifies a durable native queue receipt for that batch and its captured body
-- **THEN** CCCC records accepted handoff for every attempt in that batch
-- **AND THEN** a queued entry remains with the native authority and is ineligible for automatic redelivery
-- **AND THEN** receipt acceptance does not claim turn start, a reply, or task completion
-
-#### Scenario: Hermes Queue Acknowledgment Is Unresolved
-
-- **WHEN** a Hermes submission may have reached the native queue but the receiver cannot verify that exact admission
-- **THEN** the provider records uncertainty for that dispatch
-- **AND THEN** it does not enqueue another attempt automatically
+- **WHEN** an unstarted notice offer expires
+- **THEN** that offer loses dispatch authority and the retained chat can still be listed under a valid binding
 
 ### Requirement: Body Loss Before Confirmation Fails the Attempt
 
-After dispatch start, body death, replacement, gateway loss, cancellation, or timeout SHALL produce a known unsuccessful outcome or uncertainty unless handoff was already confirmed. The same receiver SHALL only resume work it can establish had no handoff. Pending work SHALL return to CCCC when its unstarted claim retires.
+After a managed notice start, body replacement, gateway loss, cancellation, or timeout SHALL yield a known unsuccessful outcome or uncertainty unless notice handoff was confirmed. The result SHALL apply to the notice alone. Unacknowledged chat SHALL remain available across receiver replacement.
 
 #### Scenario: Body Restarts During Dispatch
 
@@ -145,33 +116,32 @@ After dispatch start, body death, replacement, gateway loss, cancellation, or ti
 
 #### Scenario: Body Dies After Completed Success
 
-- **WHEN** accepted handoff has completed and the body later dies
-- **THEN** the accepted handoff remains recorded separately from task completion and is excluded from recovery delivery
+- **WHEN** the capturing body dies after it received a confirmed notice
+- **THEN** the notice evidence is preserved, its watermark is deduplicated, and the recipient can still retrieve unread items
 
 ### Requirement: Provider Outcomes Preserve Ambiguity
 
-CCCC SHALL retain stable attempt identity and distinguish pending, staged, started, accepted, direct-read, refused, failed, and uncertain outcomes. Recovery SHALL return eligible unstarted or definitively unsent work to the pending queue. Started work with an unresolved exposure SHALL become uncertain and require explicit sender reconciliation.
+CCCC SHALL retain stable identities and outcomes for notification attempts, direct reads, and exact recipient acknowledgments. A pending, started, refused, failed, or uncertain notice SHALL leave inbox contents available. A possible native exposure SHALL NOT be automatically replayed as a fresh notice for the same watermark.
 
 #### Scenario: Body Receives Content but Acknowledgement Is Lost
 
-- **WHEN** dispatch occurs and CCCC cannot establish a confirmed handoff outcome
-- **THEN** the provider reports uncertainty and excludes that attempt from automatic re-offering
+- **WHEN** CCCC cannot establish whether the count notice reached the body
+- **THEN** the provider reports uncertainty for that attempt without counting any message as read
 
 #### Scenario: Daemon Restarts With an Offered Attempt
 
-- **WHEN** CCCC reconstructs a staged offer whose start was never durably recorded
-- **THEN** the same pending work is available once under a current receiver lease
-- **AND WHEN** the recovered attempt has a start marker with possible exposure and an unresolved outcome
-- **THEN** it is reported as uncertain
+- **WHEN** the daemon recovers an unstarted notice or one with a start marker and possible exposure
+- **THEN** unstarted work can be offered after a fresh count check, while unresolved exposure remains uncertain
 
 ### Requirement: Fresh Retries Belong to the Sender
 
-CCCC SHALL retain chat after unsuccessful delivery. A fresh attempt following a terminal unsuccessful outcome SHALL require sender authorization, preserve the native source event, and use a new attempt identity. Retry of an uncertain handoff SHALL require explicit acknowledgment of possible duplication.
+A fresh sender-requested notification attempt for an unread event SHALL require authorization, retain the native event and earlier outcomes, and use a new attempt identity. Retry of possible prior exposure SHALL require explicit duplicate consent. Retrying SHALL NOT append a new inbox entry, change an acknowledgment, or send the message body to the agent.
 
 #### Scenario: Sender Retries a Refused Message
 
-- **WHEN** the original sender requests a fresh attempt after a terminal readiness or capacity refusal recorded as retryable
-- **THEN** CCCC queues a new attempt while retaining the earlier refusal receipt for the same event
+- **WHEN** the original sender requests a permitted retry of a terminal unsuccessful notice for retained unread chat
+- **THEN** a new notice attempt can cover the current count while preserving the original event and prior refusal
+- **AND** if the recipient already acknowledged the event, the result reports that state without waking the recipient
 
 #### Scenario: Another Actor Attempts Delivery Retry
 
@@ -185,7 +155,7 @@ CCCC SHALL retain chat after unsuccessful delivery. A fresh attempt following a 
 
 ### Requirement: Duplicate Transport Activity Does Not Create New Handoffs
 
-CCCC SHALL serialize ownership of each attempt and preserve terminal outcomes. Repeated offers, starts, and settlements for the same delivery identity SHALL preserve exact membership without authorizing another handoff. Generic gateway source IDs SHALL remain correlation identifiers.
+CCCC SHALL serialize notice starts and preserve terminal decisions. Repeated activity with the same notice identity and coverage SHALL reconcile the original decision. Conflicting reuse SHALL fail. Direct batch claims SHALL continue to bind exact membership. Gateway source IDs alone confer no deduplication authority.
 
 #### Scenario: Accepted Attempt Is Observed Again
 
@@ -194,29 +164,28 @@ CCCC SHALL serialize ownership of each attempt and preserve terminal outcomes. R
 
 #### Scenario: Outcome Is Submitted Twice
 
-- **WHEN** the receiver repeats the outcome for the same dispatched batch with valid scope and matching membership
-- **THEN** CCCC returns the original settled outcome without generating another handoff
+- **WHEN** a scoped settlement repeats the original notice identity, coverage, and outcome
+- **THEN** CCCC returns the original decision without creating another prompt or marking any chat read
 
 #### Scenario: A Batch Identity Is Reused With Different Attempts
 
-- **WHEN** a receiver reuses a start or settlement identity with a different ordered set of attempts
-- **THEN** CCCC returns a typed conflict and preserves the original dispatch decision
+- **WHEN** a caller reuses a notice identity for another watermark or a direct claim identity for a different batch
+- **THEN** the provider reports a conflict and preserves the original decision
 
 ### Requirement: Reconnection Separates Observation From Delivery
 
-Reconnect SHALL restore a current lease and recover eligible pending work through the receiver contract. History and receipt cursors SHALL support bounded observation independently of body delivery and Mail consumption. Recovery SHALL report observation gaps explicitly and keep history reads separate from prompt delivery.
+Reconnect SHALL obtain a current lease, recover the registration’s unread state from CCCC, and reconcile notice outcomes before issuing another wake-up. History, receipt inspection and Mail cursors SHALL remain independent. Observation gaps SHALL be explicit.
 
 #### Scenario: Events Arrive While the Gateway Is Down
 
-- **WHEN** CCCC stores first-delivery chat work while the gateway is down
-- **THEN** a gateway or direct CLI holding the current lease can pull the pending work in delivery order
-- **AND THEN** failed, refused, or uncertain terminal events require a fresh sender-authorized attempt before delivery
+- **WHEN** addressed chat accumulates during gateway downtime
+- **THEN** the replacement gateway can list all retained unread entries and coalesce new arrivals into one notice
+- **AND** earlier acknowledgments and uncertain notice outcomes retain their original meanings
 
 #### Scenario: Observation Cursor Is Stale
 
-- **WHEN** CCCC cannot resume an observation cursor
-- **THEN** it reports an explicit gap or stale-cursor result and exposes bounded reconciliation
-- **AND THEN** only the receiver's pending queue determines eligible delivery
+- **WHEN** the provider cannot resume a cursor
+- **THEN** it returns an explicit stale or gap result and allows a new bounded listing without changing recipient state
 
 ### Requirement: Compatibility Evidence Is Reproducible
 
@@ -234,18 +203,17 @@ The supported deployment SHALL identify the CCCC source revision, protocol versi
 
 ### Requirement: CCCC Retains Pending Chat Until a Receiver Can Deliver It
 
-CCCC SHALL retain ordinary external chat and its ordered first-delivery work per recipient registration, including when no receiver holds the lease. Busy or unavailable receivers SHALL leave unstarted chat pending in CCCC. Provider storage and pending delivery SHALL have distinct outcomes from handoff or direct-read acknowledgment.
+CCCC SHALL retain addressed chat availability under the declared retention policy, including while a recipient is offline or busy. A notification, gateway lease expiry, direct retrieval without acknowledgment, or retired handle SHALL NOT mark an item read. The provider SHALL distinguish retention loss from receipt or task completion.
 
 #### Scenario: Chat Arrives While the Gateway Is Down
 
-- **WHEN** CCCC stores chat for an eligible external Actor while no receiver lease is active
-- **THEN** the recipient's delivery is reported as pending and remains eligible for a pull under the next valid lease
+- **WHEN** the provider stores an addressed event while the recipient is offline
+- **THEN** the event enters the recipient’s inbox and appears under the next authorized connection
 
 #### Scenario: The Recipient Is Busy When Several Messages Arrive
 
-- **WHEN** CCCC stores several chat messages for an Actor while its body is executing a turn
-- **THEN** CCCC retains each message and its delivery order for the active receiver to process when ready
-- **AND THEN** waiting alone creates neither a terminal refusal nor a new sender retry attempt
+- **WHEN** the recipient continues its current turn
+- **THEN** each addressed message is available on demand in provider order and waiting creates no sender retry or terminal refusal
 
 #### Scenario: CCCC Reaches Its Pending Chat Retention Limit
 
@@ -255,55 +223,64 @@ CCCC SHALL retain ordinary external chat and its ordered first-delivery work per
 
 ### Requirement: A Pull Returns One Bounded Snapshot of Pending Chat
 
-One pull SHALL atomically select and claim an ordered prefix of the eligible pending chat visible at its snapshot boundary under the current pull lease. The response SHALL contain complete offers within negotiated count and response byte limits. Messages beyond the snapshot or its limits SHALL stay eligible for a subsequent pull.
+Each native direct pull SHALL atomically select a bounded ordered prefix under the current direct lease. Houmao’s handle-based direct CLI SHALL request single-item selections when assembling a bounded ordered result for the agent. Scheduled gateway polling SHALL read the authoritative count and watermark without claiming message bodies.
 
 #### Scenario: Multiple Messages Are Pending at the Pull Boundary
 
-- **WHEN** a pull finds multiple eligible messages that fit its count and byte limits
-- **THEN** CCCC returns them in one ordered response
-- **AND THEN** later arrivals belong to a subsequent pull
+- **WHEN** a direct client requests several independently acknowledgeable items
+- **THEN** each provider call selects at most one event under its own snapshot, and later arrivals can join a later selection
+- **AND** a managed gateway poll returns notice metadata
 
 #### Scenario: The Next Message Does Not Fit in the Same Pull
 
-- **WHEN** the next complete eligible offer would exceed the count or byte budget
-- **THEN** CCCC returns the fitting prefix without skipping or partly claiming the next message
-- **AND THEN** an individual offer that cannot fit the negotiated single-event limit receives a typed size failure
+- **WHEN** another complete item would exceed negotiated credit or the remaining CLI response budget
+- **THEN** the client bounds the native selection and identifies the fitting prefix or the provider’s typed single-offer size failure
+- **AND** any already exposed claim retains its own scope and reconciliation evidence, and the gateway inbox can still serve retained addressed items in pages
 
 ### Requirement: Push Publishes Ordered Offers on an Authorized Stream
 
-CCCC SHALL publish chat offers on an authenticated stream that Houmao opens to CCCC under the current push lease and Actor registration. CCCC SHALL emit offers in delivery order as messages become eligible and the receiver has capacity. Transport flow control SHALL leave excess work pending in CCCC.
+CCCC SHALL expose authenticated change notifications under the current push gateway lease. Each notice observation SHALL identify the recipient’s unread count and arrival watermark without per-message metadata or bodies. Flow control and observation gaps SHALL allow recovery through an authoritative count and bounded inbox scan.
 
 #### Scenario: An Actor Receives Chat Over the Push Stream
 
-- **WHEN** an eligible chat message arrives for an Actor whose stream has available capacity
-- **THEN** CCCC publishes an offer carrying that message without a separate receiver pull
+- **WHEN** addressed chat commits and the gateway has push credit
+- **THEN** the stream exposes notice metadata and the peer can retrieve the event on demand
 
 #### Scenario: The Push Receiver Reaches Capacity
 
-- **WHEN** the receiver's negotiated outstanding-offer count or byte budget is exhausted
-- **THEN** CCCC retains subsequent messages as pending and resumes ordered offering when capacity becomes available
+- **WHEN** the receiver pauses consumption during a burst
+- **THEN** the provider retains addressed entries and a later resynchronization obtains the latest count and watermark
 
 ### Requirement: Direct Receivers Acknowledge Exact Retrieved Batches
 
-A direct client SHALL use a temporary pull lease. CCCC SHALL durably record the exact direct retrieval before returning material to that client and issue a finite receipt scoped to the Actor registration and retrieved batch. An authorized client SHALL be able to acknowledge that exact read in a later request after releasing the intake lease.
+The deployed provider SHALL retain atomic settlement of its recorded direct batch using the existing finite Actor-scoped receipt, including after lease release. Houmao SHALL privately bind each new agent handle to one separately recorded single-item batch. Its ACK SHALL submit only that receipt. Historical multi-item receipts SHALL retain their original meaning.
 
 #### Scenario: A Later CLI Invocation Acknowledges a Direct Pull
 
-- **WHEN** the same Actor presents a current direct-retrieval receipt after releasing its pull lease
-- **THEN** CCCC records an acknowledged direct read for exactly the retrieved messages
-- **AND THEN** each delivery receipt identifies direct read separately from a gateway-confirmed body handoff
+- **WHEN** the same Actor acknowledges the middle of three separately claimed items after releasing the direct lease
+- **THEN** the provider records direct read and clears unread once for that item, preserving sibling outcomes and any notice evidence
 
 #### Scenario: A Direct Receipt Is Repeated or Used Outside Its Scope
 
 - **WHEN** the same Actor repeats a previously settled direct acknowledgment
 - **THEN** CCCC returns the original result without advancing another claim
 - **AND WHEN** another Actor, a replacement registration, or an expired unsettled receipt is presented
-- **THEN** the provider rejects the request with a typed scope or expiry error and leaves other deliveries unchanged
+- **THEN** the provider rejects it with a typed scope or expiry error and leaves other deliveries intact
 
 #### Scenario: A Direct Retrieval Is Never Acknowledged
 
-- **WHEN** the acknowledgment window expires for a direct retrieval whose content may have reached the CLI caller
-- **THEN** CCCC records uncertainty for that exact retrieval and excludes it from automatic re-offering
+- **WHEN** the acknowledgment window expires after possible exposure
+- **THEN** the provider records uncertainty for the exposed claim and excludes it from automatic re-offering
+
+#### Scenario: A Retained Claim Contains Multiple Events
+
+- **WHEN** a caller selects one member of an earlier multi-item provider claim
+- **THEN** Houmao reports that individual settlement is unavailable for that claim and preserves every sibling instead of submitting the batch receipt
+
+#### Scenario: A Compatible Registration Reconnects After Partial Settlement
+
+- **WHEN** receipt or handle lookup resumes after a restart
+- **THEN** the same binding can reconcile retained singleton claims and fresh handles against their original receipts, and a replacement registration cannot inherit them
 
 ### Requirement: Mail Notices Use Their Separate Immediate Contract
 
@@ -315,91 +292,123 @@ The provider SHALL identify Mail notices as a distinct bounded offer type and ke
 - **THEN** the integration records the ordinary readiness refusal for the notice and leaves the deferred Mail cursor unchanged
 - **AND THEN** ordinary chat retained for that Actor remains independently eligible for delivery
 
-### Requirement: Gateway Queue Reads Have an Additive Receiver Capability
 
-A compatible external receiver v2 service SHALL advertise `chat_gateway_queue_reads` when it supports `chat.gateway-read.claim`, `chat.gateway-read.result`, and gateway tool-read receipts through `chat.ack`. The gateway SHALL require the advertised capability for these tool-read operations.
+### Requirement: CCCC Owns Addressed Unread Chat
 
-#### Scenario: Provider Supports Ordinary Delivery Only
+CCCC SHALL persist one unread entry per native chat event and concrete recipient registration in the selected Group. It SHALL commit or recover the addressed entries with the stored event and preserve their original order. Its authoritative count SHALL include retained unread entries beyond any page or lease credit. Receipt retries and separate notices SHALL NOT add entries.
 
-- **WHEN** an otherwise compatible v2 service omits `chat_gateway_queue_reads`
-- **THEN** gateway tool-read claims report a capability error
-- **AND THEN** ordinary prompt delivery and direct pull remain available under their existing negotiated capabilities
+#### Scenario: The Provider Restarts During Fanout
 
-### Requirement: Gateway Tool Reads Claim an Exact Ordered Head
+- **WHEN** a broadcast commits and the daemon restarts before completing fanout bookkeeping
+- **THEN** recovery exposes one entry to each intended Actor generation and the matching exact count, including Actors without a gateway
 
-CCCC SHALL authorize a tool-read claim under the current gateway lease for the authenticated Actor registration. It SHALL atomically claim the requested ordered FIFO prefix of eligible staged chat attempts and preserve the supplied whole-batch boundaries. CCCC SHALL durably record the exact membership and grouping before authorizing the gateway to expose the result.
+#### Scenario: The Same Actor Name Is Registered Again
 
-#### Scenario: Gateway Claims Whole Staged Batches
+- **WHEN** credentials rotate within a registration or the Actor is subsequently recreated
+- **THEN** rotation preserves that registration’s inbox and acknowledgments, while a replacement generation cannot inherit them
 
-- **WHEN** a current gateway requests an exact eligible prefix of whole batches within the negotiated count and byte bounds
-- **THEN** CCCC records all selected attempts and their ordered batch grouping in one claim
-- **AND THEN** later arrivals remain eligible for a subsequent claim
+#### Scenario: A Retained Delivery Expires
 
-#### Scenario: The Request Exceeds Its Negotiated Bounds
+- **WHEN** a declared storage retention limit affects unread work
+- **THEN** CCCC reports the affected event, recipient and expiry separately from read or notification success
 
-- **WHEN** the exact submitted prefix exceeds the negotiated count or byte bounds
-- **THEN** CCCC rejects the claim with a typed limit error before changing any selected attempt
+### Requirement: Gateway Reads and Acknowledgments Are Message Scoped
 
-#### Scenario: The Submitted Head Is Stale
+Houmao SHALL use the qualified provider’s existing bounded headers, immutable body pages, and idempotent final-page receipt for one addressed event. The gateway SHALL resolve an agent’s handle and perform the receipt exchange under the current Group, Actor generation, lease, and binding. Reading pages SHALL preserve unread state. The gateway SHALL retain the distinction between a page served to the harness and a body presented to the agent.
 
-- **WHEN** the submitted attempts differ from the eligible staged head or the gateway lease has retired
-- **THEN** CCCC rejects the claim without consuming a replacement batch
-- **AND THEN** offers already deferred as one batch retain their recorded membership
+#### Scenario: An Agent Opens a Message Behind an Oversized Head
 
-#### Scenario: Tool Read Races Ordinary Prompt Dispatch
+- **WHEN** the agent selects an addressed event by its scope-bound reference
+- **THEN** the provider returns just the selected body page, budgets the complete serialized result including gateway overhead, and preserves older unread items
 
-- **WHEN** a gateway read claim and ordinary prompt start compete for the same head
-- **THEN** CCCC grants exactly one path authority over the contested attempts
-- **AND THEN** the other path reports a conflict before exposing those attempts or changing their disposition
+#### Scenario: A Client Presents Another Message’s Continuation
 
-### Requirement: Gateway Tool Reads Reconcile by Caller Operation ID
+- **WHEN** a cursor is used with a different event, owner, registration, binding, or incompatible paging parameters
+- **THEN** the operation fails explicitly without exposing the other body or altering counts
 
-CCCC SHALL scope a gateway read record to the authenticated Actor registration, the logical gateway binding tag derived by Houmao, and the caller operation ID. The durable record SHALL include the snapshot fingerprint, ordered attempt IDs, whole-batch grouping, and receipt state. Reusing an operation ID SHALL reconcile the recorded read or return a typed conflict on changed selection.
+#### Scenario: Two Readers Acknowledge the Same Event
 
-#### Scenario: Gateway Reconciles a Lost Pop Response
+- **WHEN** two authorized callers acknowledge the same addressed event under the same registration, or one retries after an interrupted response
+- **THEN** at most one unread-to-read transition commits and both can reconcile the acknowledged state after restart
+- **AND** merely listing or reading a partial page never acknowledges the event, and another registration’s handle cannot acknowledge this recipient’s copy
 
-- **WHEN** the authorized gateway requests the result for the same binding and operation ID after a lost response, gateway restart, or lease rotation
-- **THEN** CCCC returns the recorded selection, grouping, and receipt state during its advertised recovery period
-- **AND THEN** lookup requires the Actor grant and matching binding tag and makes no new delivery attempt
+#### Scenario: A Selected Message Handle Expires
 
-#### Scenario: Caller Repeats a Successful Claim
+- **WHEN** the caller’s handle expires before acknowledgment
+- **THEN** it can refresh the exact visible event under current authority, obtain a new handle, and explicitly acknowledge the retained copy
 
-- **WHEN** a caller repeats the operation ID with the same snapshot fingerprint and exact ordered batch membership
-- **THEN** CCCC returns the original read decision without claiming another batch
+#### Scenario: An Unsettled Receipt Expires
 
-#### Scenario: Caller Reuses an Operation ID With a Different Selection
+- **WHEN** an internal final-page receipt expires before an eligible retained copy is acknowledged
+- **THEN** the gateway can reopen that event under the same authority, obtain a fresh receipt and reconcile one exact ACK
+- **AND** an expired agent handle still requires a scoped refresh, and a receipt never becomes an agent-facing argument
 
-- **WHEN** a caller presents the same scoped operation ID with a different fingerprint, attempt order, or grouping
-- **THEN** CCCC returns a typed operation conflict and preserves the original record
+### Requirement: Notice Attempts Cover an Arrival Watermark
 
-#### Scenario: The Read Result Has Aged Out
+CCCC SHALL identify each managed notice attempt by recipient registration, selected binding, lease generation, and an arrival watermark. It SHALL retain the outcome separately from per-message unread state. Confirmed, definitively unsent, and uncertain attempts SHALL be distinguishable across process restarts.
 
-- **WHEN** the caller requests reconciliation after the finite result recovery period
-- **THEN** CCCC returns an explicit expiry outcome rather than using the operation ID to claim new work
-- **AND THEN** CCCC retains the expired operation identity within the same Actor registration's scope
+#### Scenario: A Notice Reaches a Verified Body
 
-### Requirement: Gateway Tool Receipts Confirm Only the Exact Read
+- **WHEN** the gateway confirms its registered count notice through qualified ordinary admission, including an exact Hermes native queue receipt where supported
+- **THEN** CCCC records notice handoff and the covered watermark, with zero recipient acknowledgments
 
-CCCC SHALL issue a finite gateway tool-read receipt scoped to the Actor registration, logical gateway binding tag, and exact claim. Acknowledgment through `chat.ack` SHALL confirm those attempts as a gateway tool read. A valid acknowledgment SHALL survive release or replacement of the intake lease.
+#### Scenario: Notice Admission Is Lost
 
-#### Scenario: The Agent Acknowledges After Lease Rotation
+- **WHEN** the gateway or daemon loses the response after possible native admission
+- **THEN** CCCC records or reconciles the original attempt as uncertain and suppresses automatic replay of that watermark
+- **AND** all unacknowledged messages remain readable and later arrivals can trigger a new notice
 
-- **WHEN** the gateway presents a valid receipt with the original Actor registration and matching binding tag after lease rotation
-- **THEN** CCCC records the tool-read outcome for exactly those attempts
-- **AND THEN** delivery status distinguishes that outcome from ordinary prompt handoff and direct CLI read
+#### Scenario: Readiness Changes Before Admission
 
-#### Scenario: The Same Receipt Is Acknowledged Again
+- **WHEN** the body becomes busy before dispatch and the adapter proves no exposure
+- **THEN** the notice is eligible for a fresh fenced start after a count refresh under current readiness
 
-- **WHEN** the authorized caller repeats acknowledgment of an already confirmed gateway tool read
-- **THEN** CCCC returns the recorded outcome without changing any other delivery
+### Requirement: Native Send Status Is Produced by CCCC Operations
 
-#### Scenario: Receipt Authority Does Not Match the Claim
+The integration SHALL use supported native operations for the original message and consume CCCC’s resulting projection. Only the daemon SHALL author `runtime.delivery`. The sender’s native transport state SHALL equal the latest daemon observation for the original source event and recipient. CCCC’s daemon SHALL own the delivery, Mail and reply facts used by the stock interface.
 
-- **WHEN** an acknowledgment or result lookup uses another Actor registration or a different logical gateway binding tag
-- **THEN** CCCC refuses access to the claim and leaves delivery state intact
+#### Scenario: A Native Transport Accepts the Original Send
 
-#### Scenario: The Acknowledgment Deadline Expires With Possible Exposure
+- **WHEN** CCCC undertakes a real per-message handoff and the supported recipient transport accepts the original payload
+- **THEN** its claim denotes the start of the attempt and its acceptance is visible as `delivery_state=accepted` for that recipient through `ledger_statuses` and the stock interface
+- **AND** Houmao can also record an exact gateway queue observation if it witnessed one
 
-- **WHEN** a committed gateway tool read expires without acknowledgment and CCCC cannot rule out exposure
-- **THEN** CCCC reports those exact attempts as uncertain and excludes them from automatic re-offering
-- **AND THEN** a fresh delivery attempt requires the sender's explicit authorization for possible duplication
+#### Scenario: A Gateway Is Offline or Receives Only a Count Notice
+
+- **WHEN** the provider stores ordinary Send M for an offline B, or B’s gateway later settles a notice covering M’s arrival watermark
+- **THEN** storage and notice settlement supply no per-message native acceptance or read state for M
+- **AND** Houmao preserves any actual empty, claimed, accepted, failed, ambiguous or withdrawn native state on M and never dispatches a second body to manufacture a receipt
+
+#### Scenario: A Recipient Consumes Mail or Moves a Linked Task
+
+- **WHEN** a recipient consumes an actual Mail prefix or an authorized actor moves an explicitly linked task to `active` or `done`
+- **THEN** CCCC shows the Mail read cursor or the actual task state in its own interface
+- **AND** an ordinary Send retains its original mode and gains no invented native read or processed field
+
+#### Scenario: A Recipient Replies After Acting
+
+- **WHEN** an addressed recipient replies through the supported reply operation
+- **THEN** the one child carries `reply_to` for the original event and CCCC derives the original recipient’s reply status with its existing cancellation rules
+- **AND** the sender can still inspect a prior empty or ambiguous transport state alongside a real reply
+
+### Requirement: Vendor Progress Uses the Existing Group Ledger Extension
+
+Houmao SHALL publish silent `x.houmao.message_progress` events through a trusted adapter using CCCC’s existing `event_append` daemon operation. Each observation SHALL reference its original Group, event, recipient registration and generation, stage, evidence kind and stable evidence ID. It SHALL be recoverable through existing ledger queries without adding stock status fields, changing CCCC source, or requiring a custom Web interface.
+
+#### Scenario: A Recorder Restarts After an Uncertain Append
+
+- **WHEN** a gateway retries an observation after losing the append response or an index rebuild sees duplicate records
+- **THEN** readers fold them into one logical observation for that original recipient and evidence ID and retain independent observations for other events or recipients
+- **AND** replay creates zero chat events, receiver offers or model prompts
+
+#### Scenario: The Agent Receives Only a Notice, Header or Partial Body
+
+- **WHEN** the gateway has only a count, has served a page itself, or has evidence of only part of a body in model input
+- **THEN** it can expose those specific facts and leaves presentation of the complete message unknown
+- **AND** it records `queued` only for a durable gateway queue entry identifying the specific message, and `presented` only with matching model-input evidence
+
+#### Scenario: A Sender Queries an Unavailable or Rebuilt Index
+
+- **WHEN** a trusted adapter has a gap or recovers using a bounded `ledger_search` over all event kinds
+- **THEN** the lookup preserves available native facts, identifies gaps in vendor coverage, and eventually recovers scoped observations by original event and recipient generation
+- **AND** querying or replaying the index changes no inbox, native state, chat transcript, or agent prompt

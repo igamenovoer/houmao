@@ -3,35 +3,43 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
-from datetime import datetime, timedelta, timezone
-from hashlib import sha256
 import hmac
 import json
 import math
 import re
 import secrets
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from typing import Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
-
 from houmao.gateway.plugins import (
     PluginChatInboxNotice,
     PluginContext,
     PluginDispatchError,
+    PluginDispatchResult,
     PluginEvent,
     PluginPromptReadiness,
+    plugin_request_caller,
     plugin_route_action,
 )
+from houmao.gateway.plugins.recovery import recovery_fields
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+
 from houmao_cccc.client import ProviderClient, ProviderError
 from houmao_cccc.configuration import CcccConfiguration, valid_group_assertion, validate_credentials
 from houmao_cccc.delivery import DeliverySettings
-from houmao_cccc.inbox import ChatInbox
+from houmao_cccc.inbox import ChatInbox, InboxPage
 from houmao_cccc.mail import MAIL_OPERATIONS, MailService
+from houmao_cccc.models import MESSAGE_HANDLE
 from houmao_cccc.notice import ChatNoticeStatus, NoticeWindow
+from houmao_cccc.presentation import MessageEvidence
+from houmao_cccc.progress import ProcessRequest, delivery_projection, record_processed
 from houmao_cccc.references import ReferenceCodec, ReferenceError
+from houmao_cccc.trace import TRACE_PAGE_LIMIT, MessageTrace, TraceIntent
 
 _CHAT_OPERATIONS = frozenset(
     {
@@ -100,13 +108,12 @@ class SendRequest(BaseModel):
 
 
 class ReplyRequest(BaseModel):
-    """Reply through one opaque, owner-scoped CCCC event reference."""
+    """Reply through one opaque, owner-scoped message handle."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     operation_id: str = Field(min_length=1, max_length=128, pattern=r"^[\w.:-]+$")
     handle: str = Field(min_length=1, max_length=128)
     text: str = Field(min_length=1, max_length=65536)
-    mode: Literal["send"] = "send"
 
     @field_validator("text")
     @classmethod
@@ -144,6 +151,7 @@ _HANDLE_LIMIT = 4096
 _HISTORY_TARGET_GUIDANCE = "Select the exact message in authorized CCCC chat history."
 _STAGING_COUNT = 32
 _OFFER_FRAME_RESERVE_BYTES = 128
+_TRACE_READ_ACTION = "plugin.cccc.messages.trace.read"
 
 
 def _object(value: JsonValue) -> dict[str, JsonValue]:
@@ -194,6 +202,7 @@ class CcccPlugin:
         self.m_notice_window: NoticeWindow | None = None
         self.m_connection_token: str | None = None
         self.m_handles: dict[str, tuple[str, float]] = {}
+        self.m_message_evidence: MessageEvidence | None = None
 
     @classmethod
     def from_config(cls, context: PluginContext, config: CcccConfiguration) -> CcccPlugin:
@@ -229,6 +238,15 @@ class CcccPlugin:
         self.m_active = True
         self.m_want_connected = True
         context.workers.start_soon("cccc-receiver", self._connection_worker)
+        observe = getattr(context.events, "observe_model_input", None)
+        if self._config().progress_endpoint is not None and callable(observe):
+            try:
+                evidence = MessageEvidence(context.state.path("message-evidence.sqlite3"), observe)
+            except (OSError, sqlite3.Error):
+                context.log("cccc_model_evidence_unavailable")
+            else:
+                self.m_message_evidence = evidence
+                context.workers.start_soon("cccc-message-evidence", lambda: evidence.run(self))
         try:
             yield
         finally:
@@ -238,6 +256,23 @@ class CcccPlugin:
             # Its final snapshot owns the disconnected status after this cleanup.
             self.m_phase = "disconnected"
             self.m_error_code = None
+            self.m_message_evidence = None
+
+    def _remember_body_page(
+        self, request: Request, cursor: str | None, response: dict[str, JsonValue]
+    ) -> None:
+        """Track successful self detail response digests when the backend can verify input."""
+
+        evidence = self.m_message_evidence
+        if evidence is None:
+            return
+        caller = plugin_request_caller(request)
+        if caller is None or caller.kind != "self":
+            return
+        try:
+            evidence.remember(cursor, response)
+        except (OSError, sqlite3.Error):
+            self._context().log("cccc_model_evidence_unavailable")
 
     def _context(self) -> PluginContext:
         """Resolve the configured context without exposing implementation internals."""
@@ -711,6 +746,7 @@ class CcccPlugin:
             presentation=PluginChatInboxNotice(unread_count=status.unread_count),
         )
         outcome = "deferred"
+        admission: PluginDispatchResult | None = None
         code: str | None = "connection_retired"
         retryable = True
         try:
@@ -721,7 +757,9 @@ class CcccPlugin:
                 )
                 if timeout > 0:
                     async with asyncio.timeout(timeout):
-                        await self._context().events.dispatch(event, readiness=readiness)
+                        admission = await self._context().events.dispatch(
+                            event, readiness=readiness
+                        )
                     outcome, code, retryable = "accepted", None, False
                 else:
                     code = "dispatch_timeout"
@@ -763,6 +801,50 @@ class CcccPlugin:
             or result.get("watermark") != status.watermark
         ):
             raise ProviderError("invalid_provider_response", 503, False)
+        if (
+            admission is not None
+            and admission.native_admission == "queued"
+            and admission.native_prompt_id is not None
+            and self._intaking(epoch)
+        ):
+            await self._remember_queued_notice(client, key, status, admission.native_prompt_id)
+
+    async def _remember_queued_notice(
+        self,
+        client: ProviderClient,
+        notice: dict[str, JsonValue],
+        dispatched: ChatNoticeStatus,
+        admission_id: str,
+    ) -> None:
+        """Record exact IDs only when a stable snapshot belongs to the queued notice."""
+
+        evidence = self.m_message_evidence
+        if evidence is None:
+            return
+        scope = {key: val for key, val in notice.items() if key != "dispatch_id"}
+        try:
+            async with asyncio.timeout(1):
+                before = self._notice_status(await client.request("chat.inbox.status", scope))
+                if (
+                    before.watermark != dispatched.watermark
+                    or before.unread_count != dispatched.unread_count
+                ):
+                    return
+                page = InboxPage.model_validate(
+                    await client.request(
+                        "chat.inbox.list",
+                        {
+                            "binding_tag": self._binding_tag(),
+                            "limit": 10,
+                            "max_bytes": 8192,
+                        },
+                    )
+                )
+                after = self._notice_status(await client.request("chat.inbox.status", scope))
+            if before == after and page.unread_count == before.unread_count:
+                evidence.remember_queued({item.event_id for item in page.messages}, admission_id)
+        except (TimeoutError, ProviderError, ValidationError, OSError, sqlite3.Error):
+            self._context().log("cccc_queue_evidence_unavailable")
 
     async def _offer(
         self,
@@ -945,6 +1027,8 @@ class CcccPlugin:
     def _handle_event_id(self, handle: str) -> str:
         """Resolve a live handle without interpreting provider-controlled input as an ID."""
 
+        if MESSAGE_HANDLE.fullmatch(handle) is None:
+            raise HTTPException(422, detail=recovery_fields("invalid_message_handle", False))
         entry = self.m_handles.get(handle)
         if (
             entry is None
@@ -955,8 +1039,7 @@ class CcccPlugin:
             raise HTTPException(
                 409,
                 detail={
-                    "error_code": "message_handle_stale",
-                    "retryable": False,
+                    **recovery_fields("message_handle_stale", False),
                     "guidance": _HISTORY_TARGET_GUIDANCE,
                 },
             )
@@ -967,7 +1050,7 @@ class CcccPlugin:
         """Reject unsupported ordinary query inputs rather than accepting overrides."""
 
         if set(request.query_params) - allowed:
-            raise HTTPException(422, detail={"error_code": "unsupported_query", "retryable": False})
+            raise HTTPException(422, detail=recovery_fields("unsupported_query", False))
 
     def _event_id(self, event_ref: str) -> str:
         """Validate an event targeting handle before issuing provider access."""
@@ -979,7 +1062,7 @@ class CcccPlugin:
             raise HTTPException(
                 422,
                 detail={
-                    "error_code": "reference_scope_error",
+                    **recovery_fields("reference_scope_error", False),
                     "guidance": _HISTORY_TARGET_GUIDANCE,
                 },
             ) from None
@@ -1062,6 +1145,125 @@ class CcccPlugin:
             raise ProviderError("invalid_provider_response", 503, True, outcome="unknown") from None
         projected["operation_id"] = operation_id
         return projected
+
+    def _trace_store(self) -> MessageTrace:
+        """Resolve private evidence storage inside the selected binding."""
+
+        try:
+            return MessageTrace.from_context(self._context(), self._config())
+        except (OSError, ValueError):
+            raise ProviderError("message_trace_unavailable", 503, True) from None
+
+    def _trace_begin(
+        self,
+        request: Request | None,
+        operation: str,
+        operation_id: str,
+        *,
+        event_id: str | None = None,
+        parent_event_id: str | None = None,
+        evidence_kind: str | None = None,
+        arguments: dict[str, JsonValue] | None = None,
+    ) -> TraceIntent:
+        """Reserve a durable operation using the gateway's admitted caller."""
+
+        context = self._context()
+        resource = f"plugin:{context.instance_id}:{context.binding_id}"
+        caller = plugin_request_caller(request, resource=resource) if request is not None else None
+        if request is not None and caller is None:
+            raise ProviderError("message_trace_authority_required", 403)
+        return self._trace_store().begin(
+            caller,
+            operation,
+            operation_id,
+            event_id=event_id,
+            parent_event_id=parent_event_id,
+            evidence_kind="provider_inbox_ack" if operation == "ack" else evidence_kind,
+            arguments=arguments,
+        )
+
+    def _trace_finish(
+        self, intent: TraceIntent, event_id: str, outcome: dict[str, JsonValue]
+    ) -> None:
+        """Retain signed evidence of a validated provider or harness outcome."""
+
+        try:
+            self._trace_store().finish(intent, event_id, outcome)
+        except ProviderError as exc:
+            raise ProviderError(
+                exc.code, exc.status_code, exc.retryable, outcome="unknown"
+            ) from None
+
+    async def _chat_mutation(
+        self,
+        request: Request,
+        operation: Literal["send", "reply"],
+        operation_id: str,
+        arguments: dict[str, JsonValue],
+        *,
+        parent_event_id: str | None = None,
+    ) -> dict[str, JsonValue]:
+        """Correlate native chat and use read-only recovery when its event is known."""
+
+        trace = self._trace_store()
+        intent = self._trace_begin(
+            request, operation, operation_id, parent_event_id=parent_event_id, arguments=arguments
+        )
+        recovered = trace.committed_event(intent)
+        if recovered is None:
+            result = await self._call(f"chat.{operation}", arguments, mutation=True)
+        else:
+            try:
+                history = await self._call("chat.history", {"event_id": recovered})
+                deliveries = await self._call(
+                    "chat.deliveries", {"event_id": recovered, "limit": 100}
+                )
+            except ProviderError:
+                raise ProviderError(
+                    "message_trace_recovery_unavailable", 503, outcome="unknown"
+                ) from None
+            events = history.get("messages")
+            if not isinstance(events, list) or len(events) != 1:
+                raise ProviderError("message_trace_recovery_unavailable", 503, outcome="unknown")
+            result = {
+                "stored": True,
+                "duplicate": True,
+                "consumed": False,
+                "event": events[0],
+                "deliveries": deliveries.get("deliveries", []),
+            }
+        try:
+            event = _object(result.get("event"))
+            data = _object(event.get("data"))
+            event_id = _string(event.get("id"))
+            if (
+                result.get("stored") is not True
+                or event.get("by") != self._config().actor_id
+                or event.get("kind") != "chat.message"
+                or (recovered is not None and event_id != recovered)
+                or data.get("reply_to") != parent_event_id
+            ):
+                raise ProviderError("invalid_provider_response")
+        except ProviderError:
+            raise ProviderError("invalid_provider_response", 503, True, outcome="unknown") from None
+        if intent.created and result.get("duplicate") is True:
+            trace.abandon_historical(intent)
+        else:
+            self._trace_finish(
+                intent,
+                event_id,
+                {
+                    "stored": True,
+                    "event_id": event_id,
+                    "sender": event["by"],
+                    "timestamp": event.get("ts"),
+                    "text": data.get("text"),
+                    "mode": data.get("message_mode"),
+                    "reply_to": data.get("reply_to"),
+                    "to": data.get("to"),
+                },
+            )
+        return self._stored_result(result, operation_id)
 
     def _register_routes(self) -> None:
         """Stage namespace-relative HTTP operations for host validation."""
@@ -1155,6 +1357,24 @@ class CcccPlugin:
             self.deliveries,
             methods=["GET"],
             openapi_extra=plugin_route_action("plugin.cccc.chat.deliveries.read"),
+        )
+        self.m_router.add_api_route(
+            "/chat/deliveries/inspect",
+            self.deliveries,
+            methods=["GET"],
+            openapi_extra=plugin_route_action("plugin.cccc.chat.deliveries.inspect"),
+        )
+        self.m_router.add_api_route(
+            "/chat/processed",
+            self.mark_processed,
+            methods=["POST"],
+            openapi_extra=plugin_route_action("plugin.cccc.chat.processed"),
+        )
+        self.m_router.add_api_route(
+            "/messages/{handle}/trace",
+            self.message_trace,
+            methods=["GET"],
+            openapi_extra=plugin_route_action(_TRACE_READ_ACTION),
         )
         assert self.m_mail is not None
         self.m_router.include_router(self.m_mail.router)
@@ -1361,7 +1581,7 @@ class CcccPlugin:
 
         return await self._change_connection(body, True)
 
-    async def send(self, body: SendRequest) -> dict[str, JsonValue]:
+    async def send(self, request: Request, body: SendRequest) -> dict[str, JsonValue]:
         """Create or reconcile one owner-bound provider chat event."""
 
         token = self.m_connection_token
@@ -1370,42 +1590,41 @@ class CcccPlugin:
             or self.m_rotate.is_set()
             or not hmac.compare_digest(token.encode(), body.connection_token.encode())
         ):
-            raise HTTPException(
-                409, detail={"error_code": "stale_connection_token", "retryable": False}
-            )
+            raise HTTPException(409, detail=recovery_fields("stale_connection_token", False))
         try:
-            result = await self._call(
-                "chat.send",
+            return await self._chat_mutation(
+                request,
+                "send",
+                body.operation_id,
                 {
                     "operation_id": body.operation_id,
                     "to": list(body.to),
                     "text": body.text,
                     "mode": body.mode,
                 },
-                mutation=True,
             )
-            return self._stored_result(result, body.operation_id)
         except ProviderError as exc:
             detail = exc.to_detail()
             detail["operation_id"] = body.operation_id
             raise HTTPException(exc.status_code, detail=detail) from None
 
-    async def reply(self, body: ReplyRequest) -> dict[str, JsonValue]:
+    async def reply(self, request: Request, body: ReplyRequest) -> dict[str, JsonValue]:
         """Reply using a scoped handle while preserving native event ancestry."""
 
         event_id = self._handle_event_id(body.handle)
         try:
-            result = await self._call(
-                "chat.reply",
+            return await self._chat_mutation(
+                request,
+                "reply",
+                body.operation_id,
                 {
                     "operation_id": body.operation_id,
                     "event_id": event_id,
                     "text": body.text,
-                    "mode": body.mode,
+                    "mode": "send",
                 },
-                mutation=True,
+                parent_event_id=event_id,
             )
-            return self._stored_result(result, body.operation_id)
         except ProviderError as exc:
             detail = exc.to_detail()
             detail["operation_id"] = body.operation_id
@@ -1428,6 +1647,63 @@ class CcccPlugin:
                 mutation=True,
             )
             return self._decorate_result(result)
+        except ProviderError as exc:
+            raise HTTPException(exc.status_code, detail=exc.to_detail()) from None
+
+    async def message_trace(
+        self,
+        request: Request,
+        handle: str,
+        cursor: str | None = Query(default=None, max_length=8192),
+        limit: int = Query(default=10, ge=1, le=TRACE_PAGE_LIMIT),
+    ) -> dict[str, JsonValue]:
+        """Inspect bounded signed evidence under the dedicated route permission."""
+
+        self._queries(request, {"cursor", "limit"})
+        context = self._context()
+        if (
+            plugin_request_caller(
+                request,
+                action=_TRACE_READ_ACTION,
+                resource=f"plugin:{context.instance_id}:{context.binding_id}",
+            )
+            is None
+        ):
+            raise HTTPException(403, detail={"error_code": "message_trace_authority_required"})
+        event_id = self._handle_event_id(handle)
+        after = 0
+        try:
+            if cursor is not None:
+                target = _object(self._references().decode(cursor, "trace"))
+                if target.get("event_id") != event_id or type(target.get("after")) is not int:
+                    raise ReferenceError("Trace cursor scope changed")
+                after = cast(int, target["after"])
+            rows = self._trace_store().inspect(event_id, after=after, limit=limit)
+            page_size = min(limit, len(rows))
+            while True:
+                records: list[JsonValue] = [record for _, record in rows[:page_size]]
+                next_cursor = (
+                    self._references().encode(
+                        "trace", {"event_id": event_id, "after": rows[page_size - 1][0]}
+                    )
+                    if 0 < page_size < len(rows)
+                    else None
+                )
+                response: dict[str, JsonValue] = {
+                    "event_id": event_id,
+                    "state": "available" if records else "historical_evidence_unavailable",
+                    "records": records,
+                    "next_cursor": next_cursor,
+                }
+                if len(json.dumps(response, separators=(",", ":")).encode()) <= (
+                    self._config().max_response_bytes
+                ):
+                    return response
+                if page_size <= 1:
+                    raise ProviderError("message_trace_response_too_large", 422)
+                page_size -= 1
+        except ReferenceError:
+            raise HTTPException(422, detail={"error_code": "reference_scope_error"}) from None
         except ProviderError as exc:
             raise HTTPException(exc.status_code, detail=exc.to_detail()) from None
 
@@ -1494,21 +1770,25 @@ class CcccPlugin:
         event_ref: str | None = None,
         handle: str | None = None,
         limit: int = Query(default=50, ge=1, le=100),
+        recipient: str | None = Query(default=None, min_length=1, max_length=128),
+        cursor: str | None = Query(default=None, min_length=1, max_length=4096),
     ) -> dict[str, JsonValue]:
         """Read authoritative handoff receipts without acknowledging another event."""
 
-        self._queries(request, {"event_ref", "handle", "limit"})
+        self._queries(request, {"event_ref", "handle", "limit", "recipient", "cursor"})
         queries = request.query_params
         target_count = len(queries.getlist("handle")) + len(queries.getlist("event_ref"))
         if (
             target_count != 1
             or (handle is not None and not 1 <= len(handle) <= 128)
             or (event_ref is not None and not 1 <= len(event_ref) <= 8192)
+            or len(queries.getlist("recipient")) > 1
+            or len(queries.getlist("cursor")) > 1
         ):
             raise HTTPException(
                 422,
                 detail={
-                    "error_code": "invalid_delivery_target",
+                    **recovery_fields("invalid_delivery_target", False),
                     "guidance": "Supply exactly one message handle or scoped event reference.",
                 },
             )
@@ -1518,8 +1798,25 @@ class CcccPlugin:
             assert event_ref is not None
             event_id = self._event_id(event_ref)
         try:
-            return self._decorate_result(
-                await self._call("chat.deliveries", {"event_id": event_id, "limit": limit})
+            result = await self._call("chat.deliveries", {"event_id": event_id, "limit": limit})
+            projected = await delivery_projection(
+                self,
+                event_id,
+                result,
+                recipient=recipient,
+                cursor=cursor,
+                inspect=request.url.path.endswith("/inspect"),
             )
+            response = self._decorate_result(projected)
+            encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode()
+            if len(encoded) > self._config().max_response_bytes:
+                raise ProviderError("content_limit", 422)
+            return response
         except ProviderError as exc:
             raise HTTPException(exc.status_code, detail=exc.to_detail()) from None
+
+    async def mark_processed(self, request: Request, body: ProcessRequest) -> dict[str, JsonValue]:
+        """Report handling from the verified, addressed registration."""
+
+        self._queries(request, set())
+        return await record_processed(self, request, body)

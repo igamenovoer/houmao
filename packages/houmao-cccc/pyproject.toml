@@ -5,7 +5,7 @@ description = "Owner-bound CCCC chat and deferred Mail for Houmao gateways and d
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["houmao>=3.0.0rc8,<4", "httpx>=0.28,<0.29"]
+dependencies = ["houmao>=3.1.0,<4", "httpx>=0.28,<0.29"]
 
 [project.entry-points."houmao.gateway_plugins"]
 cccc = "houmao_cccc:definition"

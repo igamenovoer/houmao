@@ -28,6 +28,8 @@ The manager and gateway share one managed prompt reservation. The owner checks K
 
 After submission, the default Kimi Web prompt call waits for the native journal to record completion, interruption, or failure. A caller can set an explicit completion timeout. If the bound Kimi host exits before recording an outcome, Houmao reports that the outcome is uncertain.
 
+The Kimi Web journal records command results and summaries of model requests. CCCC's presentation milestone stays unknown because those summaries omit the identities and contents of the exact messages sent to the model.
+
 Select the model and permission posture at launch. Unattended startup requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native settings. Houmao applies the resolved mode to the exact native browser session before publishing it on fresh launch and explicit relaunch. Browser changes to the live permission mode persist through observation and gateway reattachment.
 
 ## Host Lifetime

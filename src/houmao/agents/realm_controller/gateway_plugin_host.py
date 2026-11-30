@@ -61,6 +61,7 @@ from houmao.gateway.work_requests import (
 
 _LOGGER = logging.getLogger("houmao.gateway.plugins")
 _SAFE_CODE = re.compile(r"[A-Za-z0-9_.-]{1,80}\Z")
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _CONNECTION_STATES = {"unattached", "connected", "reconnecting", "degraded", "disconnected"}
 _CREDENTIAL_DOCUMENT = TypeAdapter(dict[str, JsonValue])
 _READINESS_POLL_SECONDS = 0.1
@@ -110,6 +111,7 @@ class GatewayPluginHost:
         self.m_listener_port: int | None = None
         self.m_dispatch: PluginDispatchCallback | None = None
         self.m_observe_readiness: Callable[[], tuple[tuple[str, ...], bool] | None] | None = None
+        self.m_observe_model_input: Callable[[frozenset[str]], dict[str, str]] | None = None
         self.m_instances: dict[str, _Instance] = {}
         self.m_started: bool = False
         self.m_staged: bool = False
@@ -128,6 +130,7 @@ class GatewayPluginHost:
         dispatch: PluginDispatchCallback,
         deployment_validated: bool = False,
         observe_readiness: Callable[[], tuple[tuple[str, ...], bool] | None] | None = None,
+        observe_model_input: Callable[[frozenset[str]], dict[str, str]] | None = None,
     ) -> GatewayPluginHost:
         """Bind explicit configuration and the owner without loading plugin code.
 
@@ -147,6 +150,8 @@ class GatewayPluginHost:
             Whether the owner runtime validated explicit access for a broader bind.
         observe_readiness:
             Runtime-owned advisory observation of the current body and its readiness.
+        observe_model_input:
+            Runtime-owned observation of exact tool results in verified model inputs.
         """
 
         result = cls()
@@ -158,6 +163,7 @@ class GatewayPluginHost:
         result.m_deployment_validated = deployment_validated
         result.m_dispatch = dispatch
         result.m_observe_readiness = observe_readiness
+        result.m_observe_model_input = observe_model_input
         result.m_instances = {
             name: _Instance(
                 selection=selection,
@@ -749,6 +755,25 @@ class _PluginContext:
             raise PluginDispatchError(
                 error_code="plugin_unavailable", status_code=503, retryable=True
             )
+
+    async def observe_model_input(self, result_digests: frozenset[str]) -> dict[str, str]:
+        """Read native completion evidence without disclosing tool output to plugins."""
+
+        observe = self._host().m_observe_model_input
+        if (
+            observe is None
+            or not 0 < len(result_digests) <= 64
+            or any(_SHA256.fullmatch(digest) is None for digest in result_digests)
+        ):
+            return {}
+        generation = self.m_readiness_context
+        try:
+            self._require_readiness_context(generation)
+            observed = await asyncio.to_thread(observe, result_digests)
+            self._require_readiness_context(generation)
+        except PluginDispatchError:
+            return {}
+        return {digest: observed[digest] for digest in result_digests if digest in observed}
 
     async def wait_until_ready(self, *, timeout_seconds: float) -> PluginPromptReadiness | None:
         """Observe readiness for one body until timeout or context revocation."""

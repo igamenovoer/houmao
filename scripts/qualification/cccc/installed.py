@@ -557,8 +557,8 @@ def _inbox_handle(work: Path, receiver: dict[str, Any], event_id: str) -> str:
 
 def _open_inbox_event(
     work: Path, receiver: dict[str, Any], event_id: str, *, max_bytes: int = 8192
-) -> tuple[str, str, str]:
-    """Read an addressed event in bounded pages and obtain its final receipt."""
+) -> tuple[str, str]:
+    """Read all bounded pages for one addressed event using its inbox handle."""
 
     handle = _inbox_handle(work, receiver, event_id)
     command = ["chat", "details", "--handle", handle, "--max-bytes", str(max_bytes)]
@@ -569,27 +569,26 @@ def _open_inbox_event(
         _require(
             page.get("event_id") == event_id
             and page.get("handle") == handle
+            and "receipt" not in page
             and len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode())
             <= max_bytes,
             "Installed bounded detail changed target or exceeded its budget",
         )
         pages.append(page["text"])
         if page.get("complete") is True:
-            receipt = page.get("receipt")
-            _require(isinstance(receipt, str), "Final detail page did not issue a receipt")
-            return handle, "".join(pages), str(receipt)
+            return handle, "".join(pages)
         next_cursor = page.get("cursor")
-        if not isinstance(next_cursor, str) or next_cursor == cursor or page.get("receipt"):
+        if not isinstance(next_cursor, str) or next_cursor == cursor:
             raise QualificationError("Incomplete detail page did not advance safely")
         cursor = next_cursor
     raise QualificationError("Exceeded the bounded detail page count")
 
 
 def _ack_inbox_event(work: Path, receiver: dict[str, Any], event_id: str) -> None:
-    """Open and mark one event read in the installed gateway CLI."""
+    """Mark one event read using its inbox header in the installed gateway CLI."""
 
-    _, _, receipt = _open_inbox_event(work, receiver, event_id)
-    acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--receipt", receipt])
+    handle = _inbox_handle(work, receiver, event_id)
+    acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--handle", handle])
     _require(
         acknowledged.get("event_id") == event_id and acknowledged.get("acknowledged") is True,
         "Installed CLI did not acknowledge the exact event",
@@ -645,15 +644,18 @@ def _qualify_gateway_inbox(
             and _invocations(root) == baseline + 1,
             "Header listing did not preserve delivery order inside the active turn",
         )
-        handle, text, receipt = _open_inbox_event(work, receiver, stored[1]["id"], max_bytes=2048)
-        _require(text == expected[1], "Reading the later event selected the wrong body")
-        ack = ["chat", "ack", "--receipt", receipt]
+        handle = listing["messages"][1]["handle"]
+        pending = _receipt(
+            support, sender, stored[1]["event_ref"], {"pending"}, inbox_state="available_unread"
+        )
+        _require(pending.get("retrieved") is not True, "A header listing retrieved a body")
+        ack = ["chat", "ack", "--handle", handle]
         if restart is not None:
             listener = urlsplit(receiver["url"])
             connection = http.client.HTTPConnection(listener.hostname, listener.port, timeout=25)
             try:
                 request = support._prepare_request(
-                    receiver["url"], "/v1/plugins/cccc/chat/ack", {"receipt": receipt}
+                    receiver["url"], "/v1/plugins/cccc/chat/ack", {"handle": handle}
                 )
                 connection.request(
                     request.get_method(),
@@ -679,15 +681,18 @@ def _qualify_gateway_inbox(
                 "Repeat acknowledgment changed its exact outcome",
             )
         after = _gateway_cli(work, receiver, ["chat", "inbox"])
+        settled = _receipt(
+            support, sender, stored[1]["event_ref"], {"pending"}, inbox_state="available_read"
+        )
         _require(
-            [entry["event_id"] for entry in after["messages"]] == [stored[0]["id"]],
-            "Acknowledging the later event cleared an unrelated inbox item",
+            [entry["event_id"] for entry in after["messages"]] == [stored[0]["id"]]
+            and settled.get("retrieved") is True
+            and _invocations(root) == baseline + 1,
+            "Header ACK did not isolate the provider retrieval and the unread transition",
         )
-        _, text, earlier_receipt = _open_inbox_event(
-            work, receiver, stored[0]["id"], max_bytes=2048
-        )
+        earlier_handle, text = _open_inbox_event(work, receiver, stored[0]["id"], max_bytes=2048)
         _require(text == expected[0], "Bounded pages did not reconstruct the long message")
-        _gateway_cli(work, receiver, ["chat", "ack", "--receipt", earlier_receipt])
+        _gateway_cli(work, receiver, ["chat", "ack", "--handle", earlier_handle])
         _require(
             _gateway_cli(work, receiver, ["chat", "inbox"])["unread_count"] == 0
             and not support._ready(receiver["url"])
@@ -715,29 +720,35 @@ def _qualify_gateway_inbox(
             stale_handle.get("error_code") == "message_handle_stale",
             "A message handle survived its retired gateway",
         )
-        recovered = _gateway_cli(work, receiver, ack)
+        history = _gateway_cli(work, receiver, ["chat", "history", "--event-id", stored[1]["id"]])
+        fresh = history["messages"][0]["handle"]
+        _require(fresh != handle, "History did not issue a fresh handle after reattachment")
+        recovered = _gateway_cli(work, receiver, ["chat", "ack", "--handle", fresh])
         _require(
             recovered.get("event_id") == stored[1]["id"] and recovered.get("acknowledged") is True,
             "A committed lost response could not be reconciled after gateway replacement",
         )
     else:
+        operation_id = uuid.uuid4().hex
+        text = f"Synthetic exact reply for {stage}"
+        options = ["--operation-id", operation_id, "--text", text]
         reply = _gateway_cli(
             work,
             receiver,
-            [
-                "chat",
-                "reply",
-                "--handle",
-                handle,
-                "--operation-id",
-                uuid.uuid4().hex,
-                "--text",
-                f"Synthetic exact reply for {stage}",
-            ],
+            ["chat", "reply", "--handle", handle, *options],
         )
         _require(
             reply["event"]["data"]["reply_to"] == stored[1]["id"],
             "Inbox-supplied handle changed the exact native reply parent",
+        )
+        history = _gateway_cli(work, receiver, ["chat", "history", "--event-id", stored[1]["id"]])
+        fresh = history["messages"][0]["handle"]
+        repeat = _gateway_cli(work, receiver, ["chat", "reply", "--handle", fresh, *options])
+        _require(
+            fresh != handle
+            and repeat.get("duplicate") is True
+            and repeat["event"]["id"] == reply["event"]["id"],
+            "A fresh handle did not reconcile the original linked reply",
         )
     _require(_invocations(root) == baseline + 1, "Drained chat created another ordinary notice")
     return baseline + 1
@@ -896,9 +907,12 @@ def _failure_cases(
         == ["Direct pull order 0", "Direct pull order 1"],
         "Direct CLI pull did not preserve the ordered snapshot",
     )
-    acknowledged = direct("chat", "ack", "--receipt", pulled["receipt"])
-    _require(acknowledged["acknowledged"] is True, "Direct receipt was not acknowledged")
-    for stored in absent:
+    for stored, row in zip(absent, pulled["messages"], strict=True):
+        acknowledged = direct("chat", "ack", "--handle", row["handle"])
+        _require(
+            acknowledged == {"event_id": stored["event"]["id"], "acknowledged": True},
+            "Direct handle did not acknowledge the exact claim",
+        )
         _receipt(
             support,
             sender,
@@ -909,8 +923,8 @@ def _failure_cases(
     reply = direct(
         "chat",
         "reply",
-        "--event-ref",
-        pulled["messages"][0]["event_ref"],
+        "--handle",
+        pulled["messages"][0]["handle"],
         "--operation-id",
         uuid.uuid4().hex,
         "--text",
@@ -1063,6 +1077,64 @@ def _gateway_cli(
         )
         raise QualificationError("Installed gateway CCCC operation failed: " + code[:128])
     return document
+
+
+def _verify_message_traces(
+    support: ModuleType,
+    receiver: dict[str, Any],
+    *,
+    original: dict[str, Any],
+    reply_event_id: str,
+) -> None:
+    """Verify installed keyed trace inspection across gateway reattachment."""
+
+    from houmao.gateway.plugins import PLUGIN_ATTESTATION_NAMESPACE, verify_plugin_attestation
+
+    base = receiver["url"]
+    source_event_id = original["id"]
+    code, history = support._request(
+        base, "/v1/plugins/cccc/chat/history?" + urlencode({"event_id": reply_event_id})
+    )
+    _require(code == 200 and bool(history["messages"]), "Retained reply was unavailable")
+    reply = history["messages"][0]
+    _require(reply["id"] == reply_event_id, "Retained reply changed native identity")
+    for event, operation in ((original, "ack"), (reply, "reply")):
+        path = f"/v1/plugins/cccc/messages/{event['handle']}/trace"
+        _require(
+            support._request(base, path, signed=False)[0] == 401,
+            "Keyed gateway gave unsigned access to private trace evidence",
+        )
+        trace = support._ADMIN_CLIENTS[base].request_json("GET", path)
+        _require(trace["event_id"] == event["id"], "Trace returned a different native event")
+        records = [
+            record
+            for record in trace["records"]
+            if record.get("metadata", {}).get("operation") == operation
+        ]
+        _require(len(records) == 1, "Trace failed to resolve one retained logical operation")
+        record = records[0]
+        metadata = record["metadata"]
+        _require(
+            record["state"] == "verified"
+            and record["namespace"] == PLUGIN_ATTESTATION_NAMESPACE
+            and metadata["event_id"] == event["id"]
+            and metadata["caller"]["kind"] == "self"
+            and (
+                metadata["evidence_kind"] == "provider_inbox_ack"
+                if operation == "ack"
+                else metadata["parent_event_id"] == source_event_id
+            ),
+            "Trace failed to correlate the verified caller, operation, and native event",
+        )
+        canonical = json.dumps(
+            metadata, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+        ).encode("ascii")
+        _require(
+            verify_plugin_attestation(
+                record["verification_key"]["public_key"], canonical, record["signature"]
+            ),
+            "Installed core failed to verify the retained detached signature",
+        )
 
 
 def _qualify_current_mail(
@@ -1769,9 +1841,9 @@ def _installed(
                 event_id = stored["event"]["id"]
                 event_ref = stored["event"]["event_ref"]
                 _receipt(support, sender, event_ref, {"accepted"}, notice=True)
-                handle, text, receipt = _open_inbox_event(work, receiver, event_id)
+                handle, text = _open_inbox_event(work, receiver, event_id)
                 _require(text == "Synthetic installed chat", "Installed CLI read an incorrect body")
-                acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--receipt", receipt])
+                acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--handle", handle])
                 _require(
                     acknowledged.get("event_id") == event_id
                     and acknowledged.get("acknowledged") is True,
@@ -1850,6 +1922,12 @@ def _installed(
                     sender.update(existing_chat_ref=event_ref, existing_chat_id=event_id)
                     failures = _mail_recovery_cases(support, work, gateways, controllers)
                 else:
+                    _verify_message_traces(
+                        support,
+                        receiver,
+                        original=exact["messages"][0],
+                        reply_event_id=reply["event"]["id"],
+                    )
                     failures = _failure_cases(support, work, sender, receiver, controllers[1])
                 results.append(
                     {
@@ -1865,6 +1943,7 @@ def _installed(
                         "validated_broad_listener": not mail_recovery,
                         "open_and_key_required_controls": not mail_recovery,
                         "verified_private_callers": not mail_recovery,
+                        "signed_message_trace": not mail_recovery,
                         "signed_deferred_mail": not mail_recovery,
                         **failures,
                     }

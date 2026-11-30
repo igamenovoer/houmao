@@ -2099,6 +2099,14 @@ class _ManagedServiceGatewayAdapter:
                 can_accept_prompt_now=False,
             )
 
+    def model_input_observations(self, digests: frozenset[str]) -> dict[str, str]:
+        """Read exact native tool-input evidence through this service owner."""
+
+        try:
+            return self._backend(self._resume_controller()).model_input_observations(digests)
+        except (RuntimeError, OSError, ValueError):
+            return {}
+
     def inspect_target(self) -> _GatewayTargetState:
         """Project service connection posture independently of its supervisor pane."""
 
@@ -2655,6 +2663,7 @@ class GatewayServiceRuntime:
             dispatch=self.dispatch_plugin_event,
             deployment_validated=self.m_access_policy is not None,
             observe_readiness=self.observe_plugin_prompt_readiness,
+            observe_model_input=self.observe_plugin_model_input,
         )
         self.m_plugin_host.stage(app)
 
@@ -5339,6 +5348,21 @@ class GatewayServiceRuntime:
             native_admission=native[0] if native else None,
             native_prompt_id=native[1] if native else None,
         )
+
+    def observe_plugin_model_input(self, digests: frozenset[str]) -> dict[str, str]:
+        """Observe only exact model input supplied by the current private backend."""
+
+        adapter = self.m_adapter
+        if (
+            not isinstance(adapter, _ManagedServiceGatewayAdapter)
+            or self.m_attach_contract.backend != "codex_app_server"
+            or self.m_stop_event.is_set()
+        ):
+            return {}
+        observed = adapter.model_input_observations(digests)
+        if adapter is not self.m_adapter or self.m_stop_event.is_set():
+            return {}
+        return observed
 
     def observe_plugin_prompt_readiness(self) -> tuple[tuple[str, ...], bool] | None:
         """Read current-body readiness without reserving prompt admission."""
@@ -11248,6 +11272,10 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             ),
         )
         content: dict[str, object] = {"detail": validation_errors}
+        if path.startswith("/v1/plugins/"):
+            from houmao.gateway.plugins.recovery import recovery_fields
+
+            content = {"detail": recovery_fields("invalid_args", False)}
         if mail_list and any(error["type"] == "extra_forbidden" for error in validation_errors):
             content["detail"] = [
                 {**error, "loc": ["body"]} if error["type"] == "extra_forbidden" else error

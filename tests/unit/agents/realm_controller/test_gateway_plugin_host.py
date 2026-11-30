@@ -1099,7 +1099,7 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
 
 @pytest.mark.parametrize(
     ("instance", "count", "max_bytes"),
-    [("cccc", 1, 4096), ("team", 9_223_372_036_854_775_807, 1024), ("team", 9, 220)],
+    [("cccc", 1, 4096), ("t" * 63, 9_223_372_036_854_775_807, 1024), ("team", 9, 220)],
 )
 def test_host_renders_bounded_chat_inbox_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, instance: str, count: int, max_bytes: int
@@ -1144,6 +1144,7 @@ def test_host_renders_bounded_chat_inbox_notice(
             for command in (
                 f"houmao-cccc{select} chat inbox",
                 "houmao-cccc chat details --handle HANDLE",
+                "houmao-cccc chat ack --handle HANDLE",
                 "houmao-cccc chat reply --handle HANDLE --operation-id REPLY_ID",
             ):
                 assert command in prompt

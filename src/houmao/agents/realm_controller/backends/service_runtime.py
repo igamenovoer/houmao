@@ -638,6 +638,49 @@ class ManagedServiceSession:
             raise BackendExecutionError("Service descriptor has a different native identity")
         return descriptor
 
+    def model_input_observations(self, digests: frozenset[str]) -> dict[str, str]:
+        """Read opt-in Codex model evidence for the private service incarnation."""
+
+        if self.backend != "codex_app_server" or not digests:
+            return {}
+        from houmao.agents.realm_controller.backends.codex_model_input import (
+            observe_codex_model_input,
+        )
+
+        try:
+            descriptor = self._descriptor()
+            binding = json.loads(
+                read_service_record(
+                    self._owner_root(descriptor.service_incarnation)
+                    / "codex-app-server-binding.json"
+                )
+            )
+            if (
+                not isinstance(binding, dict)
+                or binding.get("version") != 1
+                or binding.get("agent_id") != descriptor.agent_id
+                or binding.get("runtime_session_id") != descriptor.runtime_session_id
+                or binding.get("generation_id") != descriptor.generation_id
+                or binding.get("service_incarnation") != descriptor.service_incarnation
+                or binding.get("native_session_id") != descriptor.native_session_id
+                or binding.get("process_id") != descriptor.native_pid
+                or binding.get("process_birth_token") != descriptor.native_birth_token
+            ):
+                return {}
+            root = binding.get("rollout_trace_root")
+            started_at_ms = binding.get("rollout_trace_started_at_ms")
+            if not isinstance(root, str) or type(started_at_ms) is not int:
+                return {}
+            return observe_codex_model_input(
+                Path(root),
+                thread_id=descriptor.native_session_id,
+                incarnation=descriptor.service_incarnation,
+                started_at_ms=started_at_ms,
+                requested=digests,
+            )
+        except (OSError, ValueError, BackendExecutionError):
+            return {}
+
     def _exchange(
         self,
         descriptor: ServiceDescriptor,

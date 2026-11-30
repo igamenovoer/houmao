@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
 import json
 import math
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Literal
 
 import httpx
+from houmao.gateway.plugins.recovery import recovery_fields
 from pydantic import JsonValue, ValidationError
 
 from houmao_cccc.configuration import CcccConfiguration
@@ -151,6 +152,9 @@ _SAFE_CODES = frozenset(
         "inbox_receipt_expired",
         "inbox_retry_conflict",
         "receiver_incompatible",
+        "message_not_addressed",
+        "progress_unavailable",
+        "direct_handle_storage_unavailable",
     }
 )
 
@@ -222,12 +226,8 @@ class ProviderError(RuntimeError):
     def to_detail(self) -> dict[str, JsonValue]:
         """Serialize safe metadata without the original exception or response."""
 
-        result: dict[str, JsonValue] = {
-            "error_code": self.m_code,
-            "retryable": self.m_retryable,
-            "dispatch_outcome": self.m_outcome,
-            "retry_after_seconds": self.m_retry_after_seconds,
-        }
+        result = recovery_fields(self.m_code, self.m_retryable, self.m_outcome)
+        result["retry_after_seconds"] = self.m_retry_after_seconds
         if self.m_minimum_bytes is not None:
             result["minimum_bytes"] = self.m_minimum_bytes
         return result
@@ -415,6 +415,8 @@ class ProviderClient:
                         limit = min(limit, requested)
                     data = await _bounded_body(response, limit, outcome)
                     return self._decode_response(data, response.status_code, outcome)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ProviderError("provider_unavailable", 503, True) from None
         except (httpx.RequestError, TimeoutError):
             raise ProviderError("provider_unavailable", 503, True, outcome) from None
 
@@ -601,7 +603,11 @@ class ProviderClient:
             outcome: Literal["not_sent", "unknown"] = (
                 "unknown"
                 if reported_outcome == "unknown"
-                or ((status >= 500 or status == 408) and uncertain_outcome == "unknown")
+                or (
+                    reported_outcome != "not_sent"
+                    and (status >= 500 or status == 408)
+                    and uncertain_outcome == "unknown"
+                )
                 else "not_sent"
             )
             minimum = error.get("minimum_bytes")

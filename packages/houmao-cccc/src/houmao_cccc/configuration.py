@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+from hashlib import sha256
 from typing import TypeGuard
 from urllib.parse import urlsplit, urlunsplit
 
@@ -15,6 +16,7 @@ MAIL_DEFAULT_LIMIT = 50
 MAIL_MAX_LIMIT = 200
 MAIL_DEFAULT_BYTES = 262144
 MAIL_MAX_BYTES = 1048576
+PROGRESS_REGISTRATION_HEADER = "X-Houmao-CCCC-Registration"
 _MAX_DESCRIPTOR_LENGTH = 256
 
 
@@ -85,9 +87,11 @@ class CcccConfiguration(BaseModel):
     max_response_bytes: int = Field(default=262144, ge=1024, le=1048576)
     max_event_bytes: int = Field(default=65536, ge=1024, le=65536)
     history_limit: int = Field(default=50, ge=1, le=100)
+    trace_retention_days: int = Field(default=180, ge=1, le=3650)
     mail_limit: int = Field(default=MAIL_DEFAULT_LIMIT, ge=1, le=MAIL_MAX_LIMIT)
     mail_max_bytes: int = Field(default=MAIL_DEFAULT_BYTES, ge=1024, le=MAIL_MAX_BYTES)
     delivery: DeliverySettings = Field(default_factory=DeliverySettings)
+    progress_endpoint: str | None = Field(default=None, min_length=1, max_length=2048)
 
     @field_validator("endpoint")
     @classmethod
@@ -95,6 +99,13 @@ class CcccConfiguration(BaseModel):
         """Reject credentials, redirects, and insecure remote endpoints."""
 
         return normalize_endpoint(value)
+
+    @field_validator("progress_endpoint")
+    @classmethod
+    def _progress_endpoint(cls, value: str | None) -> str | None:
+        """Require secure transport to a remote progress adapter."""
+
+        return normalize_endpoint(value) if value is not None else None
 
     @field_validator("group_id", "actor_id", "actor_generation")
     @classmethod
@@ -120,6 +131,17 @@ def binding_identity(configuration: CcccConfiguration) -> str:
         ensure_ascii=True,
         separators=(",", ":"),
     )
+
+
+def progress_registration_digest(group_id: str, actor_id: str, generation: str) -> str:
+    """Identify the expected adapter registration without using its secret."""
+
+    scope = json.dumps(
+        ["cccc-progress-registration-v1", group_id, actor_id, generation],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return sha256(scope.encode("ascii")).hexdigest()
 
 
 def validate_credentials(

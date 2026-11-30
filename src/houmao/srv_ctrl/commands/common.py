@@ -25,6 +25,7 @@ from houmao.server.pair_client import (
     UnsupportedPairAuthorityError,
     resolve_pair_authority_client,
 )
+from houmao.srv_ctrl.commands.invocation import SelectorUsageError
 
 _PASSIVE_SERVER_DEFAULT_PORT = int(os.environ.get("HOUMAO_PASSIVE_SERVER_PORT", "9891"))
 _COMPAT_HTTP_TIMEOUT_ENV_VAR = "HOUMAO_COMPAT_HTTP_TIMEOUT_SECONDS"
@@ -333,9 +334,15 @@ def resolve_managed_agent_selector(
         raw_managed_agent_name=True,
     )
     if normalized_agent_id is not None and normalized_agent_name is not None:
-        raise click.ClickException("Use exactly one of `--agent-id` or `--agent-name`.")
+        raise SelectorUsageError(
+            "Use exactly one of `--agent-id` or `--agent-name`.", "--agent-id", "--agent-name"
+        )
     if not allow_missing and normalized_agent_id is None and normalized_agent_name is None:
-        raise click.ClickException("Exactly one of `--agent-id` or `--agent-name` is required.")
+        raise SelectorUsageError(
+            "Exactly one of `--agent-id` or `--agent-name` is required.",
+            "--agent-id",
+            "--agent-name",
+        )
     return normalized_agent_id, normalized_agent_name
 
 
@@ -465,12 +472,12 @@ def _normalize_optional_selector_value(
         return None
     stripped = value.strip()
     if not stripped:
-        raise click.ClickException(f"`{option_name}` must not be empty.")
+        raise SelectorUsageError(f"`{option_name}` must not be empty.", option_name)
     if raw_managed_agent_name:
         try:
             return normalize_user_managed_agent_name(stripped)
         except SessionManifestError as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise SelectorUsageError(str(exc), option_name) from exc
     return stripped
 
 

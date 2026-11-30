@@ -14,6 +14,18 @@ HOUMAO_CCCC_STOCK_TEST_URL=http://127.0.0.1:8848 \
   pixi run pytest -q tests/integration/cccc/test_email_coexistence.py
 ```
 
+Run the native-status qualification with independent operator-local daemon sockets. Stock CCCC supplies native delivery and linked reply status through `ledger_statuses`. It accepts the opaque Houmao vendor namespace through `event_append` and recovers it through `ledger_search`. The receiver build adds managed count notices and inbox operations, direct singleton claims and settlement, and deferred Mail.
+
+```bash
+HOUMAO_CCCC_STOCK_TEST_URL=http://127.0.0.1:8848 \
+HOUMAO_CCCC_STOCK_TEST_SOCKET=/path/to/stock/daemon/ccccd.sock \
+HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
+HOUMAO_CCCC_TEST_SOCKET=/path/to/receiver/daemon/ccccd.sock \
+  pixi run pytest -q tests/integration/cccc/test_native_progress.py
+```
+
+Compare the deployed receiver build receipt with `extern/tracked/cccc-receiver/upstream.json` and the SHA-256 digests of its patch list. The messaging change qualification used revision `d12732ebd6dfdbc260a59a286bd5e510d04d4832` and patch 0005 digest `3e937446d4459c6c4aba552593b1c0b6535caf928f1a6a6f1b6d835b9a279380`. The prepared receiver passed the native status, receiver, and deferred Mail provider suites together.
+
 Crash recovery starts and kills only owned disposable instances. It requires the compatible binary and an external scratch parent:
 
 ```bash
@@ -41,7 +53,7 @@ Each run requires a fresh work root. Its retained `venv/bin/python` and `venv/bi
 
 The current-wheel run connects to the selected CCCC service with distinct Actor grants. It verifies ordinary Chat and Mail using signed self and admin calls, verifies the connection control before and after first-key registration, and dispatches to a broader receiver with explicit settings and a seeded admin. The installed Mail CLI uses `--signer-binding` with an owner-private fixture file.
 
-The installed run requires the receiver's `chat_inbox_notices_v1` capability. Scheduled pull, push ASAP, and timed push exercise in-turn header listing, bounded body reads, and acknowledgment of selected events. The fixture releases each active turn after the runner checks that the addressed inbox drained. The runner discards an acknowledgment response, reattaches the gateway, and repeats the original receipt. It checks that old handles are rejected and that already acknowledged messages stay cleared.
+The installed run requires the receiver's `chat_inbox_notices_v1` capability. Scheduled pull, push ASAP, and timed push exercise in-turn header listing, bounded body reads, and acknowledgment of selected events. The fixture releases each active turn after the runner checks that the addressed inbox drained. The runner discards an acknowledgment response, reattaches the gateway, and looks up the same event in authorized history for a fresh handle. It checks that the old handle is stale and the new one confirms the committed acknowledgment.
 
 ## Run Two Real Coding Agents
 

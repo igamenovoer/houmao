@@ -8,7 +8,7 @@ pixi run python -m build --wheel packages/houmao-cccc
 python -m pip install packages/houmao-cccc/dist/houmao_cccc-0.3.0-py3-none-any.whl
 ```
 
-The distribution requires Houmao `>=3.0.0rc8,<4` and CCCC external receiver protocol `2`. Managed chat requires the provider's `chat_inbox_notices_v1` capability. The CLI discovers the agent's verified gateway and obtains the connection token for `chat send` from that instance's `members` operation. An enrolled caller can pass the exact `--gateway-url`, `--instance`, and `--signer-binding`.
+The distribution requires Houmao `>=3.1.0,<4` and CCCC external receiver protocol `2`. Managed chat requires the provider's `chat_inbox_notices_v1` capability. The CLI discovers the agent's verified gateway and obtains the connection token for `chat send` from that instance's `members` operation. An enrolled caller can pass the exact `--gateway-url`, `--instance`, and `--signer-binding`.
 
 The selected gateway instance or direct Actor profile determines the CCCC Group. Use `members --group GROUP_ID` to assert that selection. A mismatch returns `group_conflict`. Run `houmao-cccc --version` to see the installed version and `houmao-cccc --help` for examples in both modes.
 
@@ -16,16 +16,16 @@ Build the pinned CCCC source with the tracked receiver patches. Each plugin inst
 
 ## Read, Acknowledge, and Reply
 
-The gateway sends an unread count and a short command guide when it can admit an ordinary turn. Open the inbox during any active turn to see addressed messages before a notice arrives. For a nondefault instance, use `houmao-cccc --instance team chat inbox`. Handles and receipts select their issuing instance for later commands.
+The gateway sends an unread count and a short command guide when it can admit an ordinary turn. Open the inbox during any active turn to see addressed messages before a notice arrives. For a nondefault instance, use `houmao-cccc --instance team chat inbox`. Each handle identifies its issuing instance.
 
 ```bash
 houmao-cccc chat inbox
 houmao-cccc chat details --handle "$HANDLE"
-houmao-cccc chat ack --receipt "$RECEIPT"
+houmao-cccc chat ack --handle "$HANDLE"
 houmao-cccc chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Reviewed.'
 ```
 
-Take `HANDLE` from the selected inbox header. A detail response with `complete: false` includes a cursor to pass as `--cursor` on the next detail call. The final page supplies `RECEIPT`. Acknowledge the receipt when you want to clear that message from the unread list. Repeat the same receipt if the acknowledgment response is lost. Use a fresh operation ID for a new reply and reuse it to retry the same reply. Group history remains available through `chat history`.
+Take `HANDLE` from the selected inbox header. A detail response with `complete: false` includes a cursor to pass as `--cursor` on the next detail call. Use `chat ack` to mark that one message as read. Reading or replying preserves its unread state. If an ACK response is lost, repeat it using the same handle. Use `chat history --event-id` to find a fresh handle if the gateway issues a stale-handle error. Use a fresh operation ID for a new reply and reuse it to retry the same reply.
 
 ## Direct Chat and Discovery
 
@@ -36,12 +36,12 @@ houmao-cccc --direct-profile "$CCCC_PROFILE" discovery
 houmao-cccc --direct-profile "$CCCC_PROFILE" members --group "$GROUP_ID"
 houmao-cccc --direct-profile "$CCCC_PROFILE" chat deliveries --event-id "$EVENT_ID"
 houmao-cccc --direct-profile "$CCCC_PROFILE" chat pull --limit 16
-houmao-cccc --direct-profile "$CCCC_PROFILE" chat ack --receipt "$RECEIPT"
+houmao-cccc --direct-profile "$CCCC_PROFILE" chat ack --handle "$HANDLE"
 houmao-cccc --direct-profile "$CCCC_PROFILE" chat reply \
-  --event-ref "$EVENT_REF" --operation-id reply-1 --text 'I can take this.'
+  --handle "$HANDLE" --operation-id reply-1 --text 'I can take this.'
 ```
 
-`chat pull` returns an ordered `messages` list and a batch `receipt`. Each entry includes the sender, original timestamp, mode, text, and Actor-scoped `event_ref`. A later invocation can use the reference to reply or read exact history. Acknowledge the receipt once you receive the batch. CCCC records direct acknowledgment for each selected recipient entry. When the gateway already holds the receiver lease, direct pull reports a lease conflict.
+`chat pull` returns an ordered list of messages. Each entry includes its sender, original timestamp, mode, text, native event ID, and short handle. Use the handle in a later invocation to acknowledge just that message or to reply. Direct chat keeps each claim private beside the selected profile for up to one day. The provider can expire its underlying claim sooner. The `selection` field reports when a pull reaches a bound, obtains no further offer, or returns a prefix after an interruption. When the gateway already holds the receiver lease, direct pull reports a lease conflict.
 
 `discovery` gives the CCCC endpoint, Actor registration, and advertised operations in either mode. Use those descriptors with an explicitly provisioned Actor credential in the native CCCC client for advanced operations. [Actor RPC](../../extern/tracked/cccc-receiver/PROTOCOL.md#actor-rpc)
 

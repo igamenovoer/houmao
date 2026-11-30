@@ -84,7 +84,10 @@ def render_cccc_inbox_notice(notice: PluginChatInboxNotice, *, instance_id: str)
         f"  houmao-cccc{instance} chat inbox\n"
         "Read a message:\n"
         "  houmao-cccc chat details --handle HANDLE\n"
+        "Mark that message as read:\n"
+        "  houmao-cccc chat ack --handle HANDLE\n"
         "Reply to that message:\n"
         '  houmao-cccc chat reply --handle HANDLE --operation-id REPLY_ID --text "your reply"\n\n'
+        "Reading and replying leave the message unread. "
         "Use a fresh REPLY_ID for each new reply. Reuse it if retrying that reply."
     )

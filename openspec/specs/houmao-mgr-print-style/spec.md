@@ -28,24 +28,30 @@ Each command that produces structured output SHALL respect the active print styl
 - **THEN** the output includes rich table formatting with borders and alignment
 
 ### Requirement: Print style is selected via `--print-plain`, `--print-json`, or `--print-fancy` flags on the root group
-The `houmao-mgr` root click group SHALL accept three mutually exclusive flag-value options: `--print-plain`, `--print-json`, and `--print-fancy`. These flags SHALL map to a single `print_style` parameter.
-
-Only one flag MAY be provided per invocation. If more than one is provided, Click's flag-value mechanics SHALL resolve to the last one specified.
-
-The flags SHALL be visible in `houmao-mgr --help` output.
+The root group SHALL advertise `--print-plain`, `--print-json`, and `--print-fancy` in help. A style flag before the command or after the leaf SHALL select one invocation-wide style, including for parse-time usage failures. If several style flags are supplied, the last one SHALL win.
 
 #### Scenario: Flags appear in root help
 - **WHEN** an operator runs `houmao-mgr --help`
 - **THEN** the help output lists `--print-plain`, `--print-json`, and `--print-fancy` as options
 
 #### Scenario: Flag controls output of a subcommand
-- **WHEN** an operator runs `houmao-mgr --print-json server status`
-- **THEN** the `server status` output is JSON-formatted
+- **WHEN** an operator runs `houmao-mgr --print-json agents self gateway status`
+- **THEN** the `agents self gateway status` output is JSON-formatted
 
 #### Scenario: Flag works when placed after the subcommand
-- **WHEN** an operator runs `houmao-mgr server status --print-json`
-- **THEN** the `server status` output is JSON-formatted
+- **WHEN** an operator runs `houmao-mgr agents self gateway status --print-json`
+- **THEN** the `agents self gateway status` output is JSON-formatted
 - **AND THEN** the behavior is identical to placing the flag before the subcommand
+
+#### Scenario: A Trailing Flag Selects the Parser Error Format
+
+- **WHEN** an agent invokes a maintained leaf with an unsupported option and a trailing standalone `--print-json`
+- **THEN** the usage failure uses JSON in the same way as a leading `--print-json`
+
+#### Scenario: Literal Data Resembles a Print Flag
+
+- **WHEN** a print-style token is an option value or a literal argument after the option terminator `--`
+- **THEN** the CLI preserves the literal as command input and the selected output style follows the actual style options and environment
 
 ### Requirement: `HOUMAO_CLI_PRINT_STYLE` env var provides persistent print style preference
 `houmao-mgr` SHALL read the `HOUMAO_CLI_PRINT_STYLE` environment variable to resolve a persistent print style preference. Valid values SHALL be `plain`, `json`, and `fancy` (case-insensitive).

@@ -86,10 +86,12 @@ def details(handle):
     for pages in range(1, 129):
         page = cccc("details", "--handle", handle, "--max-bytes", str(budget),
                     *(["--cursor", cursor] if cursor else []))
+        if "receipt" in page:
+            raise RuntimeError("Detail exposed a private receipt")
         parts.append(page["text"])
         if page["complete"]:
             digest = hashlib.sha256("".join(parts).encode()).hexdigest()
-            return page["event_id"], page["receipt"], pages, digest
+            return page["event_id"], pages, digest
         cursor = page["cursor"]
         if not cursor:
             raise RuntimeError("Incomplete detail page without continuation")
@@ -106,9 +108,10 @@ for _ in range(12):
     messages.extend(headers["messages"])
 if len(messages) != 12 or headers["unread_count"] != 12:
     raise RuntimeError("Burst inbox is incomplete")
-event, receipt, urgent_pages, urgent_sha = details(messages[-1]["handle"])
-ack = cccc("ack", "--receipt", receipt)
-oldest, _, oldest_pages, oldest_sha = details(messages[0]["handle"])
+urgent_handle = messages[-1]["handle"]
+event, urgent_pages, urgent_sha = details(urgent_handle)
+ack = cccc("ack", "--handle", urgent_handle)
+oldest, oldest_pages, oldest_sha = details(messages[0]["handle"])
 after = listing(2)
 proof = {
     "message_ids": [message["event_id"] for message in messages],

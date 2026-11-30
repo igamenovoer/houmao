@@ -20,6 +20,7 @@ from packaging.version import InvalidVersion, Version
 
 from houmao.agents.launch_policy import LaunchPolicyError, validate_packaged_tool_version
 from houmao.agents.model_selection import ModelConfig
+from houmao.agents.realm_controller.backends.codex_model_input import codex_trace_root
 from houmao.agents.realm_controller.backends.dsh_acp_connection import (
     DshAcpConnection,
     DshAcpProtocolError,
@@ -152,6 +153,8 @@ class CodexAppServerProvider:
         )
         self.m_stderr = os.fdopen(stderr_fd, "w", buffering=1, encoding="utf-8")
         environment = dict(config.environment)
+        trace_root = codex_trace_root(environment)
+        trace_started_at_ms = time.time_ns() // 1_000_000
         inject_loopback_no_proxy_env(environment)
         self.m_connection = DshAcpConnection.from_command(
             [config.executable, *config.arguments],
@@ -204,6 +207,8 @@ class CodexAppServerProvider:
                 "tool_version": version,
                 "working_directory": str(self.m_workspace),
                 "rollout_path": str(self.m_rollout) if self.m_rollout else None,
+                "rollout_trace_root": str(trace_root) if trace_root is not None else None,
+                "rollout_trace_started_at_ms": trace_started_at_ms,
             },
         )
         self.m_available = True

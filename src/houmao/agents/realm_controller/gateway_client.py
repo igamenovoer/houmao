@@ -1378,7 +1378,9 @@ class GatewayClient:
         error_code = None
         if 300 <= exc.code < 400:
             detail = "Gateway redirects are refused."
-        elif exc.code in _FILE_ACCESS_ERROR_CODES:
+        elif (
+            exc.code in _FILE_ACCESS_ERROR_CODES and "/v1/plugins/" not in parse.urlsplit(url).path
+        ):
             detail = "Gateway proof was refused."
             error_code = _file_access_error_code(exc.code, payload)
         elif len(payload) > _MAX_ERROR_BYTES:
