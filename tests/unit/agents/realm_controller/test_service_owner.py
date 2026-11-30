@@ -17,13 +17,14 @@ from typing import Any
 import pytest
 
 from houmao.agents.realm_controller import runtime
-from houmao.agents.realm_controller.backends import service_runtime
+from houmao.agents.realm_controller.backends import service_owner, service_runtime
 from houmao.agents.realm_controller.backends.dispatch_control import (
     HeadlessDispatchControl,
     _dispatch_origin_birth_token,
 )
 from houmao.agents.realm_controller.backends.service_owner import ServiceOwner
 from houmao.agents.realm_controller.backends.service_runtime import (
+    HermesStartupPhase,
     ManagedServiceSession,
     ManagedServiceSessionState,
     ServiceDescriptor,
@@ -32,6 +33,7 @@ from houmao.agents.realm_controller.backends.service_runtime import (
     ServicePromptResult,
     ServiceRequest,
     ServiceRequestSnapshot,
+    _read_hermes_startup_phase,
     read_service_record,
     service_turn_dir,
     verify_service_socket,
@@ -216,6 +218,22 @@ def _owner(
     monkeypatch.setattr(OwnerPromptClaim, "handoff", lambda _: None)
     monkeypatch.setattr(OwnerPromptClaim, "finish", lambda *a, **k: None)
     return ServiceOwner(config, peer), peer, manifest
+
+
+def test_hermes_readiness_publication_marker_is_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A supervisor entering publication still needs a ready native connection."""
+
+    owner, peer, _ = _owner(tmp_path, monkeypatch)
+    config = owner.m_config.model_copy(update={"backend": "hermes_service"})
+    monkeypatch.setattr(service_owner.signal, "signal", lambda *_: None)
+    peer.connection_ready = False
+    with pytest.raises(BackendExecutionError, match="did not initialize"):
+        service_owner._serve(config, peer)
+    assert _read_hermes_startup_phase(config) is HermesStartupPhase.PUBLISH_READY
+    assert not (config.root / "descriptor.json").exists()
+    assert ServiceOwner(config, peer).observe().can_accept_prompt_now is False
 
 
 def test_bare_service_uses_native_admission_without_owner_queue(

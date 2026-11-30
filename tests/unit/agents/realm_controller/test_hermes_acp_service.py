@@ -6,9 +6,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 import pytest
 
+from houmao.agents.realm_controller.backends import service_runtime
+from houmao.agents.realm_controller.backends.dsh_acp_connection import DshAcpConnection
 from houmao.agents.realm_controller.backends.hermes_acp_service import (
     HermesAcpServiceProvider,
     _AcpPrompt,
@@ -19,8 +22,10 @@ from houmao.agents.realm_controller.backends.hermes_native import (
     HermesSessionSnapshot,
 )
 from houmao.agents.realm_controller.backends.service_runtime import (
+    HermesStartupPhase,
     ServiceOperationContext,
     ServiceOwnerConfig,
+    _read_hermes_startup_phase,
 )
 from houmao.agents.realm_controller.errors import ServiceStartupCompatibilityError
 
@@ -54,10 +59,11 @@ while line := sys.stdin.readline():
     params = frame["params"]
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
-    elif method == "session/load":
-        assert params["sessionId"] == "local-exact"
-        update("earlier transcript")
-        result = {"modes": {"currentModeId": mode_path.read_text() if mode_path.exists() else "default",
+    elif method in {"session/new", "session/load"}:
+        if method == "session/load":
+            assert params["sessionId"] == "local-exact"
+            update("earlier transcript")
+        result = {"sessionId": "local-exact", "modes": {"currentModeId": mode_path.read_text() if mode_path.exists() else "default",
                             "availableModes": [{"id": "default"}, {"id": "accept_edits"}, {"id": "dont_ask"}]}}
     elif method == "session/set_mode":
         assert params["sessionId"] == "local-exact"
@@ -160,9 +166,10 @@ class _Daemon:
         self.m_stopped = True
 
 
-@pytest.fixture
-def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
-    """Start a real private protocol child behind a stable fake daemon."""
+def _provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, prompt_mode: str, session_id: str | None
+) -> tuple[HermesAcpServiceProvider, _Daemon]:
+    """Prepare a real private ACP peer and a stable synthetic gateway."""
 
     executable = tmp_path / "hermes"
     executable.write_text(f"#!{sys.executable}\n{_PEER}", encoding="utf-8")
@@ -177,19 +184,28 @@ def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
             working_directory=tmp_path,
             home_path=tmp_path,
             environment={},
-            metadata={
-                "launch_policy_request": {
-                    "operator_prompt_mode": getattr(request, "param", "as_is")
-                }
-            },
+            metadata={"launch_policy_request": {"operator_prompt_mode": prompt_mode}},
             root=tmp_path,
             manifest_path=tmp_path / "manifest.json",
             agent_id="managed",
             runtime_session_id="runtime",
             generation_id="generation",
             service_incarnation="incarnation",
-            session_id="local-exact",
+            session_id=session_id,
         )
+    )
+    return instance, daemon
+
+
+@pytest.fixture
+def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
+    """Start a real private protocol child behind a stable fake daemon."""
+
+    instance, daemon = _provider(
+        tmp_path,
+        monkeypatch,
+        prompt_mode=getattr(request, "param", "as_is"),
+        session_id="local-exact",
     )
     try:
         instance.start()
@@ -197,6 +213,76 @@ def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request):
     finally:
         instance.close()
         assert daemon.m_stopped
+
+
+@pytest.mark.parametrize("session_id", [None, "local-exact"])
+def test_provider_records_phase_before_native_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str | None
+) -> None:
+    """Native calls see the step for their operation, including fresh and resumed sessions."""
+
+    instance, daemon = _provider(
+        tmp_path, monkeypatch, prompt_mode="unattended", session_id=session_id
+    )
+    phases = []
+
+    def observe(target: object, name: str) -> None:
+        """Read the published step immediately before invoking the native operation."""
+
+        original = getattr(target, name)
+
+        def observed(*args: Any, **kwargs: Any) -> Any:
+            """Capture the step and delegate to the original method."""
+
+            phases.append(_read_hermes_startup_phase(instance.m_config))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, observed)
+
+    observe(daemon, "ensure")
+    observe(daemon, "resolve_session")
+    observe(instance, "_startup_request")
+    observe(instance, "_establish_edit_mode")
+    observe(DshAcpConnection, "from_command")
+    try:
+        instance.start()
+        assert phases == [
+            HermesStartupPhase.PROFILE,
+            *([HermesStartupPhase.VERIFY_SESSION] if session_id else []),
+            HermesStartupPhase.START_CLIENT,
+            HermesStartupPhase.INITIALIZE,
+            HermesStartupPhase.RESUME_SESSION if session_id else HermesStartupPhase.CREATE_SESSION,
+            HermesStartupPhase.VERIFY_SESSION,
+            HermesStartupPhase.EDIT_MODE,  # Enter edit-mode verification.
+            HermesStartupPhase.EDIT_MODE,  # Set the native edit mode.
+            HermesStartupPhase.EDIT_MODE,  # Read back the native session.
+        ]
+    finally:
+        instance.close()
+
+
+def test_progress_write_error_preserves_native_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable progress file cannot prevent a healthy ACP service from starting."""
+
+    instance, _ = _provider(tmp_path, monkeypatch, prompt_mode="as_is", session_id=None)
+    write = service_runtime.write_service_record
+
+    def unavailable(path: Path, value: Any) -> None:
+        """Refuse only the optional progress record."""
+
+        if path.name == "startup-progress.json":
+            raise PermissionError(path)
+        write(path, value)
+
+    monkeypatch.setattr(service_runtime, "write_service_record", unavailable)
+    try:
+        instance.start()
+        assert instance.connection_ready and instance.native_session_id == "local-exact"
+        assert _read_hermes_startup_phase(instance.m_config) is None
+    finally:
+        instance.close()
 
 
 def _operation(tmp_path: Path, name: str, events: list[str]) -> ServiceOperationContext:

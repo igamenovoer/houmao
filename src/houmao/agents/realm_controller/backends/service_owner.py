@@ -25,6 +25,7 @@ from houmao.agents.realm_controller.backends.headless_bridge import (
     _own_detached_descendants,
 )
 from houmao.agents.realm_controller.backends.service_runtime import (
+    HermesStartupPhase,
     _MAX_FRAME,
     ServiceDescriptor,
     ServiceOperationContext,
@@ -35,6 +36,7 @@ from houmao.agents.realm_controller.backends.service_runtime import (
     ServiceRequest,
     ServiceRequestSnapshot,
     read_service_record,
+    record_hermes_startup_phase,
     service_now,
     service_peer,
     service_turn_dir,
@@ -460,6 +462,8 @@ def _provider(config: ServiceOwnerConfig) -> ServiceProvider:
 def _serve(config: ServiceOwnerConfig, provider: ServiceProvider) -> None:
     """Publish the initialized native binding and retain the one owner until stop."""
 
+    if config.backend == "hermes_service":
+        record_hermes_startup_phase(config, HermesStartupPhase.PUBLISH_READY)
     owner = ServiceOwner(config, provider)
 
     def stop(_signum: int, _frame: object) -> None:

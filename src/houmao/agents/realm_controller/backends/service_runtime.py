@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 import json
 import os
 from pathlib import Path
@@ -65,6 +66,7 @@ from houmao.execution.tmux import tmux_server_scope
 
 
 _MAX_FRAME = 16 * 1024 * 1024
+_SERVICE_STARTUP_TIMEOUT = 45.0
 _PROMPT_TIMEOUT = 360.0
 ServiceOutcome = Literal["completed", "interrupted", "failed", "uncertain"]
 ServiceRequestState = Literal[
@@ -93,6 +95,12 @@ class ServiceOwnerConfig(BaseModel):
     service_incarnation: str
     session_id: str | None = None
     hermes_profile: HermesProfileBinding | None = None
+
+    @property
+    def provider_stderr_path(self) -> Path:
+        """Locate the provider's private stderr for this service incarnation."""
+
+        return self.root / "provider-stderr.log"
 
 
 @dataclass(frozen=True)
@@ -260,18 +268,75 @@ def write_service_record(path: Path, value: BaseModel | dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _is_owner_private_file(entry: os.stat_result) -> bool:
+    """Check regular file ownership and exclude group and other access."""
+
+    return (
+        stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid() and not entry.st_mode & 0o077
+    )
+
+
 def read_service_record(path: Path) -> bytes:
     """Open only a bounded, owner-private regular file without following links."""
 
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         entry = os.fstat(stream.fileno())
-        if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o077:
+        if not _is_owner_private_file(entry):
             raise ValueError("Service record must remain private")
         payload = stream.read(_MAX_FRAME + 1)
         if len(payload) > _MAX_FRAME:
             raise ValueError("Service record exceeds its read bound")
         return payload
+
+
+class HermesStartupPhase(StrEnum):
+    """Steps the service supervisor can report before it publishes readiness."""
+
+    PROFILE = "activating the Hermes profile"
+    VERIFY_SESSION = "verifying the native session"
+    START_CLIENT = "starting the ACP client"
+    INITIALIZE = "negotiating ACP"
+    CREATE_SESSION = "creating the ACP session"
+    RESUME_SESSION = "resuming the ACP session"
+    EDIT_MODE = "verifying the edit mode"
+    PUBLISH_READY = "publishing service readiness"
+
+
+class _HermesStartupProgress(BaseModel):
+    """Attribute a known startup step to its exact service attempt."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    generation_id: str
+    service_incarnation: str
+    phase: HermesStartupPhase
+
+
+def record_hermes_startup_phase(config: ServiceOwnerConfig, phase: HermesStartupPhase) -> None:
+    """Publish a diagnostic step without interrupting native startup on a write error."""
+
+    progress = _HermesStartupProgress(
+        generation_id=config.generation_id,
+        service_incarnation=config.service_incarnation,
+        phase=phase,
+    )
+    with suppress(OSError):
+        write_service_record(config.root / "startup-progress.json", progress)
+
+
+def _read_hermes_startup_phase(config: ServiceOwnerConfig) -> HermesStartupPhase | None:
+    """Read the latest verified step belonging to the manager's current attempt."""
+
+    with suppress(OSError, ValueError):
+        progress = _HermesStartupProgress.model_validate_json(
+            read_service_record(config.root / "startup-progress.json")
+        )
+        if (progress.generation_id, progress.service_incarnation) == (
+            config.generation_id,
+            config.service_incarnation,
+        ):
+            return progress.phase
+    return None
 
 
 def _service_startup_failure(path: Path) -> BackendExecutionError:
@@ -283,6 +348,42 @@ def _service_startup_failure(path: Path) -> BackendExecutionError:
         if isinstance(check, str):
             return ServiceStartupCompatibilityError(ServiceStartupCheck[check])
     return BackendExecutionError("Native service startup failed. Inspect its private diagnostics.")
+
+
+def _hermes_startup_timeout(config: ServiceOwnerConfig) -> BackendExecutionError:
+    """Explain the readiness wait using only evidence from this Hermes service attempt."""
+
+    detail = f"Native service startup timed out after {_SERVICE_STARTUP_TIMEOUT:g} s."
+    phase = _read_hermes_startup_phase(config)
+    if phase is None:
+        detail += (
+            " Waiting for the Hermes service supervisor to publish readiness."
+            " Last step unavailable."
+        )
+    else:
+        detail += f" Last reported Hermes step was {phase.value}."
+    log_path = config.provider_stderr_path
+    if _verified_hermes_log(log_path):
+        startup = current_runtime_startup()
+        if startup is not None:
+            startup.retain_diagnostic(log_path)
+        detail += f" See the private log on the execution owner at {log_path}"
+    return BackendExecutionError(detail)
+
+
+def _verified_hermes_log(path: Path) -> bool:
+    """Verify the private provider log's metadata without reading its contents."""
+
+    with suppress(OSError, RuntimeError):
+        if path.parent.resolve(strict=True) != path.parent:
+            return False
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            entry = os.fstat(descriptor)
+            return _is_owner_private_file(entry) and bool(entry.st_mode & stat.S_IRUSR)
+        finally:
+            os.close(descriptor)
+    return False
 
 
 class ManagedServiceSession:
@@ -525,35 +626,17 @@ class ManagedServiceSession:
                     )
                 if run_tmux(["respawn-pane", "-k", "-t", surface.pane_id, command]).returncode:
                     raise BackendExecutionError("Service supervisor could not be launched")
-            deadline = time.monotonic() + 45.0
-            failure = root / "startup-failure.json"
-            while time.monotonic() < deadline:
-                if failure.is_file():
-                    raise _service_startup_failure(failure)
-                if (root / "descriptor.json").is_file():
-                    descriptor = self._read_descriptor(
-                        incarnation, generation=identity["generation"]
-                    )
-                    if descriptor.runtime_session_id != identity["runtime_session_id"]:
-                        raise BackendExecutionError("Service supervisor reached the wrong runtime")
-                    response = self._exchange(descriptor, "probe")
-                    if response.get("native_session_id") != descriptor.native_session_id:
-                        raise BackendExecutionError(
-                            "Service startup did not establish native session authority"
-                        )
-                    self.m_state = ManagedServiceSessionState(
-                        runtime_session_id=descriptor.runtime_session_id,
-                        generation_id=descriptor.generation_id,
-                        service_incarnation=incarnation,
-                        native_session_id=descriptor.native_session_id,
-                        tmux_session_name=name,
-                        tmux_pane_id=surface.pane_id,
-                        tmux_window_id=surface.window_id,
-                        working_directory=str(config.working_directory),
-                    )
-                    return
-                time.sleep(0.05)
-            raise BackendExecutionError("Native service startup timed out")
+            descriptor = self._wait_for_service_startup(config)
+            self.m_state = ManagedServiceSessionState(
+                runtime_session_id=descriptor.runtime_session_id,
+                generation_id=descriptor.generation_id,
+                service_incarnation=incarnation,
+                native_session_id=descriptor.native_session_id,
+                tmux_session_name=name,
+                tmux_pane_id=surface.pane_id,
+                tmux_window_id=surface.window_id,
+                working_directory=str(config.working_directory),
+            )
         except BaseException as exc:
             if startup is None:
                 with suppress(OSError, ValueError, BackendExecutionError):
@@ -566,6 +649,34 @@ class ManagedServiceSession:
             raise
         finally:
             path.unlink(missing_ok=True)
+
+    def _wait_for_service_startup(self, config: ServiceOwnerConfig) -> ServiceDescriptor:
+        """Wait for an explicit failure or the verified binding of this service."""
+
+        deadline = time.monotonic() + _SERVICE_STARTUP_TIMEOUT
+        failure = config.root / "startup-failure.json"
+        ready = config.root / "descriptor.json"
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and config.backend != "hermes_service":
+                raise BackendExecutionError("Native service startup timed out")
+            if failure.is_file():
+                raise _service_startup_failure(failure)
+            if ready.is_file():
+                descriptor = self._read_descriptor(
+                    config.service_incarnation, generation=config.generation_id
+                )
+                if descriptor.runtime_session_id != config.runtime_session_id:
+                    raise BackendExecutionError("Service supervisor reached the wrong runtime")
+                response = self._exchange(descriptor, "probe")
+                if response.get("native_session_id") != descriptor.native_session_id:
+                    raise BackendExecutionError(
+                        "Service startup did not establish native session authority"
+                    )
+                return descriptor
+            if remaining <= 0:
+                raise _hermes_startup_timeout(config)
+            time.sleep(min(0.05, remaining))
 
     def _rollback_owner_startup(self, root: Path, incarnation: str, generation: str) -> None:
         """Stop the exact captured service owner and detached provider."""

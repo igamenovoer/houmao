@@ -43,6 +43,14 @@ Service mode runs `hermes acp` over private stdio. The persistent client negotia
 
 Service interruption addresses the current ACP request. The matching result determines whether it completed or was cancelled. Loss of the ACP connection can leave work executing in the shared host. The owner retains the uncertain outcome and exact relaunch verifies the saved conversation. Stop closes the client's ACP connection and retires that worker's native profile authority.
 
+Once the shared host is ready, the manager gives the individual service 45 seconds to publish readiness. A successful probe of the expected session ends the wait immediately. If launch or relaunch times out, the owner-side manager reports the last startup step the supervisor recorded.
+
+```text
+Native service startup timed out after 45 s. Last reported Hermes step was creating the ACP session. See the private log on the execution owner at <service-directory>/provider-stderr.log
+```
+
+Open the printed path under the execution-owner account to inspect that attempt's provider stderr. Fresh-launch rollback preserves the advertised file. Profile activation can stall before the provider log opens, in which case the error reports the step alone. If the supervisor has supplied no verifiable step, the error identifies the outstanding wait for service readiness and includes any verified provider log path.
+
 ## Terminal
 
 TUI mode creates or resolves the managed conversation before opening Hermes Ink in the tmux pane. An `unattended` launch skips Hermes setup prompts. Attach to the pane for direct interaction. Houmao continues to address the saved conversation if the operator switches Ink to a different conversation. Closing Ink leaves the daemon available to finish admitted work.

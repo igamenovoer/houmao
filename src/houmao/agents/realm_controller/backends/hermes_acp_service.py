@@ -26,12 +26,14 @@ from houmao.agents.realm_controller.backends.hermes_native import (
     hermes_daemon_environment,
 )
 from houmao.agents.realm_controller.backends.service_runtime import (
+    HermesStartupPhase,
     ServiceOperationContext,
     ServiceOutcome,
     ServiceOwnerConfig,
     ServicePromptResult,
     ServiceProvider,
     read_service_record,
+    record_hermes_startup_phase,
     write_service_record,
 )
 from houmao.agents.realm_controller.errors import (
@@ -112,12 +114,14 @@ class HermesAcpServiceProvider:
         if config.arguments != ["acp"]:
             raise BackendExecutionError("Hermes service requires the native ACP command")
         try:
+            record_hermes_startup_phase(config, HermesStartupPhase.PROFILE)
             self.m_daemon_identity = (
                 self.m_daemon.ensure(unattended=self.m_unattended, start_shared_host=False)
                 if shared
                 else self.m_daemon.ensure(unattended=self.m_unattended)
             )
             if config.session_id is not None:
+                record_hermes_startup_phase(config, HermesStartupPhase.VERIFY_SESSION)
                 self.m_daemon.resolve_session(config.session_id)
         except HermesApprovalCompatibilityError as exc:
             raise ServiceStartupCompatibilityError(
@@ -127,8 +131,9 @@ class HermesAcpServiceProvider:
             raise ServiceStartupCompatibilityError(ServiceStartupCheck.HERMES_DAEMON) from exc
 
         try:
+            record_hermes_startup_phase(config, HermesStartupPhase.START_CLIENT)
             descriptor = os.open(
-                config.root / "provider-stderr.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                config.provider_stderr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
             )
             self.m_log = os.fdopen(descriptor, "w", encoding="utf-8", buffering=1)
             command, environment = (
@@ -153,6 +158,7 @@ class HermesAcpServiceProvider:
         except (OSError, ValueError) as exc:
             raise ServiceStartupCompatibilityError(ServiceStartupCheck.HERMES_PROCESS) from exc
 
+        record_hermes_startup_phase(config, HermesStartupPhase.INITIALIZE)
         initialized = self._startup_request(
             "initialize",
             {
@@ -175,17 +181,21 @@ class HermesAcpServiceProvider:
             "mcpServers": [],
         }
         method = "session/new"
+        phase = HermesStartupPhase.CREATE_SESSION
         if config.session_id is not None:
             if capabilities.get("loadSession") is not True:
                 raise ServiceStartupCompatibilityError(ServiceStartupCheck.HERMES_SESSION)
             method = "session/load"
+            phase = HermesStartupPhase.RESUME_SESSION
             parameters["sessionId"] = config.session_id
+        record_hermes_startup_phase(config, phase)
         selected = self._startup_request(method, parameters, ServiceStartupCheck.HERMES_SESSION)
         actual = selected.get("sessionId", config.session_id)
         if not isinstance(actual, str) or not actual or config.session_id not in {None, actual}:
             raise ServiceStartupCompatibilityError(ServiceStartupCheck.HERMES_SESSION)
 
         try:
+            record_hermes_startup_phase(config, HermesStartupPhase.VERIFY_SESSION)
             self.m_daemon.resolve_session(actual)
             adopted = self.m_daemon.discover()
         except (BackendExecutionError, OSError, ValueError) as exc:
@@ -201,6 +211,7 @@ class HermesAcpServiceProvider:
                 ) from exc
         self.m_daemon_identity = adopted
         self.m_session_id = actual
+        record_hermes_startup_phase(config, HermesStartupPhase.EDIT_MODE)
         self._establish_edit_mode(selected)
         write_service_record(
             config.root / "hermes-acp-binding.json",
