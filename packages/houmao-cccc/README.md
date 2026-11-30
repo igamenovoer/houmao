@@ -4,7 +4,7 @@ Install this optional wheel in the environment that runs Houmao and its gateway.
 
 ```bash
 pixi run python -m build --wheel packages/houmao-cccc
-pixi run python -m pip install packages/houmao-cccc/dist/houmao_cccc-0.3.0-py3-none-any.whl
+pixi run python -m pip install packages/houmao-cccc/dist/houmao_cccc-0.4.0-py3-none-any.whl
 houmao-mgr agents self chat --help
 houmao-mgr agents self cccc-mail consume --help
 ```

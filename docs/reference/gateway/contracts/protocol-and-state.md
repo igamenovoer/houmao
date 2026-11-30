@@ -353,7 +353,7 @@ Treat missing or stale observations and unknown readiness as unconfirmed. Use th
 - For Web, inspect `web.availability`, `web.host_process_alive`, and `web.can_accept_prompt_now` in the same response.
 - For headless, read `GET /v1/control/headless/state` for `tmux_session_live`, `active_execution`, `active_turn_id`, and `request_admission`.
 
-Check the plugin connection separately for plugin exercises. Each ready-only prompt or ordinary event still faces live admission at handoff. A body that becomes busy after the status read can refuse the request. [CCCC Binding Check](../cccc.md#inspect-connection-state) · [Gateway status projection](../../../../src/houmao/agents/realm_controller/gateway_service.py#L9724)
+Check the plugin connection separately for plugin exercises. Each ready-only prompt or ordinary event still faces live admission at handoff. A body that becomes busy after the status read can refuse the request. [CCCC Instance Discovery](../cccc.md#discover-and-select-a-group) · [Gateway status projection](../../../../src/houmao/agents/realm_controller/gateway_service.py#L9724)
 
 ### `GET /v1/usage`
 
@@ -582,7 +582,7 @@ Representative success response:
 }
 ```
 
-An accepted managed queue reservation or a native queued receipt reports `outcome: queued`, `sent: false`, and `operation_id`. The gateway includes `native_prompt_id` when native admission supplies it. Further observation uses the existing evidence for the selected mode. [Gateway Prompt CLI](../../cli/agents-gateway.md#prompt)
+An accepted managed queue reservation or a native queued receipt reports `outcome: queued`, `sent: false`, and `operation_id`. The gateway includes `native_prompt_id` when native admission supplies it. Further observation uses the existing evidence for the selected mode. [Gateway Prompt CLI](../../cli/agents-gateway.md#control-prompt-and-interrupt)
 
 Representative refusal payload (returned under an HTTP error status):
 

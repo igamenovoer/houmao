@@ -1,11 +1,11 @@
 [project]
 name = "houmao-cccc"
-version = "0.3.0"
+version = "0.4.0"
 description = "Owner-bound CCCC chat and deferred Mail for Houmao gateways and direct clients"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["houmao>=3.1.0,<4", "httpx>=0.28,<0.29"]
+dependencies = ["houmao>=3.2.0,<4", "httpx>=0.28,<0.29"]
 
 [project.entry-points."houmao.gateway_plugins"]
 cccc = "houmao_cccc.definition:definition"
