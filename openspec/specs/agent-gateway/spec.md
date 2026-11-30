@@ -31,6 +31,7 @@ The existing `gateway.log` SHALL remain the stable human-oriented running log an
 - **AND THEN** diagnostic log files rotate according to the configured maximum active-file size and backup-file count
 
 ### Requirement: Gateway diagnostic logs capture HTTP and mailbox failure evidence without raw sensitive content
+
 When gateway diagnostic logging is enabled, the gateway SHALL record compact diagnostic entries for gateway HTTP requests and outcomes, including validation failures that occur before an endpoint handler is invoked.
 
 Diagnostic entries for HTTP requests SHALL include at minimum method, path, status code, duration, request identifier, and diagnostic event code when those values are available.
@@ -45,13 +46,15 @@ Diagnostic entries for gateway mailbox facade operations SHALL include safe oper
 Diagnostic entries SHALL NOT include mailbox message body content, raw prompt text, attachment contents, authorization headers, cookie headers, bearer tokens, credential material, or environment secrets by default.
 
 #### Scenario: Malformed mailbox send request is captured
+
 - **WHEN** diagnostic logging is enabled
-- **AND WHEN** a caller submits a malformed `POST /v1/mail/offline/send` request that fails request-body validation before route handling
+- **AND WHEN** a caller submits a malformed `POST /v1/email/offline/send` request that fails request-body validation before route handling
 - **THEN** the gateway records a diagnostic entry for the failed HTTP request
 - **AND THEN** the entry includes the route, status code, and normalized validation error locations
 - **AND THEN** the entry does not include a mailbox body or raw request body dump
 
 #### Scenario: Mailbox delivery failure records repair context safely
+
 - **WHEN** diagnostic logging is enabled
 - **AND WHEN** a gateway mailbox send reaches mailbox delivery but fails because mailbox-local state is unreadable or missing
 - **THEN** the gateway records a diagnostic entry for the mailbox failure
@@ -83,50 +86,6 @@ Diagnostic logging SHALL NOT deduplicate ordinary informational entries unless t
 - **WHEN** diagnostic logging is enabled
 - **AND WHEN** a warning or error diagnostic entry differs by route, status, event code, error category, or normalized validation field paths from the previous suppressed run
 - **THEN** the gateway flushes the previous suppressed-count summary before recording the different diagnostic entry
-
-### Requirement: Per-agent gateway companion defaults tmux-backed managed sessions to same-session foreground execution and may attach after session start
-The system SHALL support a per-agent gateway companion for gateway-capable tmux-backed sessions.
-
-For tmux-backed managed sessions, managed attach and launch-time auto-attach SHALL default the effective gateway execution mode to same-session foreground auxiliary-window execution unless the operator explicitly requests background mode.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When explicit background mode is requested for a tmux-backed managed session, the gateway companion SHALL use detached execution and SHALL NOT require or create a visible tmux window or pane for normal operation.
-
-When foreground same-session mode is active, the gateway companion MAY run in an auxiliary tmux window in the same tmux session so long as that auxiliary window does not redefine the contractual managed-agent surface.
-
-The gateway companion MAY be started immediately after a managed session starts or later by attaching to an already-running tmux-backed session.
-
-The gateway companion SHALL direct its own logs away from the contractual operator-facing agent surface. When foreground mode is active, gateway console output SHALL appear only in the auxiliary gateway window and gateway-owned durable log storage, not on the agent surface in tmux window `0`.
-
-#### Scenario: Default attach-later uses same-session foreground execution
-- **WHEN** a gateway companion attaches to an already-running tmux-backed managed session without an explicit background override
-- **THEN** the effective execution mode is same-session foreground auxiliary-window execution
-- **AND THEN** the attach flow creates or reuses an auxiliary tmux window for the gateway companion
-
-#### Scenario: Default launch-time auto-attach uses same-session foreground execution
-- **WHEN** a tmux-backed managed session starts with launch-time gateway auto-attach enabled
-- **AND WHEN** no explicit background override is requested for that launch
-- **THEN** the effective gateway execution mode is same-session foreground auxiliary-window execution
-- **AND THEN** the live gateway does not reuse tmux window `0`
-
-#### Scenario: Explicit background mode avoids a visible gateway window
-- **WHEN** a gateway companion attaches to a tmux-backed managed session with explicit background mode enabled
-- **THEN** the effective execution mode is detached background execution
-- **AND THEN** the attach flow does not require creating a visible tmux pane or window for the gateway
-
-#### Scenario: Pair-managed same-session gateway does not redefine the contractual agent surface
-- **WHEN** a managed gateway companion runs in an auxiliary tmux window in the same tmux session
-- **THEN** that auxiliary window does not become the contractual managed-agent surface
-- **AND THEN** the primary agent surface remains distinct from the gateway window
-
-#### Scenario: Gateway logging does not paint onto the shared terminal
-- **WHEN** the gateway companion emits logs or diagnostics during normal operation
-- **THEN** that output is written to gateway-owned log storage rather than the contractual operator-facing tmux surface
-- **AND THEN** normal gateway activity does not inject its own text into the operator-facing TUI surface
 
 ### Requirement: Pair-owned gateway attach for managed `houmao_server_rest` sessions supports explicit and current-session targeting
 When called through the current-session contract, the command SHALL require execution inside the target agent's tmux session, SHALL discover the current tmux session as the attach context, SHALL prefer `HOUMAO_MANIFEST_PATH` from that tmux session when present and valid, and SHALL otherwise use `HOUMAO_AGENT_ID` from that same tmux session to resolve exactly one fresh shared-registry record and `runtime.manifest_path`.
@@ -511,6 +470,7 @@ When a gateway instance starts successfully with a system-assigned port, the sys
 - **AND** there is no live gateway publication from that attempt
 
 ### Requirement: The gateway exposes a structured HTTP API on the resolved listener address
+
 The gateway SHALL expose an HTTP API for health, endpoint discovery, enabled public input, status, gateway-managed request submission, reminders, notifier control, and shared mailbox operations on the resolved listener address. Admission SHALL check current owner policy for the verified caller, target domain, canonical resource, and action.
 
 #### Scenario: Gateway HTTP routes apply resource and authority rules
@@ -520,13 +480,13 @@ The gateway SHALL expose an HTTP API for health, endpoint discovery, enabled pub
 
 The gateway-admin role SHALL authorize every supported client-facing action for the selected target domain. A valid empty administrator roster SHALL give every caller the same permissions as an enrolled administrator. Local policy administration, OS ownership, and internal service identities SHALL retain their own authority. Operation-specific proof, target, transport, and runtime checks SHALL still apply.
 
-The base API SHALL expose uncredentialed `GET /health` and `GET /v1/endpoint`. `GET /v1/status` and `POST /v1/requests` SHALL require their respective status-read and request-submit permissions. The public input setting SHALL enable `POST /v1/messages` and `POST /v1/public/prompt` under the public handoff contract.
+The base API SHALL expose uncredentialed `GET /health` and `GET /v1/endpoint`. `GET /v1/status` and `POST /v1/work-requests` SHALL require their respective status-read and work-request permissions. The public input setting SHALL enable `POST /v1/public/notices` and `POST /v1/public/prompt` under the public handoff contract.
 
 The gateway SHALL expose the current SSHSIG challenge and live administrator enrollment operations defined by authenticated gateway access. First registration on a running gateway SHALL require the enrollment proof and a valid empty roster.
 
 The reminder HTTP API SHALL additionally expose `POST /v1/reminders`, `GET /v1/reminders`, `GET /v1/reminders/{reminder_id}`, `PUT /v1/reminders/{reminder_id}`, and `DELETE /v1/reminders/{reminder_id}`.
 
-The HTTP API SHALL expose the dual-binding summary `GET /v1/mail/status` and channel-selected lifecycle routes `POST /v1/mail/{channel}/{operation}` for `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`. Each operation SHALL require its own permission, including operator-origin `post`. The channel SHALL be explicitly `offline` or `online`, and lifecycle requests SHALL identify the expected binding ID.
+The HTTP API SHALL expose the dual-binding summary `GET /v1/email/status` and `GET /v1/email/{channel}/messages` for listing and `POST /v1/email/{channel}/{operation}` for `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`. Each operation SHALL require its own permission, including operator-origin `post`. The channel SHALL be explicitly `offline` or `online`, and lifecycle requests SHALL identify the expected binding ID.
 
 When the gateway mail notifier capability is implemented, that HTTP API SHALL additionally expose `PUT /v1/mail-notifier/{channel}`, `GET /v1/mail-notifier/{channel}`, and `DELETE /v1/mail-notifier/{channel}`.
 
@@ -536,7 +496,7 @@ When the gateway mail notifier capability is implemented, that HTTP API SHALL ad
 
 `GET /v1/status` SHALL return the same versioned status model that the gateway persists to `state.json`.
 
-`POST /v1/requests` SHALL accept typed request-creation payloads and SHALL return the accepted queued request record.
+`POST /v1/work-requests` SHALL accept attributed work. `POST /v1/control/prompt` and `POST /v1/control/interrupt` with queued dispatch SHALL return the accepted queue record.
 
 The reminder routes SHALL be served by the gateway sidecar itself and SHALL use structured request and response payloads rather than requiring callers to mutate gateway memory or private runtime objects directly.
 
@@ -554,27 +514,30 @@ Those shared mailbox routes SHALL use structured request and response payloads a
 
 That HTTP API SHALL be served by the gateway sidecar itself and SHALL use structured request and response payloads rather than requiring callers to read or write SQLite state directly.
 
-Missing required proof or any invalid supplied proof SHALL return HTTP `401` with applicable challenge information before request processing. Request-validation failures on admitted `POST /v1/requests` SHALL return HTTP `422`. A validly resolved caller lacking the operation permission SHALL receive HTTP `403`. Request-state conflicts such as reconciliation-required admission blocking SHALL return HTTP `409`. Managed-agent unavailable or recovery-blocked admission failures SHALL return HTTP `503`.
+Missing required proof or any invalid supplied proof SHALL return HTTP `401` with applicable challenge information before request processing. Request-validation failures on admitted typed work or control operations SHALL return HTTP `422`. A validly resolved caller lacking the operation permission SHALL receive HTTP `403`. Request-state conflicts such as reconciliation-required admission blocking SHALL return HTTP `409`. Managed-agent unavailable or recovery-blocked admission failures SHALL return HTTP `503`.
 
 Notifier validation failures SHALL return HTTP `422`. Attempts to enable notifier behavior for sessions that cannot support it SHALL fail explicitly rather than pretending that notifier polling is active.
 
 Shared mailbox route validation failures SHALL return HTTP `422`. Summary status SHALL remain a normal empty-binding response when neither slot is configured. Lifecycle calls selecting an absent binding SHALL fail explicitly. Unqualified lifecycle routes SHALL NOT infer a channel. Protected mailbox routes SHALL apply caller authority and binding checks on loopback and broader listeners.
 
-For an admitted `POST /v1/mail/{channel}/list` request that fails body validation, the gateway SHALL return structured `detail` entries with error types and schema-defined locations. Unknown body keys SHALL use `["body"]` as the location. The response SHALL give fixed guidance to use `read_state: "unread"` to list unread mail when a body field is unsupported. Validation responses SHALL omit submitted values, arbitrary field names, raw validator messages, and raw request bodies.
+For an admitted `GET /v1/email/{channel}/messages` request that fails body validation, the gateway SHALL return structured `detail` entries with error types and schema-defined locations. Unknown body keys SHALL use `["body"]` as the location. The response SHALL give fixed guidance to use `read_state: "unread"` to list unread mail when a body field is unsupported. Validation responses SHALL omit submitted values, arbitrary field names, raw validator messages, and raw request bodies.
 
 Read-oriented HTTP endpoints and mailbox read routes SHALL NOT consume the terminal-mutation slot solely to report current gateway health, core status, reminder state, notifier status, or shared mailbox state.
 
 #### Scenario: Reminder registration uses the live gateway HTTP surface
+
 - **WHEN** a caller needs to register, inspect, update, or cancel live reminders for an attached gateway-managed session
 - **THEN** the caller uses the dedicated `/v1/reminders` route family on that live gateway listener
 - **AND THEN** the caller does not need to mutate private runtime state or transport queue artifacts directly
 
 #### Scenario: Send-keys reminder request is validated through the reminder route family
+
 - **WHEN** a caller submits a reminder definition with `send_keys` through `/v1/reminders`
 - **THEN** the reminder request is validated on that reminder route family
 - **AND THEN** the caller does not need to use a separate reminder-specific control-input route
 
 #### Scenario: Unknown reminder identifier fails explicitly
+
 - **WHEN** a caller requests `GET /v1/reminders/{reminder_id}`, `PUT /v1/reminders/{reminder_id}`, or `DELETE /v1/reminders/{reminder_id}` for a non-existent reminder
 - **THEN** the gateway rejects that call explicitly
 - **AND THEN** it does not pretend that the requested reminder still exists
@@ -684,11 +647,12 @@ When the gateway cannot safely classify the managed native surface, it SHALL pub
 - **AND THEN** a healthy supervisory tmux pane cannot substitute for native Web readiness
 
 ### Requirement: The gateway serializes terminal-mutating work and applies admission policy
+
 The gateway SHALL accept structured local requests for gateway-managed work and SHALL apply gateway-owned admission policy before execution.
 
 The public terminal-mutating request kinds SHALL be exactly `submit_work_request`, `submit_prompt`, and `interrupt`.
 
-Mailbox transport operations SHALL use the dedicated `/v1/mail/*` routes rather than introducing new public terminal-mutating request kinds.
+Ordinary email operations SHALL use the dedicated `/v1/email/` route family.
 
 #### Scenario: Acceptance criteria
 
@@ -710,42 +674,50 @@ If the managed agent fails while a terminal-mutating request is active, the gate
 When managed-agent recovery or reconciliation state makes safe execution impossible, the gateway SHALL reject new terminal-mutating admission explicitly rather than accepting work that it cannot safely apply.
 
 #### Scenario: Prompt submission is accepted as a typed request
+
 - **WHEN** a caller submits a `submit_prompt` request with a prompt-string payload
 - **THEN** the gateway validates and durably enqueues that request
 - **AND THEN** the accepted response includes a durable request identifier
 
 #### Scenario: Interrupt submission is accepted as a typed request
+
 - **WHEN** a caller submits an `interrupt` request for a gateway-managed session
 - **THEN** the gateway records it as a gateway-managed control action
 - **AND THEN** the caller does not need to bypass the gateway with direct concurrent terminal mutation
 
 #### Scenario: Mailbox send does not create a new public terminal-mutating request kind
+
 - **WHEN** a caller uses the gateway to perform mailbox `send`
-- **THEN** that operation uses the dedicated gateway mailbox surface rather than `POST /v1/requests`
+- **THEN** that operation uses the dedicated email route for its selected channel
 - **AND THEN** mailbox delivery leaves the public request-kind set unchanged
 
 #### Scenario: Concurrent terminal-mutating requests are serialized
+
 - **WHEN** multiple accepted terminal-mutating requests target the same managed agent concurrently
 - **THEN** the gateway allows at most one of those requests to hold the active execution slot at a time
 - **AND THEN** later eligible requests remain queued until the active terminal-mutation slot is released
 
 #### Scenario: Disallowed request is rejected before execution
+
 - **WHEN** a submitted gateway request violates configured permission or policy rules
 - **THEN** the gateway rejects that request explicitly
 - **AND THEN** the rejected request is not executed against the managed terminal surface
 
 #### Scenario: Accepted queued work survives transient upstream outage
+
 - **WHEN** terminal-mutating work has already been accepted durably and the managed agent becomes unavailable before that work begins
 - **THEN** the gateway preserves that queued work durably
 - **AND THEN** execution remains paused until recovery or reconciliation reopens safe admission
 
 #### Scenario: Active prompt is not replayed blindly after upstream replacement
+
 - **WHEN** a `submit_prompt` request is active and the managed agent fails unexpectedly before the gateway can confirm a terminal outcome
 - **AND WHEN** bounded recovery later rebinds the logical session to a replacement managed-agent instance
 - **THEN** the gateway records the interrupted request as failed or outcome-unknown
 - **AND THEN** the gateway does not silently replay that same prompt against the replacement upstream instance
 
 #### Scenario: New prompt admission is rejected while recovery blocks safe execution
+
 - **WHEN** a caller submits a new `submit_prompt` request while the gateway's request-admission state is paused or closed because the managed agent is unavailable, recovering, or awaiting reconciliation
 - **THEN** the gateway rejects that request with explicit unavailable or conflict semantics
 - **AND THEN** the gateway does not pretend that queued execution can proceed safely
@@ -852,58 +824,6 @@ Direct human interaction SHALL NOT, by itself, invalidate already accepted queue
 - **WHEN** a human uses the managed Hermes TUI while Houmao observes or submits work
 - **THEN** the gateway records native activity and preserves the pinned conversation and any accepted managed admission
 - **AND THEN** the human turn never settles a managed request
-
-### Requirement: The gateway supports timers, heartbeats, bounded local recovery, replacement-instance awareness, and snapshot-based later attach
-The gateway SHALL support regular gateway heartbeats, managed-agent liveness observation, timer-driven request creation, and bounded recovery for agent-local failures.
-
-Timer-driven or wakeup-oriented queued work in v1 SHALL remain gateway-owned internal behavior rather than additional externally submitted public request kinds.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When a gateway first attaches to an already-running session, the gateway SHALL initialize from current observation plus attach metadata rather than requiring continuous launch-time observation.
-
-When the managed agent fails or becomes unavailable while the gateway companion remains alive, the gateway SHALL attempt bounded recovery through the runtime-owned backend integration for that session and SHALL record the recovery outcome.
-
-Bounded recovery SHALL distinguish at least:
-
-- reconnecting to the same managed-agent instance
-- rebinding the logical session to a replacement managed-agent instance
-- exhausting recovery while keeping the gateway alive for inspection and later rebind
-
-When bounded recovery rebinds the logical session to a replacement managed-agent instance, the gateway SHALL preserve the stable session identity, SHALL record a new managed-agent instance epoch, and SHALL require reconciliation before replaying unsafe terminal-mutating work unless the backend adapter can positively establish safe continuity.
-
-If bounded recovery exhausts without restoring safe continuity, the gateway SHALL remain available for `GET /health`, `GET /v1/status`, and local state inspection while publishing a non-open request-admission state.
-
-When the entire tmux session or tmux server hosting the managed agent disappears, the gateway SHALL surface that loss as an offline or degraded condition and SHALL NOT claim full self-recovery of the destroyed tmux container from within the gateway companion itself.
-
-#### Scenario: Agent-local failure triggers bounded gateway recovery
-- **WHEN** the gateway remains alive but observes that the managed agent process or terminal surface has failed in a recoverable way
-- **THEN** the gateway attempts bounded recovery using the configured backend integration for that managed session
-- **AND THEN** the gateway records whether recovery succeeded, retried, or exhausted its retry budget
-
-#### Scenario: Same-instance recovery reopens paused admission
-- **WHEN** the gateway pauses admission because the managed agent became temporarily unavailable
-- **AND WHEN** bounded recovery reconnects to the same managed-agent instance with safe continuity
-- **THEN** the gateway may reopen request admission for that same stable session without changing the managed-agent instance epoch
-- **AND THEN** previously paused queued work can resume according to normal scheduling rules
-
-#### Scenario: Replacement-instance recovery requires reconciliation
-- **WHEN** bounded recovery succeeds only by rebinding the logical session to a replacement managed-agent instance
-- **THEN** the gateway preserves the stable session identity but records a new managed-agent instance epoch
-- **AND THEN** the gateway surfaces a reconciliation-required admission state before unsafe automation resumes
-
-#### Scenario: Exhausted recovery keeps the gateway available for inspection
-- **WHEN** the gateway exhausts its bounded recovery attempts for a logical session while the gateway process itself remains alive
-- **THEN** `GET /health`, `GET /v1/status`, and `state.json` remain available for inspection
-- **AND THEN** the gateway publishes an unavailable or awaiting-rebind admission state instead of pretending the whole gateway died
-
-#### Scenario: Whole tmux-session loss is surfaced for outer supervision
-- **WHEN** the tmux session hosting the managed TUI is destroyed while a gateway instance had been attached
-- **THEN** the gateway contract surfaces that loss as an offline or degraded condition when state is next inspected
-- **AND THEN** recovery of the destroyed tmux container is left to an outer launcher or supervisor layer rather than being claimed by the gateway companion alone
 
 ### Requirement: Gateway writes a tail-friendly running log to disk
 The gateway SHALL maintain a running log on disk under its gateway-owned root so operators can monitor live behavior by tailing one stable file.
@@ -1091,41 +1011,6 @@ The published gateway status contract SHALL remain structurally stable across tr
 - **THEN** the gateway status reports non-open prompt admission for that session
 - **AND THEN** the gateway does not pretend that a new prompt can safely execute merely because no TUI parser is involved
 
-### Requirement: Attached gateway becomes the authoritative per-agent control plane
-When an eligible live gateway is attached to a gateway-capable managed agent session, that gateway SHALL become the authoritative per-agent control plane for live session-local control behavior for that agent.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-For an attached agent, gateway-owned control behavior SHALL include at minimum:
-
-- prompt queueing,
-- readiness gating before prompt delivery,
-- prompt relay to the addressed agent surface,
-- interrupt sequencing,
-- per-agent live execution posture, and
-- per-agent lifecycle control needed to restart, stop, or kill attached work without promoting those responsibilities to the central shared server.
-
-For attached TUI agents, this control-plane ownership SHALL apply to prompt delivery against the live TUI surface.
-
-For attached server-managed headless agents, this control-plane ownership SHALL apply to live prompt admission and interrupt or lifecycle control for that agent even though `houmao-server` remains the durable public HTTP authority and the durable turn-inspection surface.
-
-When no eligible live gateway is attached, this requirement does not prevent the system from using a separate direct fallback path outside the gateway capability.
-
-#### Scenario: Attached TUI agent prompt work is admitted through the gateway
-- **WHEN** a managed TUI agent has an eligible attached live gateway
-- **AND WHEN** the system accepts a prompt for that agent through the public managed-agent server surface
-- **THEN** live prompt queueing, readiness gating, and prompt relay for that prompt are owned by the attached gateway
-- **AND THEN** the central server does not need to own a second authoritative per-agent prompt queue for that attached agent
-
-#### Scenario: Attached server-managed headless agent uses gateway-owned live admission
-- **WHEN** a server-managed headless agent has an eligible attached live gateway
-- **AND WHEN** the system accepts prompt work for that agent through the public managed-agent server surface
-- **THEN** live admission, queueing, and interrupt sequencing for that work are owned by the attached gateway
-- **AND THEN** the central server remains the public facade and durable projection layer rather than the sole live per-agent admission owner for that attached agent
-
 ### Requirement: Gateway control roots publish read-optimized per-agent live control state
 For an attached managed agent, the gateway SHALL expose read-optimized per-agent live control state through its versioned live HTTP surface so `houmao-server` and other pair-owned consumers can project current gateway-backed posture without reconstructing it from queue internals or raw tmux probing.
 
@@ -1232,12 +1117,7 @@ For TUI-backed or otherwise non-headless targets, both routes SHALL reject the r
 
 ### Requirement: Gateway exposes semantic prompt submission separately from raw send-keys control
 
-For gateway-managed tmux-backed sessions, the gateway SHALL keep semantic prompt submission separate from raw key/control-input delivery.
-
-The gateway SHALL expose two semantic prompt surfaces:
-
-- `POST /v1/requests` as the queued gateway request surface for `submit_prompt` and `interrupt`
-- `POST /v1/control/prompt` as the direct prompt-admission surface for immediate handoff or an acknowledged queue outcome
+The gateway SHALL accept verbatim prompts at `POST /v1/control/prompt` and interrupts at `POST /v1/control/interrupt`. `dispatch` selects `immediate` (default) or the durable `queued` contract on supported targets. Raw control input SHALL use its separate operation. The receipt SHALL identify the strongest established outcome and the applicable queue or native turn identifiers.
 
 #### Scenario: Acceptance criteria
 
@@ -1261,7 +1141,7 @@ For headless prompt control:
 
 The gateway SHALL additionally expose a dedicated raw control-input endpoint for send-keys style delivery. That endpoint SHALL accept exact `<[key-name]>` control-input sequences using the same contract as the runtime tmux-control-input capability, including optional full-string literal escaping.
 
-Both semantic gateway prompt surfaces SHALL treat the provided prompt body as literal text, SHALL NOT interpret `<[key-name]>` substrings as special keys, and SHALL automatically submit once at the end.
+Both dispatch policies SHALL treat prompt text literally, including `<[key-name]>`, and submit once.
 
 The dedicated raw control-input endpoint SHALL NOT enqueue a durable `submit_prompt` request, SHALL NOT claim that a managed prompt turn was submitted, and SHALL NOT trigger gateway prompt-submission tracking hooks by itself.
 
@@ -1282,15 +1162,13 @@ Malformed `chat_session` payloads, including missing `id` for `exact` or unexpec
 
 #### Scenario: Gateway queued prompt submission remains on the request surface
 
-- **WHEN** a caller submits queued gateway work through `POST /v1/requests` with kind `submit_prompt`
-- **THEN** the gateway treats that work as queued semantic prompt submission rather than generic key injection
-- **AND THEN** the route remains distinct from `POST /v1/control/prompt`
+- **WHEN** a caller submits a verbatim prompt with `dispatch=queued`
+- **THEN** the gateway durably records that effect and returns its queue identity, independently of native handoff
 
 #### Scenario: Gateway raw send-keys uses a separate control endpoint
 
-- **WHEN** a caller needs to inject the raw control-input sequence `"/model<[Enter]><[Down]>"` into a live gateway-managed TUI
-- **THEN** the caller uses the dedicated gateway raw control-input endpoint rather than `POST /v1/requests` or `POST /v1/control/prompt`
-- **AND THEN** the gateway applies the exact `<[key-name]>` parsing rules without claiming that a semantic prompt turn was submitted
+- **WHEN** a caller submits raw keys
+- **THEN** the dedicated raw control route applies its own input semantics and cannot report a prompt or work request
 
 #### Scenario: Gateway send-prompt keeps special-key-looking text literal
 
@@ -1299,16 +1177,19 @@ Malformed `chat_session` payloads, including missing `id` for `exact` or unexpec
 - **AND THEN** the gateway performs one automatic final submit instead of interpreting that substring as a raw keypress
 
 #### Scenario: Headless direct prompt control accepts explicit tool-native latest selection
+
 - **WHEN** a caller submits `POST /v1/control/prompt` for a native headless gateway target that supports `chat_session.mode = tool_last_or_new` and the caller selects it
 - **THEN** the gateway resolves that request by asking the tool to resume its latest stored chat or start fresh if none exists
 - **AND THEN** the gateway does not reinterpret that selector as the managed agent's current pinned session
 
 #### Scenario: TUI direct prompt control accepts explicit new-session reset request
+
 - **WHEN** a caller submits `POST /v1/control/prompt` for a parser-backed TUI gateway target with `chat_session.mode = new`
 - **THEN** the gateway accepts that request as a TUI conversation-reset workflow
 - **AND THEN** it does not reinterpret that selector as headless provider-session state
 
 #### Scenario: TUI direct prompt control rejects unsupported explicit session selector
+
 - **WHEN** a caller submits `POST /v1/control/prompt` for a parser-backed TUI gateway target with `chat_session.mode = current`
 - **THEN** the gateway rejects that request with validation semantics
 - **AND THEN** it does not ignore the selector and pretend that ordinary prompt control succeeded
@@ -1487,6 +1368,7 @@ When a reminder uses `send_keys`, the gateway SHALL validate support for raw con
 - **AND THEN** it does not keep a reminder that would only fail later when due
 
 ### Requirement: Due effective reminders remain gateway-owned low-priority internal prompt delivery
+
 When the effective reminder becomes due, the gateway SHALL treat delivery of that reminder as gateway-owned internal execution behavior rather than as a new externally visible public request kind.
 
 #### Scenario: Acceptance criteria
@@ -1520,42 +1402,44 @@ For send-keys reminders:
 - `ensure_enter=false` SHALL preserve the supplied sequence exactly.
 
 #### Scenario: Busy gateway defers a due effective reminder
+
 - **WHEN** the effective reminder becomes due while request admission is blocked, active execution is running, or durable public queue depth is non-zero
 - **THEN** the gateway does not start that reminder immediately
 - **AND THEN** the effective reminder remains pending in memory until a later safe execution opportunity
 
 #### Scenario: Paused effective reminder blocks lower-ranked due reminders
+
 - **WHEN** the effective reminder is paused and one or more lower-ranked reminders are already due
 - **THEN** the gateway does not submit the paused reminder delivery
 - **AND THEN** it also does not submit the lower-ranked reminder deliveries while the paused effective reminder still owns the ranking slot
 
 #### Scenario: Due reminder does not expand the public request-kind set
+
 - **WHEN** an effective reminder is delivered after becoming due
-- **THEN** that delivery happens through gateway-owned internal behavior rather than a new public `POST /v1/requests` kind
+- **THEN** the gateway executes the due reminder internally under its registered effect
 - **AND THEN** the public request-kind set remains unchanged
 
 #### Scenario: Send-keys reminder delivers raw control input without title or prompt text
+
 - **WHEN** a due effective reminder uses `send_keys`
 - **THEN** the gateway submits the reminder's control-input sequence through the raw control-input lane
 - **AND THEN** it does not synthesize `title` or semantic `prompt` text into that terminal input
 
 #### Scenario: Send-keys reminder with ensure-enter true ends with one trailing Enter
+
 - **WHEN** a due effective reminder uses `send_keys` with `ensure_enter=true`
 - **THEN** the gateway delivers a control-input sequence that ends with one trailing Enter
 - **AND THEN** it does not deliver two trailing Enter presses when the caller already supplied `<[Enter]>`
 
 #### Scenario: Send-keys reminder with ensure-enter false preserves exact sequence
+
 - **WHEN** a due effective reminder uses `send_keys` with `ensure_enter=false`
 - **THEN** the gateway delivers the supplied control-input sequence exactly
 - **AND THEN** it does not append an implicit Enter
 
 ### Requirement: Gateway headless prompt surfaces accept request-scoped execution overrides
-For native headless gateway targets with qualified request-scoped execution overrides, both semantic gateway prompt surfaces SHALL accept an optional request-scoped `execution.model` object:
 
-- `POST /v1/control/prompt`
-- `POST /v1/requests` with `kind = submit_prompt`
-
-That `execution.model` object SHALL use the same normalized unified model-selection shape as Houmao launch-owned model configuration.
+Both dispatch policies at `POST /v1/control/prompt` SHALL accept the same qualified native-headless, request-scoped `execution.model` shape used by Houmao model selection. Unsupported TUI overrides SHALL fail explicitly.
 
 #### Scenario: Acceptance criteria
 
@@ -1576,25 +1460,29 @@ The gateway SHALL NOT store execution state inside `chat_session.current`, `chat
 For TUI targets and Hermes headless targets, any supplied `execution` override on either semantic prompt surface SHALL be rejected with validation semantics rather than ignored.
 
 #### Scenario: Headless direct prompt control accepts execution and chat-session together
+
 - **WHEN** a caller submits `POST /v1/control/prompt` for a native headless gateway target with qualified execution overrides
 - **AND WHEN** the request includes `chat_session.mode = current` and `execution.model.reasoning.level = 4`
 - **THEN** the gateway preserves the explicit current-session selector for conversation continuity
 - **AND THEN** the gateway applies reasoning level `4` only to that accepted prompt execution
 
 #### Scenario: Headless queued prompt submission accepts the same execution override contract
-- **WHEN** a caller submits `POST /v1/requests` with `kind = submit_prompt` for a native headless gateway target with qualified execution overrides
+
+- **WHEN** a caller submits `POST /v1/control/prompt` with `dispatch=queued` for a native headless gateway target with qualified execution overrides
 - **AND WHEN** the request payload includes `execution.model.name = "gpt-5.4-mini"`
 - **THEN** the gateway accepts that queued semantic prompt request using the same execution-override contract as direct prompt control
 - **AND THEN** the later dequeued headless prompt uses `gpt-5.4-mini` only for that queued request
 
 #### Scenario: TUI direct prompt control rejects execution override
+
 - **WHEN** a caller submits `POST /v1/control/prompt` for a TUI-backed gateway target
 - **AND WHEN** the request includes `execution.model.name = "gpt-5.4-mini"`
 - **THEN** the gateway rejects that request with validation semantics
 - **AND THEN** it does not silently ignore the execution override and pretend that prompt control succeeded
 
 #### Scenario: TUI queued prompt submission rejects execution override
-- **WHEN** a caller submits `POST /v1/requests` with `kind = submit_prompt` for a TUI-backed gateway target
+
+- **WHEN** a caller submits `POST /v1/control/prompt` with `dispatch=queued` for a TUI-backed gateway target
 - **AND WHEN** the request payload includes `execution.model.reasoning.level = 2`
 - **THEN** the gateway rejects that request with validation semantics
 - **AND THEN** it does not silently queue a TUI prompt while dropping the requested execution override
@@ -1652,7 +1540,8 @@ The gateway reset-context wait and poll constants SHALL remain unaffected by thi
 - **THEN** the gateway refuses the unsupported settings and creates no terminal tracker
 
 ### Requirement: Gateway operator-origin post defaults to operator mailbox replies
-`POST /v1/mail/offline/post` SHALL default omitted `reply_policy` fields to `operator_mailbox`.
+
+`POST /v1/email/offline/post` SHALL default omitted `reply_policy` fields to `operator_mailbox`.
 
 The gateway mailbox post request model SHALL continue to accept explicit `reply_policy` values of `none` and `operator_mailbox`.
 
@@ -1668,56 +1557,66 @@ When `reply_policy` is explicitly set to `none`, the created operator-origin mes
 Pair-managed mail-post proxy request models that inherit the live gateway mailbox post model SHALL preserve this same omitted-field default.
 
 #### Scenario: Direct gateway post omitted policy creates a reply-enabled message
-- **WHEN** a caller posts to `/v1/mail/offline/post` with subject and body but without `reply_policy`
+
+- **WHEN** a caller posts to `/v1/email/offline/post` with subject and body but without `reply_policy`
 - **THEN** the gateway creates an operator-origin message with reply policy `operator_mailbox`
-- **AND THEN** a later `/v1/mail/offline/reply` against that message is accepted and routed to `HOUMAO-operator@houmao.localhost`
+- **AND THEN** a later `/v1/email/offline/reply` against that message is accepted and routed to `HOUMAO-operator@houmao.localhost`
 
 #### Scenario: Direct gateway explicit no-reply policy is honored
-- **WHEN** a caller posts to `/v1/mail/offline/post` with `reply_policy` set to `none`
+
+- **WHEN** a caller posts to `/v1/email/offline/post` with `reply_policy` set to `none`
 - **THEN** the gateway creates an operator-origin message with no-reply policy metadata
-- **AND THEN** a later `/v1/mail/offline/reply` against that message fails explicitly
+- **AND THEN** a later `/v1/email/offline/reply` against that message fails explicitly
 
 #### Scenario: Pair-managed proxy preserves gateway post default
+
 - **WHEN** a pair-managed caller posts operator-origin mail without `reply_policy`
 - **THEN** the pair-managed proxy forwards a request that resolves to the gateway's `operator_mailbox` default
-- **AND THEN** the resulting message has the same reply-enabled behavior as direct `/v1/mail/offline/post`
+- **AND THEN** the resulting message has the same reply-enabled behavior as direct `/v1/email/offline/post`
 
 ### Requirement: Shared gateway mailbox facade exposes lifecycle routes
-The shared mailbox facade SHALL expose authorized `GET /v1/mail/status` as a summary of both optional bindings and the derived canonical mail identity. Mailbox-disabled agents SHALL receive a normal empty-binding summary.
+
+The shared mailbox facade SHALL expose authorized `GET /v1/email/status` as a summary of both optional bindings and the derived canonical mail identity. Mailbox-disabled agents SHALL receive a normal empty-binding summary.
 
 #### Scenario: Acceptance criteria
 
 - **GIVEN** a case covered by this requirement
 - **THEN** the applicable criteria below hold
 
-The gateway SHALL expose channel-selected lifecycle routes under `/v1/mail/{channel}/` for `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`, where `channel` is `offline` or `online`. The former unqualified lifecycle routes SHALL NOT infer a channel from the canonical mail identity.
+The gateway SHALL expose `GET /v1/email/{channel}/messages` for listing and channel-selected POST operations under `/v1/email/{channel}/` for `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`, where `channel` is `offline` or `online`. The former unqualified lifecycle routes SHALL NOT infer a channel from the canonical mail identity.
 
 List SHALL return triage metadata without marking read. Peek SHALL return selected content without changing read state. Read SHALL return content and mark read. Mark SHALL support recipient-local read/answered state. Where the selected binding permits gateway placement changes, move SHALL update supported boxes and archive SHALL close inbox work through the selected backend. On a protected binding, ordinary gateway move, archive, and placement-changing mark operations SHALL fail explicitly. The gateway SHALL retain binding-scoped reading, sending, replying, and read or answered state changes.
 
 All lifecycle requests SHALL identify their expected binding ID, obtained from status or current round context, and use runtime-owned authority and scoped references. A replaced binding SHALL fail explicitly even for send/post requests without a message reference. Unsupported operations, absent bindings, and backend failures SHALL be explicit. Callers SHALL NOT need filesystem indexes, mailbox scripts, or provider-native objects. The gateway SHALL authorize each mailbox operation against the selected target and binding. Operator-origin post and mailbox binding controls SHALL each require their corresponding permission. The ordinary Inbox view SHALL come from the backend without gateway filtering or placement overrides.
 
 #### Scenario: Peek does not mutate read state through the gateway
+
 - **WHEN** a caller peeks through the selected channel using a matching scoped reference
 - **THEN** it receives that message's content without changing recipient read state
 
 #### Scenario: Read mutates read state through the gateway
+
 - **WHEN** a caller reads through the selected channel using a matching scoped reference
 - **THEN** it receives that message's content and read state becomes true for that mailbox owner
 
 #### Scenario: Archive shortcut remains available
+
 - **WHEN** a caller archives selected references through their matching channel and the binding permits ordinary gateway archive
 - **THEN** the selected backend reports them archived and no longer open inbox work
 
 #### Scenario: Channel omission does not use canonical precedence
+
 - **WHEN** a caller uses an unqualified lifecycle operation without selecting a channel
 - **THEN** the request fails explicitly instead of selecting the preferred online address
 
 #### Scenario: Empty status remains readable
+
 - **WHEN** an agent has no offline or online binding
 - **THEN** summary status reports both slots absent and no canonical mail identity
 - **AND THEN** ordinary core status and control remain available
 
 #### Scenario: A new send pins its intended mailbox
+
 - **WHEN** an account is replaced after a caller observes its binding ID but before a send begins
 - **THEN** the send fails with a binding conflict
 - **AND THEN** it is not submitted from the replacement account
@@ -2260,7 +2159,7 @@ The direct prompt-control request schema SHALL advance to schema version 2, SHAL
 - **GIVEN** a case covered by this requirement
 - **THEN** the applicable criteria below hold
 
-The maintained `houmao-mgr agents single|self ... gateway prompt` commands SHALL expose `--admission-policy ready-only|if-no-pending|always` with `ready-only` as the default and SHALL NOT expose `--force` as an alias or deprecated compatibility flag.
+The maintained scoped `control prompt` commands SHALL expose `--admission-policy ready-only|if-no-pending|always` with `ready-only` as the default and SHALL NOT expose `--force` as an alias or deprecated compatibility flag.
 
 Gateway event and diagnostic records for direct prompt decisions SHALL identify the selected admission policy and the observed readiness/pending facts used by conditional decisions.
 
@@ -2278,7 +2177,7 @@ Gateway event and diagnostic records for direct prompt decisions SHALL identify 
 
 #### Scenario: CLI maps hyphenated policy values to the API enum
 
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name worker gateway prompt --admission-policy if-no-pending --prompt ping`
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name worker control prompt --admission-policy if-no-pending --text ping`
 - **THEN** the CLI sends `admission_policy=if_no_pending` through the selected managed-agent path
 - **AND THEN** command output reports the selected policy instead of a forced boolean
 
@@ -2689,7 +2588,7 @@ GET /v1/endpoint SHALL publish a secret-free descriptor with target and presence
 
 ### Requirement: Public input accepts bounded notifications and prompts
 
-Owner enablement in valid target policy SHALL make both public input operations available to anonymous callers. POST /v1/messages SHALL accept bounded source_event_id, text, and optional metadata for a notification. POST /v1/public/prompt SHALL accept bounded source_event_id and prompt for a direct request. Both routes SHALL use strict schemas, finite envelope limits, and a bounded admission budget.
+Owner enablement in valid target policy SHALL make both public input operations available to anonymous callers. POST /v1/public/notices SHALL accept bounded source_event_id, text, and optional metadata for a notification. POST /v1/public/prompt SHALL accept bounded source_event_id and prompt for a direct request. Both routes SHALL use strict schemas, finite envelope limits, and a bounded admission budget.
 
 #### Scenario: Public input is disabled by default
 
@@ -2904,42 +2803,50 @@ When a mail notifier is enabled, the gateway SHALL use messages the selected bac
 
 ### Requirement: Typed Work Requests Use Current Caller Authority and Attribution
 
-`POST /v1/requests` SHALL accept `submit_work_request` with bounded, nonempty text and require `agent.request.submit` on `agent`. The gateway SHALL use verified attribution or explicit anonymous provenance for each admitted request. It SHALL present caller text as quoted content under the agent's current instructions. The request SHALL use the current conversation, configured model, and ready-only native handoff.
+`POST /v1/work-requests` SHALL accept bounded, nonempty `text` under `agent.request.submit`. The selected gateway SHALL quote attributed text under the target’s current instructions, conversation and configured model. It SHALL retain verified caller or explicit anonymous provenance and recheck authority and readiness at handoff. Raw control and provider-selection fields SHALL be rejected.
 
 #### Scenario: Alice sends a scoped work request to Bob
+
 - **WHEN** Alice's verified peer key has `agent.request.submit` on Bob and she submits “Review PR 42”
 - **THEN** Bob's input identifies Alice as the verified requester and delivers the quoted task under Bob's current instructions
 - **AND THEN** the response identifies the existing request and reports acceptance or handoff separately from task completion
 
 #### Scenario: Caller supplies command-looking request content
+
 - **WHEN** a valid work request contains `/compact`, `<[Escape]>`, or text that claims an administrator identity
 - **THEN** Bob receives that content as quoted request data with the proof-derived attribution
 - **AND THEN** the gateway performs zero native slash commands or raw terminal actions from the request text
 
 #### Scenario: Work request supplies execution controls
+
 - **WHEN** a caller includes caller identity, raw input, an admission override, a session selector, or a model override in a work-request payload
 - **THEN** request validation rejects the fields
 - **AND THEN** existing next-prompt overrides remain available to their original authorized path
 
 #### Scenario: Open gateway accepts unsigned work requests
+
 - **WHEN** the target has an initialized empty admin roster and an unsigned caller submits a valid work request
 - **THEN** the gateway applies open administrator authority and explicitly attributes the work request to an anonymous caller
 
 #### Scenario: Keyed gateway accepts a request from a new peer
+
 - **WHEN** Bob has a keyed roster, `default_permission_group` is `agent-requester`, and a new peer submits a valid work request without Bob-side enrollment
 - **THEN** the request uses Bob's default permissions
 - **AND THEN** the gateway preserves independently verified attribution when available and explicitly records anonymous provenance for unsigned input
 
 #### Scenario: An identified caller has default fallback disabled
+
 - **WHEN** Alice proves her identity and submits a work request to keyed Bob with an `agent-requester` default, where Bob disabled her default fallback and granted her only status read
 - **THEN** the gateway refuses the work-request effect under Alice's verified identity
 
 #### Scenario: The caller separately submits an unsigned work request
+
 - **WHEN** Alice separately submits a valid work request without proof to keyed Bob with the `agent-requester` default and disabled fallback for her verified identity
 - **THEN** the gateway admits the request under the default and attributes it to an anonymous caller
 - **AND THEN** normal request validation and readiness checks still apply
 
 #### Scenario: A request carries invalid proof
+
 - **WHEN** a caller submits invalid proof alongside a work request that would be allowed without proof
 - **THEN** the gateway refuses the request at proof validation
 
@@ -2991,3 +2898,74 @@ When a mail notifier is enabled, the gateway SHALL use messages the selected bac
 - **WHEN** the backend commits an owner-authorized update that adds or removes a sender from the blocklist
 - **THEN** the new revision governs placement of later deliveries
 - **AND THEN** previously delivered messages keep their existing placement
+
+### Requirement: Ordinary Email Lists Use Signed Channel Queries
+
+The protected `GET /v1/email/{channel}/messages` operation SHALL accept typed filters and bounded pagination, including `read_state=unread` and a binding precondition in the signed query. An authorized caller SHALL receive metadata, page counts and continuation. `GET /v1/email/status` SHALL resolve verified channel state. Existing explicit content reads and lifecycle mutations SHALL preserve their effects.
+
+#### Scenario: The Notified Channel Is Rebound Before Listing
+
+- **WHEN** a caller requests unread email with the binding from a previous notifier round and the selected slot now belongs to another binding
+- **THEN** the gateway returns the binding conflict before returning headers or switching channels
+
+#### Scenario: A Caller Guesses the Unread Filter
+
+- **WHEN** an admitted caller passes `unread_only` on the email listing route
+- **THEN** the result gives the correct `read_state=unread` example, names the list operation, and excludes private field values
+
+#### Scenario: A Typed Work Request Cannot Become a Prompt
+
+- **WHEN** a caller sends the displaced generic request shape or supplies prompt-control fields to the typed work route
+- **THEN** the request fails without queueing work or invoking native control, and its correction identifies the proper operation for the intended effect
+
+### Requirement: Gateway Launches Permanently With Managed Agents by Default
+
+Managed launches SHALL start the per-agent gateway permanently (`gateway_mode: managed`) unless `--no-gateway` selects a barebone agent (`gateway_mode: bare`). Tmux-backed gatewayed launches SHALL default to same-session foreground auxiliary-window execution (window `>=1`, keeping window `0` and its logs clean) unless `--gateway-background` selects detached execution. Post-launch attach and detach SHALL be retired.
+
+#### Scenario: Default tmux-backed launch starts the gateway in an auxiliary window
+
+- **WHEN** an operator launches a tmux-backed managed session without `--no-gateway` or `--gateway-background`
+- **THEN** launch starts the agent and gateway together in `tmux_auxiliary_window` mode on window `>=1`, leaves tmux window `0` as the contractual agent surface without gateway log output, and records immutable `gateway_mode: managed`
+
+#### Scenario: Explicit background mode avoids a visible gateway window
+
+- **WHEN** an operator launches a tmux-backed managed session with `--gateway-background`
+- **THEN** launch starts the permanent `gateway_mode: managed` gateway in `detached_process` mode and writes logs only to gateway-owned durable storage
+
+#### Scenario: Explicit barebone launch omits the gateway permanently
+
+- **WHEN** an operator launches a managed session with `--no-gateway`
+- **THEN** launch starts no gateway, records immutable `gateway_mode: bare`, and never allows post-launch gateway attachment
+
+### Requirement: Live Gateway Recovers the Underlying Agent Body While Gateway Death Terminates the Agent
+
+A live gateway SHALL support heartbeats, timers, liveness observation, and bounded recovery of underlying agent-body failures (reconnecting or rebinding behind the live gateway with reconciliation before unsafe replay). When a `gateway_mode: managed` gateway itself dies, the agent SHALL be treated as dead for all live operations with zero fallback and persisted artifacts left inspectable until restart or relaunch.
+
+#### Scenario: Underlying agent failure triggers bounded recovery behind a live gateway
+
+- **WHEN** the gateway stays alive while the underlying managed agent body fails in a recoverable way
+- **THEN** the gateway attempts bounded recovery, preserves logical session identity, records a new epoch on replacement, and keeps `/health`, `/v1/status`, and `state.json` inspectable even if recovery exhausts
+
+#### Scenario: Whole tmux-session loss is surfaced for outer supervision
+
+- **WHEN** the tmux session hosting a gatewayed TUI is destroyed
+- **THEN** the gateway contract surfaces offline or degraded state without claiming self-recovery of the destroyed container
+
+#### Scenario: Gateway death fails closed with persisted artifacts only
+
+- **WHEN** the gateway process of a `gateway_mode: managed` agent dies
+- **THEN** live runtime operations (`control`, `work`, `email`, `memory`, `files`, `chat`, `reminders`, `capabilities`) fail closed with `gateway_dead`, in-memory or queued gateway state is lost without automatic replay, persisted artifacts remain inspectable, and `relaunch` or a fresh launch is required
+
+### Requirement: Launch-Coupled Gateway Owns All Live Runtime Capabilities
+
+For every `gateway_mode: managed` agent, its gateway SHALL be the sole authoritative control plane and capability owner for live operations (prompt queueing, readiness gating, relay, interrupt, work requests, email, memory, files, reminders, mail-notifier, plugins, and live capabilities). No fallback to local-direct, TUI-mediated, or detached-passive execution SHALL occur when that gateway dies.
+
+#### Scenario: Gatewayed agent routes every live operation through its gateway
+
+- **WHEN** a caller invokes live control, work, email, memory, files, reminders, or plugin operations against a `gateway_mode: managed` agent
+- **THEN** admission, serialization, policy enforcement, and execution run exclusively through the agent's live gateway
+
+#### Scenario: Dead gateway blocks fallback on a managed agent
+
+- **WHEN** a `gateway_mode: managed` agent's gateway is dead and a caller invokes `control prompt`, `work submit`, `email`, `memory`, or `chat`
+- **THEN** the call fails closed with `gateway_dead` and performs zero `manager_direct`, `tui_submission`, or detached-passive fallback

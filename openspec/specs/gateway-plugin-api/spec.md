@@ -449,7 +449,7 @@ The SDK SHALL expose a read-only ordinary prompt readiness signal to supervised 
 
 ### Requirement: Ordinary Event Presentation Can Project Explicit Visible Fields
 
-The SDK SHALL distinguish a quoted request presentation from a typed inbox notice. For requests the host SHALL use one fence below a trusted header. For a CCCC chat inbox notice the host SHALL render only a validated unread count and fixed list, read, mark-as-read, and reply guidance using the selected instance. The host SHALL bound the entire encoded prompt and apply ordinary admission to either presentation. Confirmed notice handoff SHALL refer to its own dispatch and coverage watermark.
+The SDK SHALL distinguish quoted requests from typed inbox notices. The host SHALL render CCCC count notices from the canonical managed operations, within the smaller of 1,024 UTF-8 bytes and the host limit. The validated count and necessary instance selector SHALL be the only variable peer-specific inputs.
 
 #### Scenario: A Projected Event Contains Private Correlation Metadata
 
@@ -482,10 +482,8 @@ The SDK SHALL distinguish a quoted request presentation from a typed inbox notic
 #### Scenario: A Compact Notice Explains How to Clear One Entry
 
 - **WHEN** the host delivers a count notice for a default or named CCCC instance
-- **THEN** it shows how to list the selected inbox, read a selected handle, mark it as read with `houmao-cccc chat ack --handle HANDLE`, and reply using that same handle and a fresh operation ID
-- **AND** the guide states that retrying the same reply reuses its operation ID and that reading or replying leaves the entry unread
-- **AND** the entire UTF-8 prompt fits the lower of the gateway event budget and 1,024 bytes, independently of message volume and body size
-- **AND** every command resolves to the intended instance by selector or handle without including message bodies, handles belonging to actual events, receipts, signatures, or per-message metadata
+- **THEN** it renders the managed inbox, optional full-read, silent mark-read, and reply command templates from the declared operations
+- **AND** the guide uses the same handle and pins the instance by selector or handle, fits the byte limit, and includes no bodies, previews, hashes, operation IDs, credentials, or per-message metadata
 
 
 ### Requirement: Status Observations Stay Outside Agent Notification Delivery
@@ -502,3 +500,19 @@ The CCCC integration SHALL keep vendor progress, explicit inbox ACKs, and sender
 - **WHEN** B’s gateway dispatches a count-only notice after several Send events arrive
 - **THEN** admission confirms that notice and its coverage, with zero per-message presentation claims
 - **AND** if B later opens one message, only evidence that the selected body actually entered B’s model input can establish presentation for that message
+
+### Requirement: Installed Plugins Contribute Discoverable Managed Commands
+
+An optional package SHALL be able to declare a static managed command contribution through the public SDK. Its command metadata SHALL reference the selected implementation’s authorized route and effect. Installation SHALL permit offline help. The host SHALL activate service operations only on explicitly selected compatible instances.
+
+#### Scenario: Core and Optional Wheels Are Installed Separately
+
+- **WHEN** a core-only installation opens manager help before the plugin wheel is installed
+- **THEN** core help works and identifies the optional capability without importing or starting CCCC
+- **AND** adding the matching wheel enables local command help without requiring a running gateway or Actor credentials
+
+#### Scenario: A Contribution Conflicts or Its Service Is Unavailable
+
+- **WHEN** a plugin declares conflicting operation metadata, or an installed client encounters an incompatible selected gateway contract
+- **THEN** the affected contribution reports a typed failure, other supported operations remain discoverable, and no command dispatches under a different instance
+- **AND** static help and protected live capability results distinguish installed syntax from actual service readiness

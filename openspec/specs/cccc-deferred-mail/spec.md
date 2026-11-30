@@ -29,12 +29,12 @@ Deferred Mail SHALL reuse the owner, Actor registration, credentials, and scoped
 
 ### Requirement: CCCC Mail Is Explicitly Selected Outside Email Slots
 
-Mail requests SHALL explicitly select the CCCC plugin instance and current binding in gateway mode or the verified owner-bound Actor profile in direct mode. CCCC Mail SHALL NOT occupy or replace offline or online email, determine canonical mail identity, or become an implicit email transport. Neither successful operation nor provider outage SHALL bridge these channels.
+Managed deferred Mail SHALL use `houmao-mgr agents self cccc-mail` on one verified instance. Explicit direct Mail SHALL use its selected Actor profile. Ordinary `email --channel offline|online` and CCCC chat SHALL keep independent identity, binding and storage.
 
 #### Scenario: All Communication Systems Coexist
 
-- **WHEN** an agent has offline email, online Stalwart email, and CCCC Mail
-- **THEN** all remain separately selectable and canonical mail identity follows the configured email slots only
+- **WHEN** all three channels coexist
+- **THEN** managed help directs deferred batch processing to `cccc-mail consume`, team conversation to `chat`, and address-based email to `email`
 
 #### Scenario: Stalwart Is Unavailable
 
@@ -92,7 +92,7 @@ Mail status, peek, cursor inspection, receipt lookup, and chat history SHALL NOT
 
 ### Requirement: Read Consumes the Next Ordered Batch
 
-An explicit Mail read SHALL consume only the next Actor-visible deferred batch in provider append order. It SHALL accept the expected current cursor, operation ID, count bound, and byte bound, and return the committed boundary with its result. Direct chat traffic SHALL NOT be consumed or replayed as Mail.
+`cccc-mail consume` and `POST /v1/plugins/{instance}/mail/consume` SHALL advance only the next Actor-visible deferred batch in append order. The harness SHALL pin the expected cursor and operation ID and honor the selected count and byte limits. Direct Mail SHALL preserve its existing receipt and cursor contract.
 
 #### Scenario: Inbox Contains Interleaved Chat and Mail
 
@@ -103,6 +103,11 @@ An explicit Mail read SHALL consume only the next Actor-visible deferred batch i
 
 - **WHEN** the inbox contains more eligible Mail than one bounded batch
 - **THEN** read advances only through that batch and reports remaining work without claiming all Mail was consumed
+
+#### Scenario: A Managed Caller Discovers the Consumption Effect
+
+- **WHEN** the agent asks for consume help or inspects the deferred cursor
+- **THEN** help explains the before/after cursor and batch limits, and cursor inspection leaves the next batch available
 
 ### Requirement: Limits Are Applied Before Cursor Advancement
 
@@ -158,9 +163,9 @@ A lost or interrupted consuming-read response SHALL be reported as uncertain wit
 
 #### Scenario: Response Is Lost After Commit
 
-- **WHEN** CCCC commits the read but the gateway cannot return its batch
-- **THEN** receipt lookup identifies the consumed event references and boundary
-- **AND THEN** inspecting those events through history leaves the following batch untouched
+- **WHEN** a consuming write commits but its batch response is lost
+- **THEN** the scoped receipt identifies consumed events and the committed boundary
+- **AND** the authorized `cccc-mail history` operation retrieves previously consumed deferred events without consuming another batch or exposing their bodies in ordinary chat history
 
 #### Scenario: Provider Outcome Cannot Yet Be Established
 
@@ -222,8 +227,8 @@ CCCC Mail notices SHALL retain their qualified content-free, immediate ordinary-
 
 #### Scenario: Notice Reaches a Ready Body
 
-- **WHEN** a valid content-free notice is handed to a ready body
-- **THEN** it identifies CCCC Mail and its selected binding without advancing the Mail cursor
+- **WHEN** a deferred Mail notice reaches a ready agent
+- **THEN** it identifies the selected deferred service and gives its managed inspection and explicit `cccc-mail consume` guidance without ordinary chat body text or an automatic cursor advance
 
 #### Scenario: A Mail Notice Arrives During Chat Batching
 

@@ -35,12 +35,14 @@ The routine SHALL teach that a verified initialized empty roster grants all supp
 - **AND THEN** it identifies revocation separately when the old key must lose all ability to prove its principal
 
 ### Requirement: Peer Guidance Uses Verified Gateway Coordinates
-The routine SHALL teach configuring the source's signer from its owner context, exporting only public identity from verified self, and using scoped `access request` for supported signed JSON requests. It SHALL use trusted target identity, URL, context, generation, presence, and applicable TLS trust without exposing private signing material.
+
+The access routine SHALL explain public identity and verified gateway coordinates. Ordinary operations SHALL use the canonical manager command with harness signing. Explicit integrations SHALL use `houmao-mgr internals gateway call`, trusted base URL, owner, context, generation, presence and applicable TLS authority. The skill SHALL keep credential material out of prompts, diagnostics and ordinary results.
 
 #### Scenario: Managed Peer Calls a Gateway Across Accounts
-- **WHEN** a verified managed peer has trusted target coordinates and an enrolled key for the requested effect
-- **THEN** the routine uses the configured source signer and selected target gateway independently of the source gateway or tmux topology
-- **AND THEN** it reports a stale or unauthorized selection without silently changing the target, credential, or transport
+
+- **WHEN** a peer needs to perform an authorized routine operation on an explicit target
+- **THEN** the skill resolves its canonical managed command and verifies source and target independently
+- **AND** a caller explicitly requesting integration-level signed HTTP receives the scoped integration client and exact canonical route
 
 ### Requirement: Access Guidance Binds Resource Templates Explicitly
 

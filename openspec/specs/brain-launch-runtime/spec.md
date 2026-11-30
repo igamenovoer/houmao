@@ -586,76 +586,6 @@ That `mail` command surface SHALL support at minimum the operations `list`, `sen
 - **THEN** the runtime asks that live agent session to reply through the mailbox protocol rather than starting an unrelated new root message
 - **AND THEN** the reply preserves the existing `thread_id`, `in_reply_to`, and `references` semantics for that thread
 
-### Requirement: Runtime mail commands keep one operator surface while allowing gateway-backed shared mailbox interaction
-The runtime SHALL preserve the current operator-facing `mail list`, `mail send`, and `mail reply` command surface across filesystem and `stalwart` sessions.
-
-When the runtime owns mailbox execution directly, including manager-owned direct execution or gateway-backed execution, it SHALL return authoritative mailbox success or failure for the requested operation.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When the runtime executes a mailbox operation by submitting a request through a live TUI session, it SHALL treat the command outcome as non-authoritative request lifecycle state rather than mailbox success or failure recovered from exact transcript parsing.
-
-The runtime SHALL still translate TUI-mediated `mail` invocations into a runtime-owned mailbox prompt delivered through the existing prompt-turn control path rather than directly manipulating mailbox files or mailbox SQLite state itself.
-
-That mailbox prompt SHALL explicitly tell the agent which discoverable projected mailbox system skill to use for the mailbox operation and SHALL append structured mailbox metadata needed for the mailbox operation.
-
-For the current mailbox skill contract, that prompt SHALL identify the stable transport-specific mailbox skill name together with the primary visible mailbox skill path under the active skill destination.
-
-The runtime SHALL NOT mention or rely on a hidden `.system/mailbox/...` mailbox path in that prompt.
-
-The mailbox prompt and projected mailbox system skill SHALL prefer a live gateway mailbox facade when that facade is available for the addressed session.
-
-When no live gateway mailbox facade is available, the runtime MAY continue to rely on the direct session-mediated mailbox path appropriate to the selected transport.
-
-The mailbox prompt SHALL follow gateway-aware transport expectations:
-
-- filesystem prompts SHALL continue to instruct the agent to follow filesystem mailbox rules and helper boundaries when those are required for that transport,
-- `stalwart` prompts SHALL direct the agent to use the shared gateway mailbox facade when available or Stalwart-backed mailbox bindings when not, without inheriting filesystem-only `rules/` or managed-script instructions.
-
-The runtime-owned prompt-construction path SHALL dispatch by transport and gateway availability rather than assuming filesystem-only mailbox instructions for every mailbox-enabled session.
-
-For TUI-mediated mailbox commands, exact sentinel-delimited structured result parsing SHALL NOT be the correctness boundary for command completion.
-
-For TUI-mediated mailbox commands, shadow parsing and transcript recovery MAY be used for:
-
-- submit-ready versus busy state tracking,
-- request-submission confirmation,
-- optional preview,
-- diagnostics.
-
-For TUI-mediated mailbox commands, the runtime SHALL NOT require exactly one parseable mailbox-result payload for the active request in order to return a non-authoritative submitted or rejected outcome.
-
-If a parseable active-request sentinel payload is recovered in TUI-mediated mode, the runtime MAY surface it as optional diagnostic or preview data. It SHALL NOT be required for the command to return.
-
-For `shadow_only` mailbox commands, prompt-echo mentions of `HOUMAO_MAIL_RESULT_BEGIN` and `HOUMAO_MAIL_RESULT_END` inside ordinary prose, echoed mailbox request content, or echoed response-contract metadata SHALL NOT be treated as authoritative mailbox-result evidence.
-
-For `shadow_only` mailbox commands, mailbox correctness SHALL not depend on `dialog_projection.dialog_text` being an exact recovered reply transcript.
-
-#### Scenario: Verified direct execution returns authoritative mailbox result
-- **WHEN** a developer invokes a runtime `mail` command for a mailbox-enabled session
-- **AND WHEN** the runtime owns the mailbox execution path directly
-- **THEN** the runtime returns authoritative mailbox success or failure for that operation
-- **AND THEN** the command result reflects protocol-owned or manager-owned mailbox truth rather than transcript recovery
-
-#### Scenario: TUI-mediated mail send returns non-authoritative submitted state
-- **WHEN** a developer invokes `mail send` for a mailbox-enabled session
-- **AND WHEN** the execution path is prompt submission into a live TUI session
-- **THEN** the runtime returns request lifecycle state such as submitted, rejected, interrupted, busy, or TUI error
-- **AND THEN** the runtime does not require exact structured mailbox-result parsing to complete the command
-
-#### Scenario: TUI preview data does not redefine mailbox truth
-- **WHEN** a mailbox-enabled TUI session emits a parseable sentinel-delimited JSON result or other mailbox-related preview text
-- **THEN** the runtime MAY surface that data as optional preview or diagnostics
-- **AND THEN** the authoritative outcome contract for the command remains based on execution authority rather than preview transcript recovery
-
-#### Scenario: Mail command fails fast when session cannot accept a new turn
-- **WHEN** a developer invokes a runtime `mail` command for a session that is already busy or otherwise cannot safely accept a new prompt turn
-- **THEN** the runtime returns an explicit mailbox-command error
-- **AND THEN** it does not silently queue hidden mailbox work for later execution
-
 ### Requirement: Runtime mail send and reply commands require full recipient addresses and explicit body inputs
 Runtime mail send and reply commands SHALL require full mailbox addresses in the active Houmao namespace rather than loose agent-name shortcuts.
 
@@ -796,7 +726,8 @@ The system SHALL support streaming output/events for interactive sessions, and S
 - **AND THEN** the session reports an `interrupted`/`terminated` outcome (or an error if interruption fails)
 
 ### Requirement: Persist a session manifest JSON
-The system SHALL persist a session manifest JSON (session handle) alongside the brain manifest for audit, resume, stop, gateway attach authority, and tmux-backed relaunch authority.
+
+The system SHALL persist a session manifest JSON (session handle) alongside the brain manifest for audit, resume, stop, gateway lifecycle authority, and tmux-backed relaunch authority. Every session manifest SHALL record an immutable `gateway_mode` (`managed` by default, or `bare` when launched explicitly with `--no-gateway`).
 
 #### Scenario: Acceptance criteria
 
@@ -807,31 +738,33 @@ For tmux-backed sessions, that manifest SHALL persist normalized session authori
 
 - runtime-owned session identity and paths
 - authoritative `agent_id` and canonical `agent_name`
+- immutable `gateway_mode` (`managed` or `bare`)
 - persisted tmux session identity
 - agent process pid when a live agent worker process currently exists
 - secret-free agent relaunch authority needed for later gateway-managed or CLI-managed relaunch
-- the backend-specific attach authority needed for later gateway attach
-- the backend-specific runtime control authority needed for later resumed control
+- the backend-specific runtime control authority needed for launch-coupled gateway operation or barebone local control
 
-For native headless tmux-backed sessions, that manifest SHALL additionally persist enough authority for the gateway or resumed controller to relaunch future headless turns from manifest-owned state even when no live worker process currently exists.
+For native headless tmux-backed sessions, that manifest SHALL additionally persist enough authority for the gateway or barebone local controller to launch future headless turns from manifest-owned state even when no live worker process currently exists.
 
-For tmux-backed supported surfaces, the manifest SHALL be the stable authority for later gateway attach and runtime control rather than relying on `gateway_manifest.json`, `attach.json`, or duplicated legacy `backend_state` blobs.
+For tmux-backed supported surfaces, the manifest SHALL be the stable authority for launch-coupled gateway operation, persisted artifact inspection, and relaunch rather than relying on `gateway_manifest.json`, `attach.json`, or duplicated legacy `backend_state` blobs.
 
 #### Scenario: Start session writes a manifest with normalized session authority
-- **WHEN** a developer starts a tmux-backed runtime-owned session
-- **THEN** the system writes a session manifest JSON that records backend type, canonical session authority, persisted tmux session identity, and the attach or control fields required for later resume and gateway attach
-- **AND THEN** that manifest includes secret-free relaunch posture plus the live agent process pid when one exists as part of runtime-owned session truth
+
+- **WHEN** a developer starts a managed session with default settings or explicit `--no-gateway`
+- **THEN** the system writes a session manifest JSON recording immutable `gateway_mode: managed` (default) or `gateway_mode: bare` (`--no-gateway`), backend type, canonical session authority, persisted tmux session identity, and relaunch fields
+- **AND THEN** no live operation can mutate `gateway_mode` after launch
 
 #### Scenario: Native headless manifest remains attachable between turns
-- **WHEN** a developer starts or resumes a native headless tmux-backed session
-- **AND WHEN** no live headless worker process is currently running because the prior turn already completed
-- **THEN** the persisted manifest still contains the authority needed for later gateway attach and future turn relaunch
+
+- **WHEN** a managed native headless tmux-backed session finishes a turn and no live headless worker process is currently running
+- **THEN** the persisted manifest retains `gateway_mode` and the authority needed for future turns and relaunch
 - **AND THEN** a missing live `agent_pid` does not invalidate that manifest
 
 #### Scenario: Resume tmux-backed session uses manifest authority rather than gateway bootstrap publication
-- **WHEN** a developer resumes a tmux-backed session from a persisted session manifest
-- **THEN** the system uses the manifest's persisted attach or control authority as the source of truth for resumed control
-- **AND THEN** it does not require `gateway_manifest.json` or `attach.json` to remain authoritative for the resumed operation
+
+- **WHEN** a developer inspects or relaunches a tmux-backed session from a persisted session manifest
+- **THEN** the system uses the manifest's persisted authority and `gateway_mode` as the source of truth
+- **AND THEN** it does not require `gateway_manifest.json` or `attach.json` to remain authoritative
 
 ### Requirement: Runtime defaults new build and session state to the Houmao runtime root
 The runtime SHALL default new build and session state to the effective project-aware runtime root when local command flows operate in project context.
@@ -1535,59 +1468,6 @@ terminate the resolved CAO terminal window.
 - **THEN** the runtime skips bootstrap-window deletion
 - **AND THEN** the CAO terminal remains active for subsequent prompt/stop operations
 
-### Requirement: Runtime-owned tmux sessions may publish gateway attachability independently from a running gateway
-The runtime SHALL be able to make a tmux-backed session gateway-capable without requiring a gateway process to already be running.
-
-For runtime-owned tmux-backed sessions, the runtime SHALL publish secret-free gateway attach metadata that later attach flows can use to start a gateway for the live session.
-
-That attachability publication SHALL be additive and SHALL NOT make legacy non-gateway start or resume behavior fail by itself.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-Blueprint `gateway.host` and `gateway.port` values SHALL act only as defaults after gateway attach is requested and SHALL NOT make a session gateway-capable or gateway-running by themselves.
-
-In this change, the runtime SHALL publish attach metadata by default for newly started runtime-owned tmux-backed sessions and SHALL re-publish attach metadata on resume whenever attachability can be reconstructed from persisted session state. It SHALL support live gateway attach for every runtime-owned tmux-backed backend whose gateway execution adapter is implemented, including the runtime-owned REST-backed sessions, runtime-owned native headless sessions, and runtime-owned `local_interactive` sessions.
-
-Gateway attach MAY happen later against the already-running tmux-backed session by using the published attach metadata, tmux session environment, and persisted manifest pointer for that session rather than by requiring gateway lifecycle decisions to be baked into the original launch command.
-
-Supplying gateway listener overrides during session startup without a separate attach lifecycle action SHALL fail with an explicit error.
-
-If a caller requests live gateway attach for any backend whose gateway adapter is not yet implemented, the runtime SHALL fail with an explicit unsupported-backend error rather than silently falling back to implicit direct control.
-
-#### Scenario: Blueprint gateway defaults do not auto-attach the gateway by themselves
-- **WHEN** a developer starts a session from a blueprint that declares `gateway.host` or `gateway.port`
-- **AND WHEN** the developer does not invoke a separate gateway attach lifecycle action
-- **THEN** the runtime publishes attachability metadata for that session
-- **AND THEN** the blueprint listener defaults do not cause a live gateway instance to start by themselves
-
-#### Scenario: Gateway host or port overrides require an attach action
-- **WHEN** a developer supplies gateway host or port overrides during session startup without an explicit attach lifecycle action
-- **THEN** the runtime fails with an explicit gateway-lifecycle error
-- **AND THEN** the session is not treated as having a live gateway instance implicitly
-
-#### Scenario: Later gateway attach reuses tmux session env and manifest-backed authority
-- **WHEN** a developer starts a runtime-owned tmux-backed session and later invokes gateway attach from the same tmux session or another attach-aware control path
-- **THEN** the runtime resolves that live session through the published attach metadata and tmux session environment for that session
-- **AND THEN** the developer does not need to have coupled gateway startup to the original launch command
-
-#### Scenario: Runtime-owned headless backend can attach a live gateway when its adapter exists
-- **WHEN** a developer requests live gateway attach for a runtime-owned tmux-backed native headless session whose gateway execution adapter is implemented
-- **THEN** the runtime attaches a live gateway for that headless session
-- **AND THEN** the runtime does not reject that attach request merely because the session is not REST-backed
-
-#### Scenario: Runtime-owned local interactive backend can attach a live gateway when its adapter exists
-- **WHEN** a developer requests live gateway attach for a runtime-owned tmux-backed `local_interactive` session whose gateway execution adapter is implemented
-- **THEN** the runtime attaches a live gateway for that session
-- **AND THEN** the runtime does not reject that attach request merely because the session is a serverless local interactive TUI rather than a REST-backed or native headless session
-
-#### Scenario: Unsupported backend still rejects live gateway attach explicitly
-- **WHEN** a developer requests live gateway attach for a runtime-owned tmux-backed backend whose gateway execution adapter is not implemented
-- **THEN** the runtime fails that attach request with an explicit unsupported-backend error
-- **AND THEN** the runtime does not silently convert that attach request into legacy direct control
-
 ### Requirement: Runtime-owned tmux sessions materialize internal gateway artifacts under the session root
 When the runtime makes a tmux-backed session gateway-capable, it SHALL materialize session-owned gateway artifacts under the nested `gateway/` directory of that session root.
 
@@ -1618,30 +1498,6 @@ Manifest-backed authority plus tmux-published manifest-first discovery SHALL rem
 - **THEN** the stable runtime-owned session root for that session is derived from that persisted session id under `<runtime_root>/sessions/<backend>/<session_id>/`
 - **AND THEN** the session manifest path for that session is `<session-root>/manifest.json`
 - **AND THEN** the gateway root for that session is `<session-root>/gateway`
-
-### Requirement: Runtime supports optional launch-time auto-attach for supported backends
-When a caller explicitly requests launch-time gateway attach for a supported backend, the runtime SHALL start the agent session, resolve attach metadata for that live session, and then start a gateway instance without restarting the agent.
-
-When launch-time auto-attach fails, the runtime SHALL fail that auto-attach action explicitly.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-If the managed agent session has already started successfully when auto-attach fails, the runtime SHALL keep that managed session running and SHALL return a structured partial-start failure rather than tearing the session down implicitly.
-
-#### Scenario: Launch-time auto-attach starts gateway after session startup
-- **WHEN** a developer starts a supported runtime-owned tmux-backed session with launch-time gateway attach requested
-- **THEN** the runtime starts the managed session first
-- **AND THEN** the runtime starts a gateway instance for that live session using the published attach metadata
-- **AND THEN** the managed session does not need to be restarted in order to gain gateway support
-
-#### Scenario: Auto-attach failure reports explicit lifecycle error
-- **WHEN** launch-time auto-attach fails after the managed tmux session has already started
-- **THEN** the runtime reports an explicit gateway-attach error
-- **AND THEN** the already-started managed session remains running
-- **AND THEN** the failure surface includes the live session manifest path or identity needed for later retry or explicit stop
 
 ### Requirement: Gateway host is resolved and gateway port is finalized when a gateway instance is started
 For gateway attach or launch-time auto-attach actions, the runtime SHALL resolve one effective gateway host and one effective gateway port request before starting that gateway instance.
@@ -3750,35 +3606,6 @@ The runtime SHALL deliver credentials and internal launch tokens through authori
 - **WHEN** an operator declares a publishable value for the manifest pointer, a Houmao-owned root selector, or a selected credential binding
 - **THEN** the launch rejects the assignment and identifies the variable by name without printing its value
 
-### Requirement: Launch-Time Gateway Attach Requires Managed-Self Registration
-
-For a new launch, the runtime SHALL commit the `managed-self` key and public binding together in the owner-private authorization database before native startup. Launch-time gateway attach SHALL verify that the binding belongs to the live current generation before advertising readiness or reporting combined success. A failure after agent startup SHALL follow the structured auto-attach failure contract.
-
-#### Scenario: A profile launches an agent and its gateway
-
-- **WHEN** the resolved launch profile starts Bob with launch-time gateway auto-attach
-- **THEN** the owner runtime commits Bob's private key and matching public registration together before native startup
-- **AND THEN** the gateway verifies the active binding before publishing ready state in either foreground or background execution
-- **AND THEN** the registration leaves the selected administrator roster intact
-
-#### Scenario: Registration is unavailable before combined readiness
-
-- **WHEN** Bob's runtime starts but the launcher cannot validate the committed credential or the gateway cannot resolve its public registration before readiness
-- **THEN** the launch reports a structured auto-attach error with Bob's live identity or manifest reference
-- **AND THEN** Bob remains running without a gateway advertised as ready by the failed attempt
-- **AND THEN** cleanup is limited to gateway resources created by that attempt
-
-#### Scenario: A profile launches an agent with gateway auto-attach disabled
-
-- **WHEN** the resolved profile starts Bob without a gateway
-- **THEN** the owner runtime commits Bob's key and registration before native startup independently of any listener
-- **AND THEN** a later attach can reuse his current verified registration
-
-#### Scenario: A headless worker exits or a native process restarts
-
-- **WHEN** Houmao verifies that a later turn or recovered process still belongs to Bob's same live managed generation
-- **THEN** self commands can use the previously registered key from SQLite without a new registration
-- **AND THEN** an authorized relaunch that creates a new generation provisions a fresh key
 ### Requirement: Retired Manual Adoption Confers No Runtime Authority
 
 A saved manifest identifying a `joined_tmux` origin SHALL yield a distinct retirement result before Houmao reconstructs runtime authority. Registry records, tmux discovery pointers, runtime-root scans, and derived gateway artifacts SHALL confer no active authority for that session. A selected retired runtime SHALL produce guidance to wind down management with the owning release and use a fresh supported launch.
@@ -3843,31 +3670,6 @@ When memory state resolves in the default mode, the runtime SHALL derive the mem
 - **AND WHEN** an operator relaunches that managed agent through the supported relaunch surface
 - **THEN** the relaunched session reuses the manifest-persisted memory root, memo file, and pages directory
 - **AND THEN** relaunch does not derive memory paths from the new session id
-### Requirement: Required runtime startup releases resources on failure
-If a managed launch fails before required startup and publication succeed, Houmao SHALL roll back resources acquired for that attempt, withdraw its partial active discovery, and report the launch failure. Cleanup SHALL be scoped to the attempt and its verified execution owner.
-
-#### Scenario: Manifest write fails after the backend starts
-- **WHEN** a new managed backend and its observer start but the runtime fails to write the session manifest
-- **THEN** Houmao stops the backend and observer resources acquired for that attempt
-- **AND THEN** the failed attempt has no live managed discovery record
-- **AND THEN** a fresh launch can be attempted after the underlying error is resolved
-
-#### Scenario: Required publication fails after a session manifest is created
-- **WHEN** a managed launch writes its manifest but fails to publish required gateway capability or readiness authority
-- **THEN** Houmao rolls back the new launch resources and withdraws any partial discovery owned by that generation
-- **AND THEN** another generation, preexisting provider resources, operator-owned paths, and the shared tmux server remain intact
-- **AND THEN** the result identifies the startup failure and reports any incomplete cleanup
-
-#### Scenario: Optional gateway auto-attach fails after startup
-- **WHEN** required startup succeeds and optional launch-time gateway auto-attach subsequently fails
-- **THEN** the agent remains live and the result identifies the agent and its gateway-attach failure
-
-#### Scenario: A delegated launch reports an optional gateway failure
-- **WHEN** required startup succeeds in a delegated owner and optional gateway auto-attach fails
-- **THEN** owner stdio returns a correlated v1 completed result with the live identity and gateway auto-attach error
-- **AND THEN** the caller publishes the locator and reports the partial result with the existing local CLI exit status of 2
-- **AND THEN** the caller does not repeat the launch
-
 ### Requirement: Managed Hermes Records Its Profile Home and Project Link
 
 Houmao SHALL record the execution context, prepared Hermes root, native profile identity, canonical home, and project-local home link in its owned build and runtime binding. Native launches SHALL use the canonical profile. Houmao SHALL manage the link as a separate project artifact.
@@ -3901,3 +3703,87 @@ Houmao SHALL record the execution context, prepared Hermes root, native profile 
 - **WHEN** startup fails after allocating a profile, a project link, or a managed client
 - **THEN** rollback releases those acquired artifacts when their recorded ownership and quiescence can be verified
 - **AND THEN** an unresolved cleanup keeps the scoped evidence and reports partial rollback without publishing successful runtime authority
+
+### Requirement: Managed Launch Requires Verified Managed-Self Registration
+
+The owner runtime SHALL provision the managed-self key and registration before native startup. A managed launch SHALL validate its registration before declaring combined readiness.
+
+#### Scenario: Managed-self registration fails before gateway readiness
+
+- **WHEN** the launcher cannot validate the generation's private key and matching registration
+- **THEN** the runtime aborts the launch and cleans up the resources acquired by that attempt
+
+#### Scenario: An explicitly bare agent starts
+
+- **WHEN** the caller requests `--no-gateway`
+- **THEN** the runtime provisions the agent's outbound signing identity and persists bare mode
+
+#### Scenario: A headless worker exits or a native process restarts
+
+- **WHEN** Houmao verifies that a later turn or recovered process still belongs to Bob's same live managed generation
+- **THEN** self commands can use the previously registered key from SQLite without a new registration
+- **AND THEN** an authorized relaunch that creates a new generation provisions a fresh key
+
+### Requirement: Managed Runtime Startup Rolls Back Required Resources
+
+If any required launch step fails, the runtime SHALL roll back resources acquired for that attempt, withdraw its partial discovery, and report the launch failure. Gateway readiness is required for managed launches. Cleanup SHALL remain scoped to the verified execution owner and generation.
+
+#### Scenario: A local or delegated managed launch fails after native startup
+
+- **WHEN** manifest publication, registration, or required gateway readiness fails
+- **THEN** the owner cleans up its started body and gateway, preserves unrelated resources, and reports any incomplete cleanup
+- **AND** a delegated owner returns a correlated failure and the caller does not publish a live locator or repeat the launch
+
+#### Scenario: Manifest write fails after the backend starts
+- **WHEN** a new managed backend and its observer start but the runtime fails to write the session manifest
+- **THEN** Houmao stops the backend and observer resources acquired for that attempt
+- **AND THEN** the failed attempt has no live managed discovery record
+- **AND THEN** a fresh launch can be attempted after the underlying error is resolved
+
+#### Scenario: Required publication fails after a session manifest is created
+- **WHEN** a managed launch writes its manifest but fails to publish required gateway capability or readiness authority
+- **THEN** Houmao rolls back the new launch resources and withdraws any partial discovery owned by that generation
+- **AND THEN** another generation, preexisting provider resources, operator-owned paths, and the shared tmux server remain intact
+- **AND THEN** the result identifies the startup failure and reports any incomplete cleanup
+
+### Requirement: Managed launches couple gateway lifecycle permanently by default
+
+All maintained managed-agent launches SHALL start a permanent gateway (`gateway_mode: managed`) by default unless `--no-gateway` selects a barebone agent (`gateway_mode: bare`). Gateway startup failure SHALL abort and clean up a gatewayed launch. Underlying body restarts SHALL occur behind a live gateway, while gateway death SHALL mark the agent dead with persisted artifacts left inspectable until restart or relaunch.
+
+#### Scenario: Default managed launch couples gateway and agent startup
+
+- **WHEN** an operator launches a managed agent without `--no-gateway`
+- **THEN** the runtime starts both the agent body and its gateway as one `gateway_mode: managed` unit
+- **AND THEN** if the gateway fails to reach readiness during launch, the runtime cleans up the started body and returns a launch failure instead of leaving a detached session
+
+#### Scenario: Gateway death marks a managed agent dead without fallback
+
+- **WHEN** the gateway process of a `gateway_mode: managed` agent dies while or after the underlying body ran
+- **THEN** the runtime marks the agent dead for live operations, treats lost in-memory gateway state as unrecoverable without automatic replay, keeps persisted manifest/state/usage/turn artifacts readable, and requires `relaunch` or a fresh launch to restore live service
+
+#### Scenario: Owner recovers a surviving body and CCCC registration
+
+- **WHEN** the gateway dies and the owner explicitly invokes `relaunch`
+- **AND** the runtime verifies the original native execution, managed-self registration, and CCCC Actor registration
+- **THEN** it starts a new listener in the original managed generation with the original self-signing key
+- **AND** the listener rejects previous listener proofs and discards pending gateway work without replay
+
+#### Scenario: Owner selects a full relaunch
+
+- **WHEN** an owner requests a full relaunch or replaces the native execution
+- **THEN** the runtime provisions a new managed generation and self-signing key
+
+### Requirement: Runtime email commands follow permanent gateway mode without TUI fallback
+
+The runtime SHALL route scoped `email` commands strictly by immutable `gateway_mode`: `gateway_mode: managed` sessions SHALL execute exclusively through their live gateway `/v1/email/*` facade and fail closed on gateway death, while `gateway_mode: bare` sessions SHALL execute directly through the shared mailbox adapter under local OS authority. Non-authoritative TUI-mediated mail submission SHALL be retired.
+
+#### Scenario: Gatewayed runtime executes email only through its gateway
+
+- **WHEN** a `gateway_mode: managed` session runs `email list`, `email send`, or `email reply`
+- **THEN** execution routes through `/v1/email/*` on its live gateway and returns an authoritative receipt or fails closed with `gateway_dead` if the gateway is dead
+- **AND THEN** the runtime never prompts the TUI to execute mailbox instructions as a fallback
+
+#### Scenario: Barebone runtime executes one-off email through the shared mailbox adapter
+
+- **WHEN** a `gateway_mode: bare` (`--no-gateway`) session runs `email list`, `email send`, or `email reply`
+- **THEN** execution runs directly through the shared mailbox adapter under the calling process's own OS permissions and returns an authoritative result without prompting a TUI or requiring a gateway

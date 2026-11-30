@@ -194,12 +194,14 @@ The skill SHALL NOT invent target agents, gateway URLs, mailbox addresses, mailb
 - **AND THEN** it does not silently switch to direct prompt delivery
 
 ### Requirement: Operator messaging distinguishes attributed work requests, direct prompts, and CCCC chat
-`houmao-operator-messaging` (`SKILL-MAIN.md` and `commands/dispatch.md`) SHALL distinguish attributed `agents single ... request` (`agent-requester` default) from verbatim `agents single ... prompt` (`agent-operator`) and separate `houmao-cccc` chat delivery from Houmao prompt and mail packets, plus `service`-mode dispatch behavior.
+
+Operator messaging guidance SHALL distinguish `work submit` (gatewayed targets only), `control prompt` (gatewayed targets via gateway; barebone `--no-gateway` targets via unserialized local immediate control), email, and CCCC chat (gatewayed Actors only). It SHALL report the strongest confirmed admission outcome and treat a dead gateway as a dead agent requiring `relaunch`.
 
 #### Scenario: Operator clarifies or dispatches packets across request, prompt, mail, or CCCC
-- **WHEN** an operator plans or dispatches instructions to managed agents
-- **THEN** `commands/dispatch.md` selects `request` vs `prompt` vs `mail` based on attribution, permission, and target mode (`tui`, `headless`, `service`, `web`)
-- **AND THEN** `houmao-cccc` chat coordination is clearly distinguished from direct Houmao prompt/mail delivery
+
+- **WHEN** an operator chooses an attributed work request, verbatim native prompt, email, or team communication
+- **THEN** the guidance gives the canonical managed operation, identifies the target, `gateway_mode` requirements, and effect, and rejects `work submit`, queues, or CCCC against barebone (`--no-gateway`) or dead-gateway targets
+- **AND** an operator acting through integration-only authority uses its explicit client and cannot present public input as an authenticated peer request
 
 ### Requirement: Operator messaging converts subcommands to a table and tightens command prose
 `houmao-operator-messaging` SHALL convert the `## Subcommands` bullet list in `SKILL-MAIN.md` into a `| Subcommand | Use For | Detail |` table, remove duplication across `## Activation`, `## Help`, and `## Dispatch Model`, and tighten `commands/clarify.md` and `commands/dispatch.md` into concise checklists.

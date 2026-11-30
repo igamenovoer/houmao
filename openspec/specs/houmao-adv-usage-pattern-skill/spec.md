@@ -528,13 +528,14 @@ The skill SHALL keep elemental mailbox, gateway, notifier, relay, and local-clos
 - **THEN** the skill points them to `houmao-agent-loop-pro`
 - **AND THEN** it does not route that request to lite
 ### Requirement: Advanced usage pattern fixes v2 mail contract examples and covers CCCC and work requests
-`houmao-adv-usage-pattern` SHALL use schema v3 lifecycle examples in `commands/notifier-prompt-driven-mail-loop.md` and limit ordinary archive examples to bindings that authorize filing. The skill SHALL retain `houmao-cccc` push, pull, and queue patterns as an explicit coordination option and cover `agents single request` in `pairwise-edge-loop`.
+
+Advanced coordination guidance SHALL use the canonical email messages query and typed lifecycle payloads, preserve binding and archive authority, and describe CCCC push/poll timing independently of the managed chat inbox. Pairwise work requests SHALL use selected-agent `work submit`. Direct Actor operations SHALL be separately identified.
 
 #### Scenario: Notifier mail loop example uses valid schema v3 without include_body
-- **WHEN** an agent copies or adapts the `/v1/mail/{channel}/list|read|reply|archive` curl examples in `notifier-prompt-driven-mail-loop.md`
-- **THEN** every request body uses `"schema_version": 3` and omits the rejected `"include_body"` field
-- **AND THEN** the example directs protected Inbox work to independently authorized owner filing
-- **AND THEN** pairwise and relay patterns distinguish `houmao-cccc` chat/queue coordination and attributed `request` from direct `prompt` and mail turns
+
+- **WHEN** an agent follows an email notifier, peer work, or team-chat example
+- **THEN** the examples use a verified email channel and binding, bounded `GET /v1/email/{channel}/messages`, and authorized explicit lifecycle actions
+- **AND** ordinary team communication uses `agents self chat`, and an attributed task uses `agents single --agent-id ID work submit`
 
 ### Requirement: Advanced usage pattern converts subcommands to a table and extracts shared pattern rules
 `houmao-adv-usage-pattern` SHALL convert the `## Subcommands` bullet list in `SKILL-MAIN.md` into a clean `| Subcommand | Use For | Detail |` table, synchronize `manifest.toml` `commands` and `aliases` across all six `commands/*.md` files, and extract duplicated resend, deduplication, and ledger-table rules across 239-325 line command pages into `references/` per `imsight-agent-skill-handling`.

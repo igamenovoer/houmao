@@ -339,66 +339,6 @@ If the selected profile resolves to a Gemini specialist, the existing headless-o
 - **THEN** the resulting launch uses auth bundle `breakglass`
 - **AND THEN** the resulting launch records `/tmp/debug` as the runtime workdir instead of the profile default
 
-### Requirement: `project agents launch` defaults gateway attach with explicit per-launch overrides
-`houmao-mgr project agents launch` SHALL request launch-time gateway attach by default unless the operator explicitly passes `--no-gateway`.
-
-For that default attached path, the easy launch surface SHALL use an opinionated gateway listener request of loopback host plus system-assigned port rather than requiring persisted specialist gateway config.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-For tmux-backed managed sessions on that default attached path, the easy launch surface SHALL default the launch-time gateway execution mode to same-session foreground auxiliary-window execution.
-
-When an operator passes `--gateway-port <port>`, the easy launch surface SHALL request launch-time gateway attach for that explicit port on the current launch instead of using a system-assigned port.
-
-When an operator passes `--gateway-background`, the easy launch surface SHALL request launch-time gateway attach in detached background execution for that launch instead of the default foreground auxiliary-window execution.
-
-`--no-gateway` and `--gateway-port` SHALL be mutually exclusive on this surface.
-
-`--no-gateway` and `--gateway-background` SHALL be mutually exclusive on this surface.
-
-If launch-time gateway attach succeeds in foreground mode, the launch result SHALL report the resolved gateway host, the bound gateway port, the gateway execution mode, and the authoritative tmux window index for the live gateway surface.
-
-If launch-time gateway attach fails after the managed session has already started, `project agents launch` SHALL keep the session running and SHALL report the attach failure explicitly together with the launched session identity needed for retry.
-
-#### Scenario: Default easy launch attaches a loopback foreground gateway with a system-assigned port
-- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1`
-- **AND WHEN** the addressed specialist launch resolves to a gateway-capable supported backend
-- **THEN** the command requests launch-time gateway attach by default
-- **AND THEN** it requests loopback binding with a system-assigned port for that launch
-- **AND THEN** it requests same-session foreground auxiliary-window execution for that launch
-- **AND THEN** the launch result reports the resolved gateway host, bound gateway port, execution mode, and authoritative tmux window index
-
-#### Scenario: Operator skips launch-time gateway attach explicitly
-- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --no-gateway`
-- **THEN** the command does not request launch-time gateway attach for that launch
-- **AND THEN** the launch result does not claim that a live gateway endpoint was attached automatically
-
-#### Scenario: Operator requests a fixed gateway port for one easy launch
-- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --gateway-port 43123`
-- **THEN** the command requests launch-time gateway attach for that launch
-- **AND THEN** it requests gateway listener port `43123` instead of a system-assigned port
-- **AND THEN** it still requests same-session foreground auxiliary-window execution unless `--gateway-background` is also supplied
-
-#### Scenario: Operator requests background gateway execution for one easy launch
-- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --gateway-background`
-- **THEN** the command requests launch-time gateway attach for that launch
-- **AND THEN** it requests detached background gateway execution instead of the default foreground auxiliary-window execution
-
-#### Scenario: Conflicting gateway launch flags fail clearly
-- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --no-gateway --gateway-background`
-- **THEN** the command fails explicitly before launch
-- **AND THEN** the error states that `--no-gateway` cannot be combined with other gateway-attach overrides
-
-#### Scenario: Gateway auto-attach failure preserves the launched session
-- **WHEN** `houmao-mgr project agents launch` starts the managed session successfully
-- **AND WHEN** launch-time gateway attach fails afterward for that launch
-- **THEN** the managed session remains running
-- **AND THEN** the command reports the gateway attach failure explicitly
-- **AND THEN** the failure surface includes the launched session identity or manifest path needed for later retry or stop
-
 ### Requirement: `project agents list/get/stop` presents runtime state by specialist and wraps existing runtime stop control
 
 `houmao-mgr project agents list` SHALL present launched managed agents as instances, annotated by their originating specialist when that specialist can be resolved.
@@ -1639,3 +1579,41 @@ Project launch SHALL reject any direct or saved display setting when the effecti
 
 - **WHEN** a delegated launch reaches an owner and its resolved mode is incompatible with a configured display setting
 - **THEN** the owner returns a determinate preflight rejection with the mode and display diagnostic
+
+### Requirement: `project agents launch` starts a permanent gateway by default with explicit barebone opt-in
+
+`houmao-mgr project agents launch` SHALL start a permanent gatewayed agent (`gateway_mode: managed`) on loopback with a system-assigned port and same-session foreground tmux execution by default unless `--no-gateway` explicitly requests a barebone agent (`gateway_mode: bare`). Explicit `--gateway-port` and `--gateway-background` overrides SHALL conflict with `--no-gateway`. Gateway startup failure SHALL fail and clean up a gatewayed launch.
+
+#### Scenario: Default easy launch starts a loopback foreground gateway with a system-assigned port
+
+- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1`
+- **AND WHEN** the addressed specialist launch resolves to a gateway-capable supported backend
+- **THEN** the command launches a permanent `gateway_mode: managed` agent with loopback binding, a system-assigned port, and same-session foreground auxiliary-window execution
+- **AND THEN** the launch result reports `gateway_mode: managed`, the resolved gateway host, bound gateway port, execution mode, and authoritative tmux window index
+
+#### Scenario: Operator explicitly requests a barebone agent
+
+- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --no-gateway`
+- **THEN** the command starts no gateway, records immutable `gateway_mode: bare` in the manifest, and reports that barebone agents have no gateway authorization, queues, or CCCC access and cannot attach a gateway later
+
+#### Scenario: Operator requests a fixed gateway port for one easy launch
+
+- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --gateway-port 43123`
+- **THEN** the command launches a `gateway_mode: managed` agent with gateway listener port `43123` instead of a system-assigned port
+- **AND THEN** it uses same-session foreground auxiliary-window execution unless `--gateway-background` is also supplied
+
+#### Scenario: Operator requests background gateway execution for one easy launch
+
+- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --gateway-background`
+- **THEN** the command launches a `gateway_mode: managed` agent with detached background gateway execution instead of the default foreground auxiliary-window execution
+
+#### Scenario: Conflicting gateway launch flags fail clearly
+
+- **WHEN** an operator runs `houmao-mgr project agents launch --specialist researcher --name repo-research-1 --no-gateway --gateway-background`
+- **THEN** the command fails explicitly before launch
+- **AND THEN** the error states that `--no-gateway` cannot be combined with gateway launch options
+
+#### Scenario: Gateway startup failure rolls back a gatewayed launch
+
+- **WHEN** `houmao-mgr project agents launch` starts a `gateway_mode: managed` launch and gateway startup fails before readiness
+- **THEN** the command stops and cleans up the newly started session, exits nonzero with the gateway startup diagnostic, and leaves no detached running session behind

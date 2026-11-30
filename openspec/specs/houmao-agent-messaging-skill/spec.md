@@ -4,6 +4,7 @@
 Define the packaged Houmao-owned system skill that routes communication and control for already-running managed agents.
 ## Requirements
 ### Requirement: Houmao provides a packaged `houmao-agent-messaging` system skill
+
 The system SHALL package a Houmao-owned system skill named `houmao-agent-messaging` as a parent-scoped child of `houmao-shared-routines`.
 
 #### Scenario: Acceptance criteria
@@ -14,34 +15,37 @@ The system SHALL package a Houmao-owned system skill named `houmao-agent-messagi
 That skill SHALL instruct agents to communicate with already-existing Houmao-managed agents through these scoped manager and HTTP surfaces:
 
 - `agents single ... state` or verified `agents self state`
-- `agents single ... request` for attributed work requests
-- scoped `gateway status`, `mail resolve-live`, `prompt`, and `interrupt`
-- scoped `gateway prompt|interrupt|send-keys`
+- `agents single ... work submit` for attributed work requests
+- scoped `gateway status`, `email resolve-live`, `control prompt`, and `control interrupt`
+- scoped `control prompt`, `control interrupt`, and `gateway send-keys`
 - scoped `gateway tui state|history|note-prompt`
 - managed-agent HTTP routes under `/houmao/agents/*`
 
-The child `SKILL-MAIN.md` SHALL route to one local action-specific document for `discover`, `request`, `prompt`, `interrupt`, `gateway-queue`, `send-keys`, `mail`, or `reset-context`. The catalog and skill SHALL expose `mail` as the canonical handoff command and `mail-handoff` as its alias.
+The child `SKILL-MAIN.md` SHALL route to one local action-specific document for `discover`, `request`, `prompt`, `interrupt`, `gateway-queue`, `send-keys`, `mail`, or `reset-context`. The skill SHALL use one email handoff that points to the managed email operation.
 
 That packaged skill SHALL remain the canonical Houmao-owned skill for communication with already-running managed agents whether the caller is another managed agent or an external operator.
 
 That packaged skill SHALL delegate the following operations to their owning routines:
 
-- managed-agent launch, join, stop, relaunch, and cleanup
+- managed-agent launch, stop, relaunch, and cleanup
 - project specialist and project agent authoring and lifecycle commands
 - ordinary mailbox status, reads, writes, and archive
 - filesystem or Stalwart mailbox transport internals
-- gateway attach and detach
+- launch-time gateway posture and gateway-only services (reminders, mail-notifier, web/terminal entry)
 
 #### Scenario: Installed skill points the agent at supported communication surfaces
+
 - **WHEN** an agent opens the installed `houmao-agent-messaging` skill through its parent
 - **THEN** the skill directs the agent to supported work-request, direct prompt, interrupt, gateway, mailbox-discovery, and managed-agent HTTP surfaces
 
 #### Scenario: Installed skill routes to action-specific local guidance
+
 - **WHEN** an agent reads the installed `houmao-agent-messaging` skill
 - **THEN** `SKILL-MAIN.md` directs the agent to the local document for the requested action
 - **AND THEN** `mail` and `mail-handoff` select the same mailbox handoff document
 
 #### Scenario: Installed skill keeps lifecycle and mailbox-operation internals out of scope
+
 - **WHEN** an agent reads the installed `houmao-agent-messaging` skill
 - **THEN** it delegates managed-agent lifecycle, ordinary mailbox work, and mailbox transport internals
 
@@ -183,6 +187,7 @@ The skill SHALL continue treating `houmao-mgr agents gateway send-keys` as the e
 - **AND THEN** it does not describe headless interrupt as unconditional `Escape` delivery
 
 ### Requirement: `houmao-agent-messaging` delegates generic managed-agent inspection to `houmao-agent-inspect`
+
 The packaged `houmao-agent-messaging` skill SHALL treat generic requests to inspect managed-agent liveness, transport detail, mailbox posture, runtime artifacts, logs, or direct tmux backing as outside its primary ownership.
 
 For those generic inspection requests, the packaged skill SHALL direct the caller to `houmao-agent-inspect`.
@@ -192,14 +197,16 @@ For those generic inspection requests, the packaged skill SHALL direct the calle
 - **GIVEN** a case covered by this requirement
 - **THEN** the applicable criteria below hold
 
-The packaged skill MAY continue using `agents state`, `agents gateway status`, `agents mail resolve-live`, and gateway-owned TUI tracker surfaces when that inspection is inseparable from the currently selected messaging workflow, such as prompt-lane discovery, queue-specific validation, or explicit prompt-provenance work.
+For inspection needed during messaging, the packaged skill MAY use scoped `state`, `gateway status`, `email resolve-live`, or gateway-owned TUI observation. These operations can establish readiness, queue state or prompt provenance.
 
 #### Scenario: Generic inspection request routes to the inspect skill
+
 - **WHEN** a caller asks the messaging skill to inspect what one managed agent is doing, which pane backs it, or which logs and artifacts should be examined
 - **THEN** the skill directs the caller to `houmao-agent-inspect`
 - **AND THEN** it does not present generic managed-agent inspection as primary messaging guidance
 
 #### Scenario: Queue-specific tracker inspection stays available inside messaging
+
 - **WHEN** a caller explicitly needs gateway-owned TUI state or history as part of queued prompt, queued interrupt, or prompt-provenance work
 - **THEN** the skill may still direct the caller to the supported gateway TUI tracker surfaces inside the messaging workflow
 - **AND THEN** it does not claim ownership of generic managed-agent inspection outside that messaging-specific context
@@ -272,12 +279,14 @@ The packaged messaging skill SHALL report admission and handoff from the first g
 - **AND THEN** it explains the limits of Web and TUI state or history when no exact read result is available
 
 ### Requirement: Agent messaging rewrites request.md stub and covers DSH, service/web, and CCCC distinctions
-`houmao-agent-messaging` SHALL rewrite the 11-line `commands/request.md` stub with numbered `## Workflow`, fallback, `## Guardrails`, neutral prose, automatic managed-session peer-signer default, and full flags (required `--text`, `--url`, `--passive-url`, `--source-agent-id`, `--unsigned`, `--context-id`, `--generation`, `--presence`, `--ca-bundle`), update `prompt.md` for `dsh`, `service`/`web`, and `agent-operator`, and distinguish `houmao-cccc` chat from prompt/mail.
+
+The packaged messaging guidance SHALL teach `work submit --text TEXT` with the verified managed caller, explicit peer target and chosen trusted endpoint. It SHALL document distinct service, Web and terminal capabilities, required control permissions, and CCCC Actor chat. Integration selectors and credential configuration belong in scoped integration guidance.
 
 #### Scenario: Request subcommand provides full conforming workflow and CCCC boundaries stay clear
+
 - **WHEN** an agent or operator invokes `houmao-agent-messaging->request()` or `prompt()`
 - **THEN** `commands/request.md` follows `imsight-agent-skill-handling` with numbered `## Workflow`, fallback, `## Guardrails`, neutral caller/target prose, required `--text`, and automatic current managed-session peer signing when `--source-agent-id` and `--unsigned` are omitted
-- **AND THEN** `commands/prompt.md` covers `dsh`, `service`/`web` outcomes, and `agent-operator` authority while distinguishing `houmao-cccc` chat from Houmao prompt/mail
+- **AND THEN** `commands/prompt.md` covers `dsh`, `service`/`web` outcomes, and `agent-operator` authority while distinguishing `agents self chat` chat from Houmao prompt/mail
 
 ### Requirement: Agent messaging strips cross-skill boilerplate from SKILL-MAIN.md
 `houmao-agent-messaging/SKILL-MAIN.md` SHALL remove duplicated launcher, Missing-Input, `houmao-cli`, and redundant Supported/Out-of-Scope/Routing lists into a lean ~90-line entrypoint per `imsight-agent-skill-handling`.
@@ -287,12 +296,15 @@ The packaged messaging skill SHALL report admission and handoff from the first g
 - **THEN** duplicated cross-skill boilerplate is absent and `## Subcommands` cleanly links all eight command pages including `request`
 
 ### Requirement: Agent messaging preserves peer posture, channel separation, and admission policies
+
 `houmao-agent-messaging` SHALL preserve `## Actor Frame Gate`, peer-directed messaging in `actor_kind=agent`, strict channel separation (`request` vs `prompt` vs `gateway-queue` vs `send-keys` vs `mail` vs `reset-context`), `--admission-policy` (`ready-only`, `if-no-pending`, `always`), and no silent cross-channel retries.
 
 #### Scenario: Denied or failed work request does not fall back to direct prompt or mail
-- **WHEN** `agents single ... request` fails admission or is refused by target policy
+
+- **WHEN** `agents single ... work submit` fails admission or is refused by target policy
 - **THEN** `houmao-agent-messaging` reports the exact refusal without retrying via `prompt`, `send-keys`, `--unsigned`, or `mail`
 ### Requirement: Messaging Selects a Route by Intent and Reports the Selected Outcome
+
 The packaged `houmao-agent-messaging` skill SHALL tell the agent to recover omitted target selectors from the current user prompt first and from recent chat context second when those values were stated explicitly.
 
 The skill SHALL NOT guess a missing required target or messaging intent that is not explicit in current or recent conversation context.
@@ -304,13 +316,13 @@ The skill SHALL NOT guess a missing required target or messaging intent that is 
 
 The skill SHALL select commands by communication intent:
 
-- use `houmao-mgr agents single ... request` to ask a peer to perform work as an attributed request
-- use scoped `houmao-mgr agents single|self ... prompt` for an explicitly intended synchronous conversational turn through verified native execution authority
-- use scoped `houmao-mgr agents single|self ... interrupt` for the transport-neutral interrupt path with its applicable authority
-- use the supported managed-agent gateway request route or gateway `/v1/requests` with the applicable admission lane for explicitly requested durable queue behavior
-- use scoped `gateway prompt|interrupt` or the applicable signed direct gateway route for explicit gateway controls
+- use `houmao-mgr agents single ... work submit` to ask a peer to perform work as an attributed request
+- use scoped `control prompt` for an explicitly intended synchronous conversational turn through verified native execution authority
+- use scoped `control interrupt` for the transport-neutral interrupt path with its applicable authority
+- use the typed control operation with `--dispatch queued` for explicitly requested durable queue behavior
+- use scoped `control prompt|interrupt` or the applicable signed direct gateway route for explicit gateway controls
 - use scoped `gateway send-keys` for authorized exact raw control input
-- use scoped `mail resolve-live` when the task needs mailbox discovery, current mailbox capability, or the exact live `gateway.base_url` before mailbox handoff
+- use scoped `email resolve-live` when the task needs mailbox discovery, current mailbox capability, or the exact live `gateway.base_url` before mailbox handoff
 - use scoped `state` when the next action needs current runtime posture and `gateway status` when it needs verified gateway status
 
 For outbound agent mail, `commands/mail.md` SHALL use a known or resolved recipient address for the explicit channel and act through the sending agent's verified mailbox binding. It SHALL report the selected transport's outcome with recipient mail rules, placement, notification, and processing left unspecified.
@@ -318,26 +330,30 @@ For outbound agent mail, `commands/mail.md` SHALL use a known or resolved recipi
 The skill SHALL prefer `houmao-mgr agents ...` and managed-agent `/houmao/agents/*` routes over direct gateway listener URLs when those higher-level surfaces already satisfy the current task.
 
 #### Scenario: Ordinary conversation uses the default prompt path
-- **WHEN** an authorized execution owner requests a direct conversational turn with a managed agent and wants to wait for its outcome
-- **THEN** the skill directs the caller to use the scoped `houmao-mgr agents single ... prompt` or verified self equivalent
-- **AND THEN** it preserves the synchronous execution path
+
+- **WHEN** a user explicitly requests a verbatim native turn for an authorized agent
+- **THEN** the skill points to the selected `control prompt --text TEXT` and reports the admitted outcome
 
 #### Scenario: Raw terminal shaping uses send-keys instead of prompt submission
+
 - **WHEN** the user requests slash-command menus, arrow navigation, `Escape`, or partial typing in a live TUI session
 - **THEN** the skill directs an authorized caller to scoped `gateway send-keys`
 - **AND THEN** it identifies this as raw terminal shaping with its own authority
 
 #### Scenario: Queued control uses the gateway request surface
-- **WHEN** the user explicitly wants a durable gateway queue for a direct prompt or interrupt
-- **THEN** the skill uses the authorized request queue route and selects the typed effect for the intended operation
-- **AND THEN** it preserves the queue receipt and distinguishes immediate `gateway prompt` admission from durable queue admission
+
+- **WHEN** the user explicitly requests durable queued prompt or interrupt execution
+- **THEN** the skill selects the same typed control command with `--dispatch queued`
+- **AND** its queue receipt is separate from a native handoff or completed turn
 
 #### Scenario: Mailbox work uses discovery before handoff
+
 - **WHEN** the user asks for mailbox-related work against a managed agent
-- **THEN** the skill directs the agent to use scoped `mail resolve-live` or the equivalent managed-agent discovery route first when current mailbox posture or `gateway.base_url` is needed
+- **THEN** the skill directs the agent to use scoped `email resolve-live` or the equivalent managed-agent discovery route first when current mailbox posture or `gateway.base_url` is needed
 - **AND THEN** it hands ordinary mailbox operations off to the applicable mailbox skill after discovery
 
 #### Scenario: Missing target requires a user question
+
 - **WHEN** the selected messaging action still lacks a required target after checking the current prompt and recent chat context
 - **THEN** the skill tells the agent to ask the user for the missing selector before proceeding
 - **AND THEN** it does not guess the target managed agent
@@ -345,8 +361,8 @@ The skill SHALL prefer `houmao-mgr agents ...` and managed-agent `/houmao/agents
 #### Scenario: Recipient contact is enough for ordinary mail
 
 - **WHEN** a managed agent needs to send ordinary mail to a named peer
-- **THEN** the skill uses the peer's known address or the peer's `mail resolve-live` result for the requested channel
-- **AND THEN** the skill sends through `agents self mail send` using the sender's verified binding without preflighting the recipient gateway's roles
+- **THEN** the skill uses the peer's known address or the peer's `email resolve-live` result for the requested channel
+- **AND THEN** the skill sends through `agents self email send` using the sender's verified binding without preflighting the recipient gateway's roles
 - **AND THEN** it describes online confirmation as provider-confirmed submission and offline confirmation as transport-confirmed deposit
 - **AND THEN** it reports transport confirmation without inferring the backend's placement, agent notification, or processing
 
@@ -365,18 +381,18 @@ The skill SHALL prefer `houmao-mgr agents ...` and managed-agent `/houmao/agents
 
 #### Scenario: Gateway is detached for a normal prompt
 
-- **WHEN** a direct conversational turn is explicitly requested and the target has no live gateway
-- **THEN** the skill uses the scoped managed-agent prompt command through the recorded owner route if authorized and available
-- **AND THEN** it reports unavailability when no authorized owner route can admit the prompt
+- **WHEN** a direct conversational turn is requested against a `gateway_mode: managed` target whose gateway is dead
+- **THEN** the skill reports `gateway_dead` and directs recovery to `relaunch` without falling back to local execution
+- **AND THEN** when targeting an explicitly `--no-gateway` (`gateway_mode: bare`) local agent, the skill uses unserialized immediate `control prompt` and never sends `work submit` or queued dispatch
 
 ### Requirement: Messaging Guidance Distinguishes Typed Requests From Direct Control
 
-The skill's `commands/request.md` SHALL use the typed work-request command through a verified gateway or qualified direct passive path. It SHALL select the path and proof before submission and explain eligibility for default admission. Direct prompts, native slash commands, and interruption SHALL require explicit intent and applicable authority. Observation, raw keys, and admission overrides SHALL retain separate effects.
+The skill's `commands/request.md` SHALL route `work submit` exclusively through a target's live verified gateway (directly or via passive gateway proxy), allowing barebone agents to act as senders while rejecting barebone or dead-gateway targets. Direct prompts, native slash commands, interruption, raw keys, and overrides SHALL keep their distinct intent and authorization.
 
 #### Scenario: Alice Requests That Bob Review a Patch
 
 - **WHEN** Alice has `builtin:agent-requester` or a higher cumulative peer role on Bob and wants to ask Bob to review a patch
-- **THEN** the skill routes the work through `agents single --agent-id <bob-id> request --text <text>` with the stable peer signer
+- **THEN** the skill routes the work through `agents single --agent-id <bob-id> work submit --text <text>` with the stable peer signer
 - **AND THEN** it reports the available request admission or handoff evidence and relies on separately authorized surfaces for any later output
 
 #### Scenario: New Alice Contacts Bob Through the Default Group
@@ -427,13 +443,22 @@ The skill's `commands/request.md` SHALL use the typed work-request command throu
 
 #### Scenario: Carol Sends Wrapped Work to Bob Through the Passive Server
 
-- **WHEN** Bob's gateway is detached and Carol chooses a qualified direct passive work-request path
-- **THEN** the routine uses the typed request command and reports the admission or handoff evidence from the passive server
-- **AND THEN** the routine preserves the distinction among accepted work, confirmed handoff, and eventual task completion
+- **WHEN** Carol (including a `gateway_mode: bare` sender) submits `work submit` for gatewayed Bob through the passive server's gateway proxy
+- **THEN** the routine forwards through Bob's live gateway and preserves the distinction among accepted work, confirmed handoff, and eventual task completion
+- **AND THEN** if Bob's gateway is dead or Bob is barebone, the routine reports the refusal without any detached direct-passive fallback
 
 #### Scenario: Carol Contacts Bob While His Gateway Is Detached
 
-- **WHEN** Carol wants to ask detached Bob to review a patch and chooses mail for the handoff
-- **THEN** the routine uses Carol's own sender binding and Bob's verified mailbox address
-- **AND THEN** it reports the mail transport's outcome without contacting Bob's gateway to check recipient permissions
-- **AND THEN** it explains that Bob's backend applies its configured placement policy while his gateway is detached
+- **WHEN** Carol wants to reach `gateway_mode: managed` Bob while Bob's gateway is dead
+- **THEN** `work submit` and `control prompt` fail closed with `gateway_dead`
+- **AND THEN** if Carol chooses ordinary email instead, the routine sends through Carol's own sender binding to Bob's verified mailbox address while Bob's backend applies its configured placement policy independently of Bob's gateway
+
+### Requirement: Messaging Help Describes How Much Text an Operation Returns
+
+The agent-facing intent matrix SHALL describe preview, full-read and status results, and identify each actual effect on unread state. Instructions SHALL show one minimal command under the verified managed target for each routine task.
+
+#### Scenario: A Peer Reads an Unread Notice and Wants to Reply
+
+- **WHEN** it follows the normal messaging skill
+- **THEN** it lists previews, optionally runs `get-body HANDLE`, and can reply using the same handle and new text
+- **AND** only `mark-read HANDLE` acknowledges its inbox copy, and progress lookups do not send chat

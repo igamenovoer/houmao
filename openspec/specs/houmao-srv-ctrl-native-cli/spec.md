@@ -96,47 +96,54 @@ At minimum, this SHALL apply to status-style inspection and shutdown-style contr
 - **AND THEN** the command does not require the operator to switch back to the old server CLI
 
 ### Requirement: `houmao-mgr agents gateway` exposes gateway lifecycle and gateway-mediated request commands
-`houmao-mgr` SHALL expose `agents gateway` for gateway lifecycle and operations against the live gateway. Ordinary pair-native prompts SHALL be documented through `houmao-mgr agents prompt`.
+
+`houmao-mgr` SHALL expose scoped gateway status, entry links, `send-keys`, `tui`, `reminders`, `mail-notifier`, and `ag-ui` controls for `gateway_mode: managed` agents. Live `gateway attach` and `detach` SHALL be retired with non-executing migration diagnostics pointing to launch-time mode and `relaunch`. Verbatim prompt and interrupt leaves SHALL live under `control prompt` and `control interrupt`.
 
 #### Scenario: Gateway operations are exposed
-- **WHEN** a caller selects the native gateway family
-- **THEN** the family provides `attach`, `detach`, `status`, `prompt`, `interrupt`, `send-keys`, and `mail-notifier status|enable|disable`
+
+- **WHEN** a caller chooses the scoped gateway family
+- **THEN** the family provides `status`, `web-entry`, `terminal-entry`, raw `send-keys`, `tui`, `reminders`, and `mail-notifier` controls, omits live `attach` and `detach`, and routes prompt and interrupt intent to `control`
 
 #### Scenario: Gateway prompt and interrupt select live routes
-- **WHEN** a caller uses `agents gateway prompt` or `interrupt`
-- **THEN** `prompt` uses direct live gateway prompt control instead of a transport-neutral or queued request
-- **AND THEN** `interrupt` uses live gateway-mediated interruption
-- **AND THEN** the documentation describes the direct prompt route and its named admission policies
+
+- **WHEN** a caller selects `control prompt` or `control interrupt`
+- **THEN** for a `gateway_mode: managed` agent the manager dispatches exclusively through the live gateway under its authorization (failing closed with `gateway_dead` if dead)
+- **AND THEN** for an explicitly `gateway_mode: bare` agent only same-host unserialized immediate local control is available, with queued dispatch rejected explicitly
 
 #### Scenario: Gateway keys and notifier select dedicated controls
-- **WHEN** a caller uses `agents gateway send-keys` or `mail-notifier`
-- **THEN** `send-keys` uses live raw control input without queueing, prompt-readiness gating, or busy gating
+
+- **WHEN** a caller uses `agents single ... gateway send-keys` or `mail-notifier`
+- **THEN** `send-keys` uses live raw control input on a gatewayed agent without queueing, prompt-readiness gating, or busy gating
 - **AND THEN** `mail-notifier` uses the live gateway notifier control instead of foreground managed-agent mail
+- **AND THEN** both fail explicitly on a barebone (`--no-gateway`) agent or a dead gateway
 
 #### Scenario: Operator attaches a gateway through the native `agents gateway` tree
-- **WHEN** an operator runs `houmao-mgr agents gateway attach --agent-id abc123`
-- **THEN** `houmao-mgr` resolves that managed agent through the supported authority for that target
-- **AND THEN** the command attaches or reuses the live gateway for that managed agent
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway attach` or `gateway detach`
+- **THEN** `houmao-mgr` exits nonzero with a non-executing diagnostic explaining that gateway attachment is permanent at launch (gatewayed by default, `--no-gateway` for barebone) and directing recovery of a dead gateway to `relaunch`
 
 #### Scenario: Operator submits a gateway-controlled prompt through the native `agents gateway` tree
-- **WHEN** an operator runs `houmao-mgr agents gateway prompt --agent-id abc123 --prompt "..."`
-- **THEN** `houmao-mgr` delivers that request through the managed agent's live gateway direct prompt-control path
-- **AND THEN** the command does not require the operator to discover or address the gateway listener endpoint directly
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text TEXT`
+- **THEN** the selected gatewayed agent's authorized control route admits the operation with its declared dispatch policy and the manager verifies the endpoint internally
 
 #### Scenario: Operator submits raw control input through the native `agents gateway` tree
-- **WHEN** an operator runs `houmao-mgr agents gateway send-keys --agent-id abc123 --sequence "/model<[Enter]>"`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway send-keys --sequence "/model<[Enter]>"`
 - **THEN** `houmao-mgr` delivers that request through the managed agent's dedicated live gateway raw control-input path
 - **AND THEN** the command does not reinterpret that raw control input as a queued semantic prompt request
 
 #### Scenario: Operator enables mail notifier through the native `agents gateway` tree
-- **WHEN** an operator runs `houmao-mgr agents gateway mail-notifier enable --agent-id abc123 --interval-seconds 60`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60`
 - **THEN** `houmao-mgr` delivers that request through the managed agent's live gateway mail-notifier control path
 - **AND THEN** the command does not require the operator to discover or address the gateway listener endpoint directly
 
 #### Scenario: Ordinary prompt guidance points operators to the transport-neutral path by default
-- **WHEN** repo-owned help text or docs explain how to submit an ordinary prompt through the native pair CLI
-- **THEN** they present `houmao-mgr agents prompt ...` as the default documented path
-- **AND THEN** they present `houmao-mgr agents gateway prompt ...` as the explicit gateway-managed alternative rather than the default
+
+- **WHEN** an agent asks which surface submits a verbatim native turn
+- **THEN** the documented command is `control prompt` with the explicit target and supported dispatch policy
+- **AND** a wrapped work request remains under `work submit`
 
 ### Requirement: `houmao-mgr agents gateway reminders` exposes a native reminder command family
 `houmao-mgr agents gateway reminders` SHALL expose `list`, `get`, `create`, `set`, and `remove` through managed-agent resolution and live gateway authority. `create` SHALL accept one definition per invocation. `set` SHALL target one existing reminder by `--reminder-id`.
@@ -303,22 +310,6 @@ Explicit pair authority for `agents gateway send-keys` and `agents single ... ga
 - **THEN** `houmao-mgr` reads notifier status through the passive server's managed-agent gateway proxy route
 - **AND THEN** the command does not require the operator to contact the gateway listener endpoint directly
 
-### Requirement: `houmao-mgr agents gateway attach` and `detach` preserve same-host passive-server support
-When an operator targets a passive server for `houmao-mgr agents gateway attach` or `houmao-mgr agents gateway detach`, the CLI SHALL prefer local registry/controller authority for those operations instead of blindly calling the passive server's HTTP attach/detach routes.
-
-If the target cannot be resolved to a local registry-backed authority on the current host, the CLI SHALL fail explicitly that passive-server gateway attach/detach is not available through remote pair HTTP control.
-
-#### Scenario: Gateway attach succeeds through local authority while targeting a passive server
-- **WHEN** an operator runs `houmao-mgr agents gateway attach --agent-id abc123 --port 9891`
-- **AND WHEN** `abc123` can be resolved to a local registry/controller authority on the current host
-- **THEN** `houmao-mgr` attaches or reuses the live gateway through that local authority
-- **AND THEN** the command does not fail with the passive server's HTTP 501 guidance
-
-#### Scenario: Gateway detach fails clearly when only remote passive authority is available
-- **WHEN** an operator runs `houmao-mgr agents gateway detach --agent-id abc123 --port 9891`
-- **AND WHEN** `abc123` cannot be resolved to a local registry/controller authority on the current host
-- **THEN** `houmao-mgr` fails explicitly that passive-server gateway detach requires local authority on the owning host
-
 ### Requirement: `houmao-mgr agents turn events` renders canonical headless events with a detail selector
 `houmao-mgr agents turn events` SHALL replay canonical semantic events and honor root print style. It SHALL support `--detail concise|detail` with `concise` as the default.
 
@@ -368,86 +359,6 @@ Those commands SHALL not reinterpret raw provider artifacts as canonical semanti
 - **AND THEN** it does not substitute canonical semantic JSON or rendered live-pane text for that raw artifact
 - **AND THEN** the command does not falsely claim that remote passive-server HTTP detach succeeded
 
-### Requirement: `houmao-mgr agents mail` exposes pair-native mailbox follow-up commands
-`houmao-mgr` SHALL expose managed-agent mailbox discovery and follow-up under `agents single ... mail` and `agents self mail`. It SHALL resolve mailbox execution from the selected managed-agent authority.
-
-#### Scenario: Scoped mail exposes discovery and lifecycle operations
-- **WHEN** a caller selects `agents single ... mail` or `agents self mail`
-- **THEN** the scope exposes `resolve-live`, `status`, `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`
-- **AND THEN** `resolve-live` returns machine-readable mailbox binding and live gateway discovery data
-
-#### Scenario: Scoped selection follows the chosen identity
-- **WHEN** a caller runs a scoped mail command
-- **THEN** `agents single` requires `--agent-id` or `--agent-name` before `mail` and preserves that explicit target inside another managed session
-- **AND THEN** `agents self` uses the verified current runtime, including its owning tmux session or a supported runtime-owned locator and native authority
-- **AND THEN** self targeting fails when managed authority cannot be verified
-
-#### Scenario: The CLI selects mailbox authority for the resolved agent
-- **WHEN** a command has resolved the managed agent
-- **THEN** pair-managed targets use pair-owned mail authority
-- **AND THEN** local targets use verified manager-owned or gateway-backed execution when available
-- **AND THEN** verified local execution does not require prompting the agent to interpret mailbox instructions
-- **AND THEN** the caller does not have to discover or call a gateway endpoint
-
-#### Scenario: TUI fallback preserves uncertainty
-- **WHEN** a local live-TUI target lacks verified direct or gateway authority for an ordinary mailbox action such as `list`, `send`, `reply`, or `archive`
-- **THEN** the CLI may use TUI-mediated submission but reports an non-authoritative submission result instead of claiming mailbox success
-- **AND THEN** operator-origin `post` fails explicitly without verified manager-owned, pair-owned, or gateway-backed mail authority and never uses TUI submission
-
-#### Scenario: Mailbox mutations and notifier controls require a channel
-- **WHEN** a caller runs a mail lifecycle operation or notifier control
-- **THEN** the command requires `--channel offline|online` and rejects missing input without inferring it from canonical mail precedence
-- **AND THEN** only summary `mail status` and `resolve-live` return both channels without a selection
-
-#### Scenario: Same-session resolve-live succeeds without explicit selectors
-- **WHEN** an operator or projected skill runs `houmao-mgr agents self mail resolve-live` inside the owning managed tmux session
-- **AND WHEN** that tmux session publishes valid manifest-first discovery metadata
-- **THEN** `houmao-mgr` resolves the current managed agent through that tmux-local discovery contract
-- **AND THEN** the command returns the current mailbox binding and any live gateway discovery data without requiring `--agent-id` or `--agent-name`
-
-#### Scenario: Explicit selector wins over same-session discovery
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail status` from inside a different managed tmux session
-- **THEN** `houmao-mgr` targets the explicitly selected managed agent
-- **AND THEN** the command does not silently replace that explicit target with the caller's current session
-
-#### Scenario: Outside-tmux mail discovery fails without explicit selectors
-- **WHEN** an operator runs `houmao-mgr agents self mail resolve-live` outside tmux
-- **AND WHEN** the caller has no verified managed runtime authority
-- **THEN** the command fails explicitly
-- **AND THEN** it does not guess a managed-agent target from cwd, gateway listener bindings, or ambient shell state
-
-#### Scenario: Local mail list uses manager-owned direct mailbox execution
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail list --channel offline`
-- **AND WHEN** `alice` resolves to local managed-agent authority on the current host
-- **THEN** `houmao-mgr` performs mailbox follow-up through manager-owned local mail authority
-- **AND THEN** the command does not require prompting the target agent to interpret mailbox instructions for that ordinary mailbox list
-
-#### Scenario: Local live-TUI send without verified direct authority returns submission-only fallback
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail send --channel offline --to bob@houmao.localhost --subject "..." --body-content "..."`
-- **AND WHEN** `alice` resolves to a local live-TUI managed-agent target
-- **AND WHEN** verified manager-owned or gateway-backed mail execution is unavailable for that action
-- **THEN** `houmao-mgr` returns a non-authoritative submission result for that mailbox request
-- **AND THEN** the command does not claim verified mailbox success solely from TUI transcript recovery
-
-#### Scenario: Local live-TUI post without verified authority fails explicitly
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail post --channel offline --subject "..." --body-content "..."`
-- **AND WHEN** `alice` resolves to a local live-TUI managed-agent target
-- **AND WHEN** verified manager-owned or gateway-backed mail execution is unavailable for that action
-- **THEN** the command fails explicitly instead of returning a submission-only mailbox result
-- **AND THEN** it does not ask the target agent to impersonate `HOUMAO-operator@houmao.localhost`
-
-#### Scenario: Pair-managed target still uses pair-owned mail authority
-- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 mail post --channel offline --subject "..." --body-content "..."`
-- **AND WHEN** `abc123` resolves through pair authority
-- **THEN** `houmao-mgr` dispatches that mailbox action through the supported pair-owned mail authority
-- **AND THEN** the operator does not need to discover or address the pair-owned gateway endpoint directly
-
-#### Scenario: A Detached Hermes Tool Resolves and Uses Its Own Mailbox
-
-- **WHEN** an authorized tool of a current managed Hermes TUI or service runs `agents self mail resolve-live` outside tmux
-- **THEN** the command reports the current agent's mailbox binding and available gateway discovery data without explicit selectors
-- **AND THEN** its supported follow-up operations use the selected binding and the established self authorization
-
 ### Requirement: `houmao-mgr agents mailbox` exposes local late mailbox registration commands
 The maintained `agents single` and `agents self` scopes SHALL expose `mailbox offline status|join|leave` for an existing locally controlled body. Join SHALL select a configured local registry or explicit authorized remote registry connection. The command SHALL not require body relaunch, grant remote lifecycle authority, or provide force/stash address takeover. Explicit leave SHALL preserve the online binding.
 
@@ -466,62 +377,59 @@ The maintained `agents single` and `agents self` scopes SHALL expose `mailbox of
 - **AND THEN** it does not require a raw module entrypoint or body restart
 
 ### Requirement: `houmao-mgr` renders expected mailbox-related operator failures without Python tracebacks
+
 Expected operator-facing mailbox-management and gateway notifier failures SHALL produce explicit CLI errors and a non-zero exit without a Python traceback.
 
 #### Scenario: Mailbox error formatting covers every named command
+
 - **WHEN** an expected Click usage, manifest/runtime readiness, or gateway readiness failure reaches the root wrapper
-- **THEN** offline `join`, `leave`, and `status` under `agents single ... mailbox offline`, scoped `agents self mail`, and selected-agent `gateway mail-notifier status|enable|disable` all retain non-zero exit behavior
+- **THEN** offline `join`, `leave`, and `status` under `agents single ... mailbox offline`, scoped `agents self email`, and selected-agent `gateway mail-notifier status|enable|disable` all retain non-zero exit behavior
 - **AND THEN** the CLI surfaces the explicit failure reason without claiming success
 
 #### Scenario: Joined mailbox registration failure renders as a clean CLI error
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mailbox offline join --mailbox-root /tmp/shared-mail`
 - **AND WHEN** the command fails with an expected operator-facing mailbox-registration error
 - **THEN** `houmao-mgr` exits non-zero
 - **AND THEN** stderr reports the failure as clean CLI error text without a Python traceback
 
 #### Scenario: Gateway mail-notifier enable failure renders as a clean CLI error
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-name alice gateway mail-notifier enable --channel offline --interval-seconds 60`
 - **AND WHEN** the command fails with an expected operator-facing gateway notifier readiness error
 - **THEN** `houmao-mgr` exits non-zero
 - **AND THEN** stderr reports the failure as clean CLI error text without a Python traceback
 
 ### Requirement: `houmao-mgr agents turn` exposes managed headless turn commands
-`houmao-mgr` SHALL expose a native `agents turn ...` command family for managed headless turn submission and inspection.
 
-At minimum, that family SHALL include:
-
-- `submit`
-- `status`
-- `events`
-- `stdout`
-- `stderr`
-
-Those commands SHALL use the managed headless turn routes exposed by the supported pair authority.
+The scoped `turn` family SHALL provide headless turn status, events, stdout and stderr. Headless submission SHALL use `control prompt`, whose receipt supplies the qualified turn reference. Saved turn artifacts SHALL remain accessible under existing generation and authority rules.
 
 #### Scenario: Operator submits a managed headless turn through the native `agents turn` tree
-- **WHEN** an operator runs `houmao-mgr agents turn submit <agent-ref> --prompt "..." `
-- **THEN** `houmao-mgr` submits that prompt through the managed headless turn authority
-- **AND THEN** the command returns the accepted turn identity needed for later inspection
+
+- **WHEN** an operator submits a supported prompt to a headless target
+- **THEN** the control receipt provides the applicable native turn reference for subsequent `turn status`, `events`, `stdout` or `stderr`
 
 #### Scenario: TUI-backed agent rejects native headless turn submission
-- **WHEN** an operator runs `houmao-mgr agents turn submit <agent-ref> --prompt "..." `
-- **AND WHEN** the addressed managed agent is TUI-backed
-- **THEN** the command fails explicitly
-- **AND THEN** it does not pretend that the TUI-backed agent supports the headless turn contract
+
+- **WHEN** a TUI target lacks persisted headless turn artifacts or a requested headless execution override
+- **THEN** the operation reports an unsupported capability while qualified native prompt submission remains available
 
 ### Requirement: Server-backed managed-agent commands accept passive server pair authorities
+
 `houmao-mgr` server-backed managed-agent command paths SHALL accept `houmao-passive-server` as a supported pair authority and SHALL resolve their managed client through the pair-authority factory.
 
-This SHALL cover the `agents`, `agents mail`, and `agents turn` families whenever those commands are operating through an explicit pair authority instead of a resumed local controller.
+This SHALL cover the scoped `agents` commands, including email and retained turn inspection whenever those commands are operating through an explicit pair authority instead of a resumed local controller.
 
 #### Scenario: Managed-agent summary inspection works through a passive server
+
 - **WHEN** an operator runs `houmao-mgr agents state --agent-id abc123 --port 9891`
 - **AND WHEN** the addressed pair authority identifies `houmao-passive-server`
 - **THEN** `houmao-mgr` returns the managed-agent summary view for `abc123`
 - **AND THEN** the command does not fail only because the selected pair authority is passive
 
 #### Scenario: Headless turn submission works through a passive server
-- **WHEN** an operator runs `houmao-mgr agents turn submit --agent-id abc123 --port 9891 --prompt "..." `
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "..." `
 - **AND WHEN** the addressed pair authority identifies `houmao-passive-server`
 - **THEN** `houmao-mgr` submits the turn through the passive server
 - **AND THEN** the command returns the accepted turn identity needed for later inspection
@@ -796,52 +704,6 @@ Selected-agent commands SHALL use one explicit agent ID or friendly name. Local 
 - **THEN** `houmao-mgr` fails explicitly
 - **AND THEN** the error states that exactly one of `--agent-id` or `--agent-name` is required
 
-### Requirement: `houmao-mgr agents gateway attach` defaults tmux-backed managed sessions to foreground tmux-window mode with explicit background opt-out
-`houmao-mgr agents gateway attach` SHALL default tmux-backed sessions to same-session foreground gateway execution and accept `--background` for detached execution.
-
-#### Scenario: Foreground attachment follows the managed session topology
-- **WHEN** a caller attaches without `--background`
-- **THEN** a runtime-owned tmux-backed session attaches or reuses a gateway in a same-session foreground window
-- **AND THEN** a pair-managed `houmao_server_rest` session uses its standard same-session auxiliary-window topology
-
-#### Scenario: Background mode uses a detached process
-- **WHEN** a caller requests `--background` for a tmux-backed managed session
-- **THEN** the CLI attaches or reuses a gateway in detached background execution
-
-#### Scenario: Foreground mode publishes the gateway window
-- **WHEN** foreground tmux-window mode is active
-- **THEN** `attach` and `status` report the execution mode and authoritative live gateway window index
-- **AND THEN** the agent remains on window `0` and the gateway uses index `>=1`
-
-#### Scenario: Default gateway attach uses foreground mode for a runtime-owned tmux-backed session
-- **WHEN** an operator runs `houmao-mgr agents gateway attach --agent-id <id>`
-- **AND WHEN** the addressed managed session is a runtime-owned tmux-backed session
-- **THEN** `houmao-mgr` attaches or reuses the gateway in same-session foreground tmux-window mode
-- **AND THEN** the command reports the actual tmux window index for the live gateway surface
-
-#### Scenario: Default gateway attach preserves the pair-managed same-session topology
-- **WHEN** an operator runs `houmao-mgr agents gateway attach --agent-id <id>`
-- **AND WHEN** the addressed managed session is a pair-managed `houmao_server_rest` session
-- **THEN** `houmao-mgr` attaches or reuses the gateway in same-session foreground tmux-window mode
-- **AND THEN** the command reports the actual tmux window index for the live gateway surface
-
-#### Scenario: Operator requests background gateway attach
-- **WHEN** an operator runs `houmao-mgr agents gateway attach --background --agent-id <id>`
-- **AND WHEN** the addressed managed session is tmux-backed and gateway-capable
-- **THEN** `houmao-mgr` attaches or reuses the gateway in detached background execution
-- **AND THEN** the attach result does not claim a foreground tmux gateway window for that attach
-
-#### Scenario: Operator inspects foreground gateway status through the native CLI
-- **WHEN** an operator runs `houmao-mgr agents gateway status --agent-id <id>`
-- **AND WHEN** the addressed gateway is running in foreground tmux-window mode
-- **THEN** the command reports `execution_mode=tmux_auxiliary_window`
-- **AND THEN** the command reports the authoritative tmux window index for the live gateway surface
-
-#### Scenario: Foreground attach preserves the agent surface contract
-- **WHEN** a tmux-backed managed session runs with foreground gateway execution active
-- **THEN** the gateway attaches in a tmux window whose index is `>=1`
-- **AND THEN** tmux window `0` remains the managed agent surface
-
 ### Requirement: `houmao-mgr admin cleanup` exposes grouped local cleanup commands
 `houmao-mgr admin cleanup` SHALL provide local maintenance over Houmao-owned state. Its documented tree SHALL include `registry` and `runtime sessions|builds|logs|mailbox-credentials`.
 
@@ -900,16 +762,19 @@ When the operator does not pass an explicit cleanup target and runs the command 
 - **AND THEN** the operator does not need to spell the target session again just to clean its local artifacts
 
 ### Requirement: `houmao-mgr mailbox messages` reports structural mailbox message inspection
+
 `houmao-mgr mailbox messages list` and `get` SHALL inspect the structure of one filesystem mailbox root and one selected address. Participant-local follow-up state SHALL use a supported scope.
 
 #### Scenario: Structural inspection reports canonical and projection metadata
+
 - **WHEN** a caller inspects messages for the selected address
 - **THEN** the command may show message and thread identity, projection folder and path, canonical path, sender and recipient metadata, body, headers, and attachments
 - **AND THEN** its output omits mutable participant-local fields such as `read`, `starred`, `archived`, and `deleted`
 
 #### Scenario: Read state uses an actor-scoped command
+
 - **WHEN** a caller needs participant-local read or unread state
-- **THEN** the supported surface is actor-scoped mail, such as `houmao-mgr agents self mail ...`, or a future explicitly address-scoped state surface
+- **THEN** the supported surface is actor-scoped mail, such as `houmao-mgr agents self email ...`, or a future explicitly address-scoped state surface
 
 #### Scenario: Root mailbox message list omits participant-local view-state flags
 
@@ -1010,19 +875,23 @@ Gateway commands under `agents single` SHALL accept exactly one group-level agen
 - **AND THEN** the command does not fabricate a delivered TUI-style `Escape` interrupt for headless state
 
 ### Requirement: Native managed-agent local resume failures render as clean CLI errors
+
 Native `houmao-mgr agents` commands SHALL report expected local realm-controller resume or recovery failures as explicit CLI errors without Python tracebacks.
 
 #### Scenario: Local resume failures use clean CLI errors
+
 - **WHEN** registry-first discovery resolves a local target for `stop`, `prompt`, `interrupt`, or `relaunch` and controller resume or recovery fails with an expected runtime-domain error
 - **THEN** the CLI prints a clean error
 - **AND THEN** commands without a degraded-recovery contract also report stale or unusable tmux authority as a clean error
 
 #### Scenario: Lifecycle commands attempt broken-authority recovery first
+
 - **WHEN** `stop` or `relaunch` encounters degraded-active or stale-active authority
 - **THEN** the CLI attempts the supported recovery path before reporting a contextual CLI error
 - **AND THEN** a `stop` failure includes known target context and exact supported follow-up commands when available
 
 #### Scenario: Degraded active local stop succeeds without traceback
+
 - **WHEN** an operator runs `houmao-mgr agents stop --agent-name alice`
 - **AND WHEN** registry-first local discovery resolves managed agent `alice`
 - **AND WHEN** local tmux inspection shows that the tmux session still exists but the contractual primary surface is missing
@@ -1030,6 +899,7 @@ Native `houmao-mgr agents` commands SHALL report expected local realm-controller
 - **AND THEN** the stop result is rendered without a Python traceback
 
 #### Scenario: Stale active local stop succeeds without traceback
+
 - **WHEN** an operator runs `houmao-mgr agents stop --agent-name alice`
 - **AND WHEN** registry-first local discovery resolves managed agent `alice`
 - **AND WHEN** local tmux inspection shows that the recorded tmux session no longer exists
@@ -1037,6 +907,7 @@ Native `houmao-mgr agents` commands SHALL report expected local realm-controller
 - **AND THEN** the stop result is rendered without a Python traceback
 
 #### Scenario: Local stop recovery failure includes guidance instead of traceback
+
 - **WHEN** an operator runs `houmao-mgr agents stop --agent-id agent-123`
 - **AND WHEN** registry-first local discovery resolves that managed agent
 - **AND WHEN** local stop recovery fails with an expected realm-controller runtime-domain error
@@ -1046,7 +917,8 @@ Native `houmao-mgr agents` commands SHALL report expected local realm-controller
 - **AND THEN** stderr does not include a Python traceback
 
 #### Scenario: Local prompt target runtime failure still renders as CLI error text
-- **WHEN** an operator runs `houmao-mgr agents prompt --agent-id agent-123 --prompt "hello"`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id agent-123 control prompt --text "hello"`
 - **AND WHEN** registry-first local discovery resolves that managed agent
 - **AND WHEN** local controller resume fails with an expected realm-controller runtime-domain error
 - **THEN** `houmao-mgr` exits non-zero
@@ -1054,40 +926,48 @@ Native `houmao-mgr agents` commands SHALL report expected local realm-controller
 - **AND THEN** stderr does not include a Python traceback
 
 ### Requirement: `houmao-mgr` headless prompt commands expose request-scoped execution override flags
-`agents turn submit`, `agents gateway prompt`, and `agents prompt` SHALL accept headless request overrides `--model <name>` and `--reasoning-level <non-negative integer>`. Overrides SHALL apply to the current request.
+
+The scoped `control prompt` command SHALL accept `--model` and `--reasoning-level` for qualified headless targets. It SHALL apply overrides to the selected turn and dispatch policy only, and reject unsupported target effects.
 
 #### Scenario: Override requests preserve inherited fields
+
 - **WHEN** a caller provides either execution override
 - **THEN** the CLI constructs `execution.model` with only supplied subfields so launch-resolved defaults can supply the remainder
-- **AND THEN** `turn submit` uses the managed headless route, `gateway prompt` uses direct gateway prompt control, and plain `prompt` uses the transport-neutral route
+- **AND THEN** the one scoped `control prompt` operation returns the available turn reference for either supported dispatch policy
 
 #### Scenario: Execution flags fail when unsupported
-- **WHEN** a caller supplies execution flags to `gateway prompt` or `prompt`
+
+- **WHEN** a caller supplies execution overrides to `control prompt`
 - **THEN** the CLI resolves the target before dispatch and rejects the flags on TUI-backed targets with a clear error
 
 #### Scenario: Reasoning level validation permits backend-specific ranges
+
 - **WHEN** a caller supplies `--reasoning-level`
 - **THEN** the CLI rejects a negative value and does not impose a portable `1..10` upper bound
 
 #### Scenario: Managed headless turn submit accepts both execution flags
-- **WHEN** an operator runs `houmao-mgr agents turn submit --agent-id abc123 --prompt "review this" --model gpt-5.4-mini --reasoning-level 3`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "review this" --model gpt-5.4-mini --reasoning-level 3`
 - **THEN** `houmao-mgr` submits the managed headless turn successfully
 - **AND THEN** the request includes `execution.model.name = "gpt-5.4-mini"` and `execution.model.reasoning.level = 3`
 
 #### Scenario: Transport-neutral prompt forwards partial execution override for a headless target
-- **WHEN** an operator runs `houmao-mgr agents prompt --agent-id abc123 --prompt "review this" --reasoning-level 12`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "review this" --reasoning-level 12`
 - **AND WHEN** the resolved managed agent is headless
-- **THEN** `houmao-mgr` submits that prompt through the supported transport-neutral managed-agent path
+- **THEN** `houmao-mgr` submits that prompt through the selected target’s control prompt operation
 - **AND THEN** the request includes only the partial execution override for reasoning level `12`
 
 #### Scenario: Gateway prompt rejects execution override for a TUI target
-- **WHEN** an operator runs `houmao-mgr agents gateway prompt --agent-id abc123 --prompt "review this" --model gpt-5.4-mini`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "review this" --model gpt-5.4-mini`
 - **AND WHEN** the resolved managed agent is TUI-backed
 - **THEN** `houmao-mgr` fails that command clearly
 - **AND THEN** it does not silently send a TUI gateway prompt while dropping the requested model override
 
 #### Scenario: Negative reasoning-level flag is rejected clearly
-- **WHEN** an operator runs `houmao-mgr agents prompt --agent-id abc123 --prompt "review this" --reasoning-level -1`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "review this" --reasoning-level -1`
 - **THEN** `houmao-mgr` rejects that input clearly
 - **AND THEN** the CLI does not construct or send an invalid request payload
 
@@ -1114,105 +994,127 @@ Native `houmao-mgr agents` commands SHALL report expected local realm-controller
 - **AND THEN** it does not bypass the configured print style with ad hoc printing for structured payloads
 
 ### Requirement: `houmao-mgr agents mail post` defaults to operator mailbox replies
-`agents single ... mail post` SHALL accept and default `--reply-policy` to `operator_mailbox`. It SHALL also accept `none` and document `operator_mailbox` as the default.
+
+`agents single ... email post` SHALL accept and default `--reply-policy` to `operator_mailbox`. It SHALL also accept `none` and document `operator_mailbox` as the default.
 
 #### Scenario: Reply policy controls operator-origin message handling
+
 - **WHEN** an operator posts a message
 - **THEN** the default or explicit `operator_mailbox` permits later replies to `HOUMAO-operator@houmao.localhost`
 - **AND THEN** explicit `none` creates a no-reply message and replies against that message fail explicitly
 
 #### Scenario: Omitted CLI reply policy creates a reply-enabled operator-origin post
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail post --channel offline --subject "..." --body-content "..."` without `--reply-policy`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice email post --channel offline --subject "..." --body-content "..."` without `--reply-policy`
 - **THEN** `houmao-mgr` dispatches the post with reply policy `operator_mailbox`
 - **AND THEN** the resulting operator-origin message accepts replies to `HOUMAO-operator@houmao.localhost`
 
 #### Scenario: Explicit CLI no-reply policy remains supported
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail post --channel offline --subject "..." --body-content "..." --reply-policy none`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice email post --channel offline --subject "..." --body-content "..." --reply-policy none`
 - **THEN** `houmao-mgr` dispatches the post with reply policy `none`
 - **AND THEN** a later reply against that operator-origin message is rejected explicitly
 
 #### Scenario: CLI help reflects the new default
-- **WHEN** an operator reads help for `houmao-mgr agents single ... mail post`
+
+- **WHEN** an operator reads help for `houmao-mgr agents single ... email post`
 - **THEN** the `--reply-policy` option reports `operator_mailbox` as the default
 - **AND THEN** it still lists `none` as the no-reply opt-out value
 
 ### Requirement: `houmao-mgr agents mail` exposes mailbox lifecycle commands
-Scoped `agents single` and `agents self` mail commands SHALL provide lifecycle controls for the selected mailbox. Result reporting SHALL distinguish verified execution from non-authoritative fallback submission.
+
+Scoped `agents single` and `agents self` email commands SHALL provide lifecycle controls for the selected mailbox. Every confirmed execution SHALL be authoritative (`gateway_backed` for `gateway_mode: managed`; `manager_direct` exclusively for `gateway_mode: bare`), with zero `tui_submission` fallback.
 
 #### Scenario: Scoped mail exposes its lifecycle operations
-- **WHEN** an operator opens the mail family
+
+- **WHEN** an operator opens the email family
 - **THEN** it includes `resolve-live`, `status`, `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`
 - **AND THEN** `list` accepts a mailbox box and defaults to the inbox
 
 #### Scenario: Reading and replying record only the applicable changes
+
 - **WHEN** a caller retrieves or replies to one message
 - **THEN** `peek` retrieves it without marking it read, while `read` retrieves it and marks it read
 - **AND THEN** a successful `reply` marks the replied message answered
 
 #### Scenario: Lifecycle commands update selected messages
+
 - **WHEN** a caller changes message state
 - **THEN** `mark` explicitly sets supported fields such as `read` and `answered`, `move` transfers selected messages among supported mailbox boxes, and `archive` is the shortcut for marking selected processed mail archived
 
 #### Scenario: Lifecycle and notifier requests use an explicit channel
-- **WHEN** a caller runs a mail lifecycle operation or notifier control
+
+- **WHEN** a caller runs an email lifecycle operation or notifier control
 - **THEN** the command requires `--channel offline|online` and rejects omission without inferring from canonical mail precedence
-- **AND THEN** only summary `mail status` and `resolve-live` return both channels without selection
+- **AND THEN** only summary `email status` and `resolve-live` return both channels without selection
 
 #### Scenario: Operator archives selected mail from the CLI
-- **WHEN** an operator runs `houmao-mgr agents single ... mail archive --channel offline` with one or more message refs
+
+- **WHEN** an operator runs `houmao-mgr agents single ... email archive --channel offline` with one or more message refs
 - **THEN** the command resolves the target mailbox binding through the supported managed-agent selector contract
-- **AND THEN** it archives the selected messages through the live gateway or manager-owned fallback surface
+- **AND THEN** it archives the selected messages through the live gateway (for `gateway_mode: managed`) or shared local adapter (exclusively for `gateway_mode: bare`)
 
 #### Scenario: CLI peek does not mark a message read
-- **WHEN** an operator runs `houmao-mgr agents single ... mail peek --channel offline --message-ref <ref>`
+
+- **WHEN** an operator runs `houmao-mgr agents single ... email peek --channel offline --message-ref <ref>`
 - **THEN** the command returns the selected message content
 - **AND THEN** the selected message is not marked read merely because of that peek operation
 
 #### Scenario: CLI read marks a message read
-- **WHEN** an operator runs `houmao-mgr agents single ... mail read --channel offline --message-ref <ref>`
+
+- **WHEN** an operator runs `houmao-mgr agents single ... email read --channel offline --message-ref <ref>`
 - **THEN** the command returns the selected message content
 - **AND THEN** the selected message is marked read for the target mailbox principal
 
 ### Requirement: Native gateway mail-notifier CLI configures notification mode
+
 Scoped `gateway mail-notifier enable` SHALL accept the mode `any_inbox` or `unread_only` and optional `--appendix-text`. Notifier `status` and `enable` results SHALL show the effective mode and `appendix_text` returned by the gateway.
 
 #### Scenario: Notifier enable sends the selected mode and appendix
+
 - **WHEN** a caller enables a notifier
 - **THEN** the CLI sends `any_inbox` when mode is omitted and `unread_only` when requested
 - **AND THEN** an omitted `--appendix-text` leaves the request field absent so the stored value remains
 - **AND THEN** a non-empty appendix is sent verbatim and an explicit empty string clears the stored appendix
 
 #### Scenario: Scoped notifier controls require an explicit channel
+
 - **WHEN** a caller uses mail lifecycle operations or notifier controls under `agents single` or `agents self`
 - **THEN** the CLI requires `--channel offline|online` and rejects omission without applying canonical mail precedence
-- **AND THEN** only summary `mail status` and `resolve-live` return both channels without a selection
+- **AND THEN** only summary `email status` and `resolve-live` return both channels without a selection
 
 #### Scenario: CLI enable defaults to any-inbox mode
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60` without a mode option
 - **THEN** the CLI sends a notifier enable request with mode `any_inbox`
 - **AND THEN** the emitted result includes the gateway-reported `mode`
 
 #### Scenario: CLI enable accepts unread-only mode
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60 --mode unread_only`
 - **THEN** the CLI sends a notifier enable request with mode `unread_only`
 - **AND THEN** it does not require the operator to address the raw `/v1/mail-notifier/{channel}` route directly
 
 #### Scenario: CLI rejects invalid notifier mode
+
 - **WHEN** an operator runs `houmao-mgr agents single ... gateway mail-notifier enable --channel offline --interval-seconds 60 --mode read`
 - **THEN** the CLI rejects the invocation as invalid input
 - **AND THEN** it does not send a notifier enable request with an unknown mode value
 
 #### Scenario: CLI omits appendix field when not provided
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60` without `--appendix-text`
 - **THEN** the CLI sends the notifier enable request without an appendix field
 - **AND THEN** the gateway can preserve previously stored appendix text unchanged
 
 #### Scenario: CLI forwards non-empty appendix text
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60 --appendix-text "Watch for high-priority mailbox work first."`
 - **THEN** the CLI sends that exact string as notifier `appendix_text`
 - **AND THEN** the emitted result includes the gateway-reported effective appendix text
 
 #### Scenario: CLI forwards empty appendix text to clear appendix
+
 - **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 gateway mail-notifier enable --channel offline --interval-seconds 60 --appendix-text ""`
 - **THEN** the CLI sends `appendix_text=""` to the gateway
 - **AND THEN** it does not reinterpret the empty string as omitted input
@@ -1240,53 +1142,63 @@ The `houmao-mgr` root wrapper SHALL convert uncaught maintained-command exceptio
 - **AND THEN** the operator sees CLI error text instead of a Python traceback
 
 ### Requirement: `houmao-mgr agents mail send` and `post` accept `--notify-block` and respect the houmao-notify body fence
-`agents single ... mail send` and `post` SHALL support canonical `notify_block` composition through an optional `--notify-block` or a `houmao-notify` body fence. The explicit flag SHALL take precedence.
+
+`agents single ... email send` and `post` SHALL support canonical `notify_block` composition through an optional `--notify-block` or a `houmao-notify` body fence. The explicit flag SHALL take precedence.
 
 #### Scenario: Explicit notification text forms a typed envelope field
+
 - **WHEN** the caller supplies `--notify-block <text>`
 - **THEN** the CLI submits the text and `--notify-block-placement [append|prepend]` as `notify_block.text` and `notify_block.placement`, defaulting to `append`
 - **AND THEN** composition synthesizes a `houmao-notify` fence in `body_markdown` at the requested placement if one is absent
 - **AND THEN** the CLI does not independently extract a body fence over the explicit field
 
 #### Scenario: A body fence follows canonical extraction rules
+
 - **WHEN** the caller omits `--notify-block` and `--body-content` or its equivalent contains a `houmao-notify` fence
 - **THEN** the CLI ignores `--notify-block-placement` and sends the body unchanged through canonical composition
 - **AND THEN** the extractor takes the first matching fence and defaults placement to `append`
 
 #### Scenario: Notification failures are clean CLI errors
+
 - **WHEN** canonical composition reports the 512-character truncation outcome or a `verifier not yet supported` rejection
 - **THEN** the CLI gives an explicit command-line error without a traceback
 
 #### Scenario: Notification authentication remains part of programmatic composition
+
 - **WHEN** a caller prepares a normal `send` or `post` request
 - **THEN** the CLI accepts omitted `notify_auth` and treats it as no authentication metadata
 - **AND THEN** callers supplying `notify_auth` use programmatic composition because the CLI has no `--notify-auth-*` flag family
 
 #### Scenario: Operator supplies an explicit notify-block on send with default placement
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail send --channel offline --to bob@houmao.localhost --subject "..." --body-content "..." --notify-block "re-run on official path"`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice email send --channel offline --to bob@houmao.localhost --subject "..." --body-content "..." --notify-block "re-run on official path"`
 - **AND WHEN** the resolved managed-agent authority supports verified mail execution for that send
 - **THEN** the canonical mail message stores `notify_block.text="re-run on official path"` and `notify_block.placement="append"`
 - **AND THEN** the persisted `body_markdown` contains a `houmao-notify` fenced block matching that text appended after the supplied body content
 
 #### Scenario: Operator supplies notify-block with prepend placement on post
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail post --channel offline --subject "..." --body-content "Operator note." --notify-block "OPERATOR DIRECTIVE" --notify-block-placement prepend`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice email post --channel offline --subject "..." --body-content "Operator note." --notify-block "OPERATOR DIRECTIVE" --notify-block-placement prepend`
 - **AND WHEN** the resolved managed-agent authority supports verified operator-origin mail execution for that post
 - **THEN** the canonical mail message stores `notify_block.text="OPERATOR DIRECTIVE"` and `notify_block.placement="prepend"`
 - **AND THEN** the persisted `body_markdown` begins with a `houmao-notify` fenced block matching that text, followed by the supplied body content
 
 #### Scenario: Operator authors notify content via body fence on post
-- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice mail post --channel offline --subject "..." --body-content $'hello\n\n` ` ` `houmao-notify\ncontinue current task\n` ` ` `'`
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-name alice email post --channel offline --subject "..." --body-content $'hello\n\n` ` ` `houmao-notify\ncontinue current task\n` ` ` `'`
 - **AND WHEN** the operator does not pass `--notify-block`
 - **AND WHEN** the resolved managed-agent authority supports verified operator-origin mail execution for that post
 - **THEN** the canonical mail message stores `notify_block.text="continue current task"` and `notify_block.placement="append"`
 - **AND THEN** the persisted `body_markdown` still contains the original fenced block
 
 #### Scenario: Oversize notify-block surfaces a clean CLI error rather than a traceback
-- **WHEN** an operator runs `houmao-mgr agents single ... mail send` with `--notify-block` content longer than 512 characters
+
+- **WHEN** an operator runs `houmao-mgr agents single ... email send` with `--notify-block` content longer than 512 characters
 - **THEN** the canonical composition truncates per the protocol rule and the CLI reports the truncation outcome through explicit command-line output
 - **AND THEN** the CLI does not leak a Python traceback from the top-level wrapper
 
 #### Scenario: Unsupported notify-auth scheme surfaces a clean CLI error
+
 - **WHEN** a programmatic composition path attached to a scoped `agents single` or `agents self` mail invocation supplies a `notify_auth.scheme` other than `none`
 - **THEN** the CLI surfaces the canonical "verifier not yet supported" rejection as an explicit command-line error
 - **AND THEN** the CLI does not leak a Python traceback from the top-level wrapper
@@ -1329,13 +1241,16 @@ The maintained `agents single` and `agents self` trees SHALL expose `mailbox onl
 - **AND THEN** scoped `mailbox online status` reports the configured origin approvals and applicable plaintext warning
 
 ### Requirement: Native mailbox listing is paged and metadata-only
-Scoped `mail list --channel offline|online` SHALL use a finite default `--limit`, enforce a maximum, accept `--cursor`, and return one metadata page with continuation and clearly scoped counts. It SHALL not fetch subsequent pages automatically. The removed `--include-body` flag SHALL fail clearly and point to peek/read.
+
+Scoped `email list --channel offline|online` SHALL use a finite default `--limit`, enforce a maximum, accept `--cursor`, and return one metadata page with continuation and clearly scoped counts. It SHALL not fetch subsequent pages automatically. The removed `--include-body` flag SHALL fail clearly and point to peek/read.
 
 #### Scenario: Operator continues an online metadata page
+
 - **WHEN** a caller supplies the previous response's cursor with the same channel and filters
 - **THEN** the command returns one bounded continued page without body retrieval
 
 #### Scenario: Removed content-list flag is used
+
 - **WHEN** a caller supplies `--include-body` to list
 - **THEN** argument validation rejects it before mailbox I/O
 
@@ -1357,28 +1272,39 @@ CLI output SHALL distinguish validated activation, stale-revision conflict, reje
 - **AND THEN** it exits nonzero without displaying credentials or raw provider responses
 
 ### Requirement: Self-status commands observe established current-session authority
-The manager SHALL obtain agent details for `agents self state` and `agents self mail status` from the verified manifest. It SHALL observe state through its runtime bindings without reading launch definitions or writing registry, gateway, provider, or tmux state. Mailbox status SHALL retain existing signed gateway and local owner access rules.
+
+The manager SHALL obtain agent details for `agents self state` and `agents self email status` from the verified manifest. It SHALL observe state through its runtime bindings without reading launch definitions or writing registry, gateway, provider, or tmux state. Mailbox status SHALL retain existing signed gateway and local owner access rules.
 
 #### Scenario: A DSH workspace-restricted process reads its own state
+
 - **WHEN** an owned DSH headless session runs `houmao-mgr agents self state` with `workspace-write` and the registry outside the workspace
 - **THEN** the command reports the current managed session's observed state
 - **AND THEN** the query needs no write permission to the shared registry
 
 #### Scenario: A DSH workspace-restricted process reads its mailbox status
-- **WHEN** the current DSH session runs `houmao-mgr agents self mail status` from that sandbox
+
+- **WHEN** the current DSH session runs `houmao-mgr agents self email status` from that sandbox
 - **THEN** the command reports the configured channels and their availability using the established authorization
 - **AND THEN** resolving the session does not publish a registry record or create gateway capability files
 
 #### Scenario: Self status is requested with invalid authority
+
 - **WHEN** current-session discovery cannot verify a matching managed manifest or current identity
 - **THEN** the command reports the resolution error without creating or reviving a session or retrying with broader authority
 
 #### Scenario: The gateway is detached from a live current session
-- **WHEN** an authorized managed session requests mailbox status and no live gateway is attached
-- **THEN** the manager uses the supported local status source and identifies unavailable channels
-- **AND THEN** the query does not attach a gateway
+
+- **WHEN** a `gateway_mode: managed` agent's gateway process is dead
+- **THEN** `agents self state` reports the persisted manifest-backed identity and dead-gateway state without reviving or attaching a gateway
+- **AND THEN** `agents self email status` fails closed with `gateway_dead` rather than falling back to local mailbox access
+
+#### Scenario: A barebone agent reads its local email status
+
+- **WHEN** an explicitly `--no-gateway` (`gateway_mode: bare`) session runs `agents self email status`
+- **THEN** the manager reports the configured channels and their availability via the shared local mailbox adapter without starting a gateway
 
 #### Scenario: A manifest is valid and its live observer is unavailable
+
 - **WHEN** self state can verify the session and lacks fresh runtime evidence for an observation
 - **THEN** the result preserves the manifest-backed identity and reports the observation's actual availability
 
@@ -1411,7 +1337,7 @@ The manager SHALL obtain agent details for `agents self state` and `agents self 
 
 ### Requirement: Scoped mail creation commands report a write receipt
 
-Scoped `mail send`, `reply`, and `post` SHALL return an authoritative CLI version-1 receipt for each verified write. It SHALL include the opaque `message_ref`, the binding that owns it, and the actual envelope fields. It SHALL omit the nested message and its contents.
+Scoped `email send`, `reply`, and `post` SHALL return an authoritative CLI version-1 receipt for each verified write. It SHALL include the opaque `message_ref`, the binding that owns it, and the actual envelope fields. It SHALL omit the nested message and its contents.
 
 #### Scenario: A gateway-backed send reports confirmation
 
@@ -1422,8 +1348,9 @@ Scoped `mail send`, `reply`, and `post` SHALL return an authoritative CLI versio
 
 #### Scenario: A manager-direct send uses the same contract
 
-- **WHEN** a manager-direct send succeeds through the selected mailbox binding
+- **WHEN** a `gateway_mode: bare` agent or local caller completes a barebone send through the selected mailbox binding
 - **THEN** the receipt reports `execution_path: manager_direct` and the same verified fields as a gateway-backed send
+- **AND THEN** a `gateway_mode: managed` agent never falls back to `manager_direct` when its gateway is dead
 
 #### Scenario: Reply distinguishes the new message and its parent
 
@@ -1443,42 +1370,9 @@ Scoped `mail send`, `reply`, and `post` SHALL return an authoritative CLI versio
 - **THEN** that mode displays the same receipt fields and values, including actual recipient addresses and the entire reference
 - **AND THEN** the command performs one write without a detail lookup to render that result
 
-### Requirement: Scoped mail receipts preserve submission and confirmation evidence
-
-A TUI-mediated send or reply SHALL report its request lifecycle status and request ID with `authoritative: false`. Only a verified write SHALL expose a confirmed `message_ref`. Each invocation SHALL dispatch at most one write and preserve the available evidence when the outcome is unresolved.
-
-#### Scenario: A TUI submission has only preview evidence
-
-- **WHEN** the TUI reports a prompt submission and emits text that resembles a successful mail result
-- **THEN** the receipt reports `status: submitted`, `execution_path: tui_submission`, and the request ID
-- **AND THEN** the receipt omits a confirmed reference and nested preview content
-- **AND THEN** it retains the original channel and binding and directs the caller to check the sent box when authoritative lookup is available
-
-#### Scenario: TUI reply has only the parent reference
-
-- **WHEN** a scoped reply produces a TUI submission-only result
-- **THEN** it includes the request ID and input `parent_message_ref`
-- **AND THEN** it omits any unverified new reference, recipients, and subject
-
-#### Scenario: Operator post requires verified write authority
-
-- **WHEN** operator post would require submitting a mail request through the target TUI
-- **THEN** it fails with the existing authority error and performs no TUI submission
-
-#### Scenario: A TUI request reports an admission or execution problem
-
-- **WHEN** the underlying TUI request reports rejection, busy, interruption, or an error
-- **THEN** the receipt retains that status without claiming a verified write or a queued delivery
-
-#### Scenario: Verification fails after a write may have committed
-
-- **WHEN** a mail write reports a transport error with uncertainty or evidence of a prior commit
-- **THEN** the CLI preserves the outcome and available reconciliation identifiers in its error
-- **AND THEN** the invocation concludes without a second dispatch
-
 ### Requirement: A mail receipt supports read-only inspection
 
-The verified receipt's `message_ref` SHALL identify the created message for authorized `mail peek` on the original channel and binding. Peeking SHALL preserve mailbox state.
+The verified receipt's `message_ref` SHALL identify the created message for authorized `email peek` on the original channel and binding. Peeking SHALL preserve mailbox state.
 
 #### Scenario: Read-only details follow a single send
 
@@ -1568,9 +1462,11 @@ Scoped `gateway prompt` SHALL return the same admission and handoff evidence in 
 - **THEN** the command forwards the selected policy and reports it in the result
 - **AND THEN** omitting the option uses `ready-only`
 ### Requirement: `houmao-mgr agents` manages verified agents by identity through scoped commands
+
 `houmao-mgr agents` SHALL be the preferred pair-native family for managing agents by identity. Local lifecycle authority SHALL come from a supported Houmao launch. `state` SHALL present the operational summary for managed-agent inspection.
 
 #### Scenario: The agents family exposes managed operations
+
 - **WHEN** a caller works through the native agents family
 - **THEN** it exposes `list`, `state`, `prompt`, `interrupt`, `relaunch`, and `stop` through the appropriate agent scopes
 - **AND THEN** managed-agent identity is the addressing model rather than raw `terminal_id` or a raw CAO session name
@@ -1578,25 +1474,30 @@ Scoped `gateway prompt` SHALL return the same admission and handoff evidence in 
 - **AND THEN** managed-agent inspection does not require or advertise `show` or `history`
 
 #### Scenario: Operator inspects managed-agent state through the native `agents` tree
+
 - **WHEN** an operator runs `houmao-mgr agents state --agent-id abc123`
 - **THEN** `houmao-mgr` resolves that managed-agent identity through registry-first discovery or the supported pair authority
 - **AND THEN** the command returns the managed-agent state without requiring the operator to switch to raw CAO session or terminal identities
 
 #### Scenario: Operator inspects an agent after managed launch
+
 - **WHEN** an operator launches an agent named `coder` through a supported Houmao launch
 - **THEN** `houmao-mgr agents single --agent-name coder state` resolves the managed agent without requiring a raw tmux session name or manual manifest-path discovery
 
 #### Scenario: Operator submits a prompt through the native `agents` tree
-- **WHEN** an operator runs `houmao-mgr agents prompt --agent-id abc123 --prompt "..." `
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 control prompt --text "..." `
 - **THEN** `houmao-mgr` submits that request through registry-first discovery or the pair-managed agent control authority
 - **AND THEN** the command does not require the operator to know whether the agent is server-backed or locally-backed
 
 #### Scenario: Operator relaunches a managed tmux-backed session through the native `agents` tree
+
 - **WHEN** an operator runs `houmao-mgr agents relaunch --agent-id abc123`
 - **THEN** `houmao-mgr` resolves that managed-agent identity through registry-first discovery or tmux-local current-session authority
 - **AND THEN** the command relaunches the existing tmux-backed managed session rather than constructing a new launch
 
 #### Scenario: Help output does not advertise retired inspection commands
+
 - **WHEN** an operator runs `houmao-mgr agents --help`
 - **THEN** the help output does not list `show` or `history`
 - **AND THEN** supported inspection guidance points operators to `state`, `agents gateway tui ...`, or `agents turn ...` rather than removed managed-agent inspection commands
@@ -1634,3 +1535,23 @@ Scoped `gateway prompt` SHALL return the same admission and handoff evidence in 
 - **WHEN** the selected gateway is detached, stale, or available only through an unsupported route
 - **THEN** the command fails with actionable owner-local guidance
 - **AND THEN** the command opens no terminal, starts no listener or gateway, and does not use another target
+
+### Requirement: `houmao-mgr agents email` routes mailbox follow-up strictly by permanent gateway mode
+
+`houmao-mgr` SHALL expose scoped `agents single ... email` and `agents self email` (`resolve-live`, `status`, `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, `archive`). `gateway_mode: managed` targets SHALL execute exclusively via their live gateway (or passive gateway proxy) and fail closed when dead; `gateway_mode: bare` targets SHALL execute directly via the shared mailbox adapter. Non-authoritative TUI submission SHALL be retired.
+
+#### Scenario: Scoped email routes strictly by immutable gateway_mode
+
+- **WHEN** a caller runs an `email` operation with `--channel offline|online` (or channel-free `status`/`resolve-live`)
+- **THEN** a `gateway_mode: managed` target executes exclusively through its live gateway (failing closed with `gateway_dead` when dead)
+- **AND THEN** an explicitly `--no-gateway` (`gateway_mode: bare`) target executes directly through the shared mailbox adapter under local OS permissions without TUI fallback
+
+#### Scenario: Pair-managed target uses pair-owned gateway proxy
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id abc123 email post --channel offline --subject "..." --body-content "..."` through pair authority
+- **THEN** `houmao-mgr` dispatches through the passive server's live gateway proxy and fails closed if the target gateway is dead
+
+#### Scenario: Self targeting resolves current runtime including managed Hermes tools
+
+- **WHEN** a managed tmux session or detached managed Hermes tool runs `houmao-mgr agents self email resolve-live`
+- **THEN** the command returns current mailbox bindings, `gateway_mode`, and live gateway coordinates without explicit agent selectors and fails outside verified managed authority

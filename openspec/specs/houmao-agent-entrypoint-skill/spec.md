@@ -79,12 +79,14 @@ The agent entrypoint SHALL route semantic path lookup through verified-self auth
 - **THEN** the route SHALL return the current confined path
 
 ### Requirement: Agent entrypoint routes post-3.0.0 agent-facing surfaces accurately
-`houmao-agent-entrypoint` SHALL update its `When to Route Here` descriptions for `agent-access` (`default-group`, `managed-self`), `agent-messaging` (`request` vs `prompt`, `houmao-cccc`), `agent-gateway` (`houmao-cccc`, `open-browser`), `agent-email-comms`, and `agent-inspect` (usage records).
+
+The entrypoint SHALL route managed team communication to `agents self chat`, address-based mail to `agents self email`, an attributed peer task to selected-agent `work submit`, and a privileged verbatim turn to scoped `control prompt`. It SHALL distinguish offline command learning from caller-scoped live capabilities and preserve existing access, browser and usage routes.
 
 #### Scenario: Managed agent routes request, CCCC, or usage queries accurately
-- **WHEN** a verified managed agent invokes `houmao-agent-entrypoint` for peer work requests, `houmao-cccc` queues, `managed-self` keys, or turn usage
-- **THEN** the `## Subcommands` table directs the turn to the exact owning `houmao-shared-routines` child
-- **AND THEN** `When to Route Here` distinguishes attributed `request` from verbatim `prompt` and `houmao-cccc` chat from Houmao mail
+
+- **WHEN** a managed agent is learning how to communicate, inspect usage, or find a live capability
+- **THEN** the chooser gives the corresponding manager command and its target type, including CCCC Actors for self chat and Houmao agent IDs for peer work
+- **AND** informational help remains local, and substantive operations verify fresh self and the selected authority
 
 ### Requirement: Agent entrypoint consolidates overlapping eligibility and help contracts
 `houmao-agent-entrypoint` SHALL merge overlapping prose across `## Actor and Target Contract`, `## Ineligible Routes`, and `## Help Contract` in `SKILL.md` into a concise eligibility matrix while keeping `## Workflow` and `## Guardrails` compliant with `imsight-agent-skill-handling`.
@@ -100,3 +102,13 @@ The agent entrypoint SHALL route semantic path lookup through verified-self auth
 - **WHEN** a managed agent sends a pure help request versus an operational request
 - **THEN** help answers read-only without running `agents self identity`
 - **AND THEN** any operational route runs fresh `agents self identity` without reusing cached identity and rejects `project-mgr`, `credential-mgr`, `agent-definition`, `specialist-mgr`, `operator-messaging`, and `welcome`
+
+### Requirement: Agent Orientation Names a Discoverable Starting Point
+
+Managed orientation SHALL give `houmao-mgr agents self --help`, distinguish it from `agents self capabilities`, and explain default gatewayed posture (`gateway_mode: managed`, fail-closed when dead) versus explicit barebone mode (`--no-gateway`, one-off outbound sender and local email only). Agents SHALL discover routine commands through the CLI without private skill paths or manual gateway URLs.
+
+#### Scenario: A Managed Peer Has Never Used Team Chat
+
+- **WHEN** it opens the public entrypoint or manager help with only its team objective
+- **THEN** it can find `chat members`, the addressed inbox and the ordinary send example through the managed command tree
+- **AND** it can discover that full text requires an explicit get-body operation and that only mark-read acknowledges the message
