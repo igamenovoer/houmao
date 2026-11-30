@@ -213,6 +213,12 @@ houmao-passive-server --help
 
 Complete reference, guides, and developer docs are published at **[igamenovoer.github.io/houmao](https://igamenovoer.github.io/houmao/)**.
 
+## Related Projects
+
+- [Paperthin](https://github.com/LilMGenius/paperthin) - A skillbook of low-level agentic design patterns for CLI coding agents such as Codex and Claude Code, built around recursive self-improvement and removing rather than adding.
+- [Socratic](https://github.com/m4vic/socratic) - A self-interrogation skill for agentic coding agents that makes the agent question its own plan before building and asks the user only the few decisions that require human authority.
+- [Ouroboros](https://github.com/Q00/ouroboros) - A spec-first agent OS and MCP server across many coding-agent runtimes: it interviews you to pin down the goal, writes a spec with checkable acceptance criteria, hands it to your agent, then checks the result against it.
+
 ## Development
 
 ```bash
