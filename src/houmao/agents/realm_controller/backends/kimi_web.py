@@ -63,6 +63,7 @@ from houmao.agents.realm_controller.models import (
     SessionEvent,
 )
 from houmao.agents.realm_controller.native_surface import WebNativeSurfaceV1
+from houmao.agents.realm_controller.owner_admission import owner_process_has_exited
 from houmao.agents.realm_controller.usage_support import UsageService
 from houmao.agents.tool_params.kimi import KIMI_PERMISSION_MODES
 
@@ -839,13 +840,15 @@ class KimiWebSession:
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
         deadline_epoch_ms: int | None = None,
-        timeout_seconds: float = 300,
+        timeout_seconds: float | None = None,
     ) -> list[SessionEvent]:
         """Check readiness, send one native request, and wait for its exact journal closure."""
 
         del operator
-        if not prompt.strip() or timeout_seconds <= 0:
-            raise DshWebError("invalid_request", "Kimi Web requires input and a positive timeout")
+        if not prompt.strip():
+            raise DshWebError("invalid_request", "Kimi Web requires nonempty input")
+        if timeout_seconds is not None and not timeout_seconds > 0:
+            raise DshWebError("invalid_request", "An explicit Kimi Web timeout must be positive")
         if admission_policy != "ready_only":
             raise DshWebError(
                 "invalid_policy", "Kimi Web supports only ordinary ready_only delivery"
@@ -950,8 +953,8 @@ class KimiWebSession:
                 payload={"phase": "native_admission", "native_prompt_id": prompt_id, **receipt},
             )
         ]
-        deadline = time.monotonic() + timeout_seconds
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        while deadline is None or time.monotonic() < deadline:
             self._require_current()
             terminal = self._settle(operation, attempt, observe_queued_handoff=status == "queued")
             if terminal is not None:
@@ -981,6 +984,11 @@ class KimiWebSession:
                     )
                 )
                 return events
+            if owner_process_has_exited(self.state.native_pid, self.state.native_birth_token):
+                raise DshWebError(
+                    "outcome_uncertain",
+                    "Kimi Web host exited before terminal evidence was available",
+                )
             time.sleep(0.1)
         raise DshWebError(
             "outcome_uncertain", "Kimi Web terminal evidence is pending for the exact request"

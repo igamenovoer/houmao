@@ -981,7 +981,7 @@ class RuntimeSessionController:
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
         deadline_epoch_ms: int | None = None,
-        timeout_seconds: float = 300,
+        timeout_seconds: float | None = None,
         refresh_registry: bool = True,
     ) -> list[SessionEvent]:
         """Submit explicitly scoped Web control while preserving native identity authority."""
@@ -989,6 +989,8 @@ class RuntimeSessionController:
         if not isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
             raise SessionManifestError("Web prompt control requires a native Web backend")
         self._reset_operation_warnings()
+        # Let each backend own its normal completion wait unless the caller sets a limit.
+        wait_options = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
         events = self.backend_session.send_web_prompt(
             prompt,
             admission_policy=admission_policy,
@@ -997,7 +999,7 @@ class RuntimeSessionController:
             session_selection=session_selection,
             execution_model=execution_model,
             deadline_epoch_ms=deadline_epoch_ms,
-            timeout_seconds=timeout_seconds,
+            **wait_options,
         )
         self.persist_manifest(refresh_registry=refresh_registry)
         return events

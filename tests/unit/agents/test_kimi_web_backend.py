@@ -31,6 +31,7 @@ from houmao.agents.realm_controller.models import (
     RoleInjectionPlan,
     SessionControlResult,
 )
+from houmao.agents.realm_controller.runtime import RuntimeSessionController
 from houmao.agents.realm_controller.web_observation import WebObservation
 from houmao.hook_observation.kimi_journal import kimi_native_workspace_path
 
@@ -561,6 +562,74 @@ def test_reports_native_queue_receipt_before_settlement(
     }
     assert terminal["receipt"]["turns"] == [1]
     assert terminal["outcome"] == "completed"
+
+
+@pytest.mark.parametrize("completion_timeout", [None, 300.0])
+def test_controller_waits_for_a_long_kimi_turn(
+    web: tuple[KimiWebSession, _Native],
+    web_startup_plan: LaunchPlan,
+    monkeypatch: pytest.MonkeyPatch,
+    completion_timeout: float | None,
+) -> None:
+    """Let a six-minute native turn complete unless the caller requested an earlier return."""
+
+    adapter, native = web
+    controller = RuntimeSessionController(
+        launch_plan=web_startup_plan,
+        role_name="r",
+        brain_manifest_path=adapter.manifest_path.parent / "brain.yaml",
+        manifest_path=adapter.manifest_path,
+        backend_session=adapter,
+    )
+    monkeypatch.setattr(controller, "persist_manifest", lambda **_: None)
+    module = "houmao.agents.realm_controller.backends.kimi_web"
+    monkeypatch.setattr(f"{module}.owner_process_has_exited", lambda *_: False)
+    now = 0.0
+    pending: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(native, "write_turn", lambda *args: pending.append(args))
+
+    def finish_turn(_interval: float) -> None:
+        """Advance the native journal without waiting six real minutes."""
+
+        nonlocal now
+        assert now == 0.0
+        now = 360.0
+        for prompt_id, turn, text in pending:
+            _Native.write_turn(native, prompt_id, turn, text)
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=finish_turn)
+    monkeypatch.setattr(f"{module}.time", clock)
+    if completion_timeout is None:
+        events = controller.send_prompt("optimize", turn_artifact_dir_name="long")
+        assert events[-1].payload and events[-1].payload["outcome"] == "completed"
+    else:
+        with pytest.raises(DshWebError, match="outcome_uncertain"):
+            controller.send_web_prompt(
+                "optimize", turn_artifact_dir_name="long", timeout_seconds=completion_timeout
+            )
+        adapter.recover_web_prompt_result("long")
+    result = adapter.manifest_path.parent / "manifest.turn-artifacts/long/web-result.json"
+    assert json.loads(result.read_bytes())["assistant_text"] == "exact managed text"
+    assert [call for call in native.m_calls if call[0] == "POST"] == [
+        ("POST", "/sessions/session_selected/prompts")
+    ]
+
+
+def test_wait_ends_if_bound_kimi_host_exits_without_a_result(
+    web: tuple[KimiWebSession, _Native], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Return uncertainty when a dead native host can no longer publish terminal evidence."""
+
+    adapter, native = web
+    monkeypatch.setattr(native, "write_turn", lambda *_: None)
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.backends.kimi_web.owner_process_has_exited",
+        lambda pid, birth: (
+            (pid, birth) == (adapter.state.native_pid, adapter.state.native_birth_token)
+        ),
+    )
+    with pytest.raises(DshWebError, match="host exited"):
+        adapter.send_web_prompt("optimize", turn_artifact_dir_name="lost-host")
 
 
 def test_passive_read_and_rejected_preflight_send_no_prompt(
