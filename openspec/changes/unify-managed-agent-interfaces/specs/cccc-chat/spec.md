@@ -375,7 +375,7 @@ Only `chat get-body HANDLE` and `GET /v1/plugins/{instance}/chat/messages/{handl
 
 #### Scenario: The Ack Response Is Lost
 
-- **WHEN** the peer repeats its acknowledgment after a lost result using a live handle, or uses a freshly resolved handle after gateway reattachment to the same registration
+- **WHEN** the peer repeats its acknowledgment after a lost result using a live handle, or uses a freshly resolved handle after a gateway restart or relaunch bound to the same registration
 - **THEN** CCCC returns the original acknowledged state and the count decreases only once
 
 #### Scenario: An Observer Obtains a History Handle

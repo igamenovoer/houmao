@@ -688,3 +688,75 @@ The protected `GET /v1/email/{channel}/messages` operation SHALL accept typed fi
 
 - **WHEN** a caller sends the displaced generic request shape or supplies prompt-control fields to the typed work route
 - **THEN** the request fails without queueing work or invoking native control, and its correction identifies the proper operation for the intended effect
+
+### Requirement: Gateway Launches Permanently With Managed Agents by Default
+
+Managed launches SHALL start the per-agent gateway permanently (`gateway_mode: managed`) unless `--no-gateway` selects a barebone agent (`gateway_mode: bare`). Tmux-backed gatewayed launches SHALL default to same-session foreground auxiliary-window execution (window `>=1`, keeping window `0` and its logs clean) unless `--gateway-background` selects detached execution. Post-launch attach and detach SHALL be retired.
+
+#### Scenario: Default tmux-backed launch starts the gateway in an auxiliary window
+
+- **WHEN** an operator launches a tmux-backed managed session without `--no-gateway` or `--gateway-background`
+- **THEN** launch starts the agent and gateway together in `tmux_auxiliary_window` mode on window `>=1`, leaves tmux window `0` as the contractual agent surface without gateway log output, and records immutable `gateway_mode: managed`
+
+#### Scenario: Explicit background mode avoids a visible gateway window
+
+- **WHEN** an operator launches a tmux-backed managed session with `--gateway-background`
+- **THEN** launch starts the permanent `gateway_mode: managed` gateway in `detached_process` mode and writes logs only to gateway-owned durable storage
+
+#### Scenario: Explicit barebone launch omits the gateway permanently
+
+- **WHEN** an operator launches a managed session with `--no-gateway`
+- **THEN** launch starts no gateway, records immutable `gateway_mode: bare`, and never allows post-launch gateway attachment
+
+### Requirement: Live Gateway Recovers the Underlying Agent Body While Gateway Death Terminates the Agent
+
+A live gateway SHALL support heartbeats, timers, liveness observation, and bounded recovery of underlying agent-body failures (reconnecting or rebinding behind the live gateway with reconciliation before unsafe replay). When a `gateway_mode: managed` gateway itself dies, the agent SHALL be treated as dead for all live operations with zero fallback and persisted artifacts left inspectable until restart or relaunch.
+
+#### Scenario: Underlying agent failure triggers bounded recovery behind a live gateway
+
+- **WHEN** the gateway stays alive while the underlying managed agent body fails in a recoverable way
+- **THEN** the gateway attempts bounded recovery, preserves logical session identity, records a new epoch on replacement, and keeps `/health`, `/v1/status`, and `state.json` inspectable even if recovery exhausts
+
+#### Scenario: Whole tmux-session loss is surfaced for outer supervision
+
+- **WHEN** the tmux session hosting a gatewayed TUI is destroyed
+- **THEN** the gateway contract surfaces offline or degraded state without claiming self-recovery of the destroyed container
+
+#### Scenario: Gateway death fails closed with persisted artifacts only
+
+- **WHEN** the gateway process of a `gateway_mode: managed` agent dies
+- **THEN** live runtime operations (`control`, `work`, `email`, `memory`, `files`, `chat`, `reminders`, `capabilities`) fail closed with `gateway_dead`, in-memory or queued gateway state is lost without automatic replay, persisted artifacts remain inspectable, and `relaunch` or a fresh launch is required
+
+### Requirement: Launch-Coupled Gateway Owns All Live Runtime Capabilities
+
+For every `gateway_mode: managed` agent, its gateway SHALL be the sole authoritative control plane and capability owner for live operations (prompt queueing, readiness gating, relay, interrupt, work requests, email, memory, files, reminders, mail-notifier, plugins, and live capabilities). No fallback to local-direct, TUI-mediated, or detached-passive execution SHALL occur when that gateway dies.
+
+#### Scenario: Gatewayed agent routes every live operation through its gateway
+
+- **WHEN** a caller invokes live control, work, email, memory, files, reminders, or plugin operations against a `gateway_mode: managed` agent
+- **THEN** admission, serialization, policy enforcement, and execution run exclusively through the agent's live gateway
+
+#### Scenario: Dead gateway blocks fallback on a managed agent
+
+- **WHEN** a `gateway_mode: managed` agent's gateway is dead and a caller invokes `control prompt`, `work submit`, `email`, `memory`, or `chat`
+- **THEN** the call fails closed with `gateway_dead` and performs zero `manager_direct`, `tui_submission`, or detached-passive fallback
+
+## REMOVED Requirements
+
+### Requirement: Per-agent gateway companion defaults tmux-backed managed sessions to same-session foreground execution and may attach after session start
+
+**Reason**: Replaced by `Gateway Launches Permanently With Managed Agents by Default`, which makes gateway mode immutable at launch and retires post-launch `gateway attach` and `gateway detach`.
+
+**Migration**: Launch gatewayed agents without `--no-gateway` (defaulting to foreground auxiliary-window mode on tmux, or `--gateway-background` for detached process mode) and pass `--no-gateway` only for permanently barebone agents.
+
+### Requirement: The gateway supports timers, heartbeats, bounded local recovery, replacement-instance awareness, and snapshot-based later attach
+
+**Reason**: Replaced by `Live Gateway Recovers the Underlying Agent Body While Gateway Death Terminates the Agent`, retiring snapshot-based post-launch attach and coupling gateway death to agent death.
+
+**Migration**: Rely on launch-coupled gateways for live recovery of underlying bodies and use `relaunch` if the gateway itself dies.
+
+### Requirement: Attached gateway becomes the authoritative per-agent control plane
+
+**Reason**: Replaced by `Launch-Coupled Gateway Owns All Live Runtime Capabilities`, removing the former detached fallback allowance for gatewayed agents.
+
+**Migration**: Route all live operations on `gateway_mode: managed` agents exclusively through their gateway and fail closed on gateway death.

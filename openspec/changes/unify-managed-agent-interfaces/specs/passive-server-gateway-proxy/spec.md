@@ -230,25 +230,25 @@ Attached gateway forwarding SHALL use typed work, prompt and interrupt paths and
 
 #### Scenario: A running target has no attached gateway for a work request
 
-- **WHEN** Carol submits a typed work request to the attached gateway proxy for running Bob while his gateway is detached
-- **THEN** the proxy reports the gateway's unavailability through its existing contract without queuing the request or starting a native turn
+- **WHEN** Carol submits a typed work request to the passive gateway proxy for Bob while Bob's gateway is dead or Bob was launched barebone (`--no-gateway`)
+- **THEN** the proxy reports the missing or dead gateway without queuing the request, falling back to local execution, or starting a native turn
+
+## REMOVED Requirements
 
 ### Requirement: Direct Passive Work Requests Preserve Requester Authority
 
-Explicit `POST /houmao/agents/{agent_ref}/work-requests` for a qualified detached target SHALL accept the same bounded `text` shape as the work operation. It SHALL preserve requester authorization, verified attribution, current conversation, configured model and ready-only handoff. Selecting this authority SHALL be explicit.
+**Reason**: Detached direct-passive work-request bypasses are retired under permanent launch-time `gateway_mode`. Gatewayed agents accept remote work exclusively through their live gateway proxy and fail closed when dead; barebone agents have no gateway AuthZ perimeter and do not accept attributed `work submit`.
 
-#### Scenario: Carol sends work to detached managed headless Bob
+**Migration**: Launch target agents with the default gateway enabled and submit work through `/houmao/agents/{agent_ref}/gateway/work-requests` or `houmao-mgr agents single --agent-id <id> work submit`.
 
-- **WHEN** Carol selects the direct passive route for ready, detached Bob and submits a valid work request under the requester default or a verified requester assignment
-- **THEN** the passive server hands off the request through Bob's qualified managed headless owner path
-- **AND THEN** the renderer preserves verified or anonymous provenance and quotes command-shaped content as work-request data
+### Requirement: Direct Passive Work Requests Use Qualified Immediate Handoff
 
-#### Scenario: A caller requests a direct effect in a work request
+**Reason**: Direct detached passive work-request handoff is retired alongside `POST /houmao/agents/{agent_ref}/work-requests`.
 
-- **WHEN** a caller supplies verbatim command mode, raw input, a session or model override, or a readiness override in a direct passive work request
-- **THEN** the passive server refuses the invalid payload before native work
+**Migration**: Use the attached-gateway work-request proxy route for gatewayed targets and `relaunch` if the target gateway dies.
 
-#### Scenario: A verified observer submits wrapped work
+### Requirement: Direct Passive Input Retains Its Control Authority
 
-- **WHEN** keyed Bob recognizes Carol as an observer with no additional request permission
-- **THEN** the passive server refuses the request even if Bob's default would admit an eligible unsigned request
+**Reason**: Detached passive direct-control bypasses are retired so `houmao-passive-server` acts as host directory and authenticated live-gateway proxy without a parallel detached control plane.
+
+**Migration**: Launch agents with the default gateway and forward control requests through `/houmao/agents/{agent_ref}/gateway/control/prompt` and `/control/interrupt`.

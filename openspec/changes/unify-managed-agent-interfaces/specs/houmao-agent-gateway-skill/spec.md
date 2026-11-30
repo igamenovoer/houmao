@@ -13,30 +13,30 @@ The system SHALL package a Houmao-owned system skill named `houmao-agent-gateway
 
 That skill SHALL instruct agents and operators to handle gateway-specific work through these supported surfaces:
 
-- `houmao-mgr agents gateway attach`
-- `houmao-mgr agents gateway detach`
-- `houmao-mgr agents gateway status`
-- `houmao-mgr agents self control prompt|interrupt`
-- `houmao-mgr agents gateway send-keys`
-- `houmao-mgr agents gateway tui state|history|watch|note-prompt`
-- `houmao-mgr agents gateway reminders list|get|create|set|remove`
-- `houmao-mgr agents gateway mail-notifier status|enable|disable`
+- `houmao-mgr agents single ... gateway status` and `agents self gateway status`
+- `houmao-mgr agents single ... gateway web-entry|terminal-entry`
+- `houmao-mgr agents self control prompt|interrupt` and `agents single ... control prompt|interrupt`
+- `houmao-mgr agents single ... gateway send-keys`
+- `houmao-mgr agents single ... gateway tui state|history|watch|note-prompt`
+- `houmao-mgr agents single ... gateway reminders list|get|create|set|remove`
+- `houmao-mgr agents single ... gateway mail-notifier status|enable|disable`
 - managed-agent HTTP routes under `/houmao/agents/{agent_ref}/gateway...`, including gateway reminder routes when the task is operating through pair-managed authority
 - direct live gateway HTTP only when the exact live `{gateway.base_url}` is already available and the task genuinely needs a gateway-only surface such as `/v1/status`, `/v1/reminders`, or `/v1/mail-notifier`
 
 The top-level `SKILL.md` for that packaged skill SHALL serve as an index/router that selects one local action-specific document for:
 
-- `lifecycle`
+- `lifecycle` (explaining permanent launch-time `gateway_mode`, foreground auxiliary-window default vs. `--gateway-background`, explicit `--no-gateway` barebone opt-in, dead gateway = dead agent recovery via `relaunch`, and retirement of live `gateway attach`/`detach`)
 - `discover`
 - `gateway-services`
 - `reminders`
 - `mail-notifier`
 
-That packaged skill SHALL remain the canonical Houmao-owned skill for gateway-specific lifecycle, discovery, gateway-only control, and reminder work whether the caller is another agent with an installed Houmao skill home or an external operator standing outside the managed session.
+That packaged skill SHALL remain the canonical Houmao-owned skill for gateway-specific posture, discovery, gateway-only control, and reminder work whether the caller is another agent with an installed Houmao skill home or an external operator standing outside the managed session.
 
 That packaged skill SHALL treat these surfaces as explicitly out of scope:
 
-- `agents launch|join|stop|relaunch|cleanup`
+- `agents launch|stop|relaunch|cleanup` (delegated to `houmao-agent-instance`)
+- retired live `gateway attach` and `gateway detach`
 - `project specialist create|list|get|remove`
 - ordinary prompt or mailbox work that is already satisfied by `houmao-agent-messaging` and the mailbox skills
 - mailbox transport-specific filesystem or Stalwart internals
@@ -111,19 +111,27 @@ The skill SHALL NOT guess a direct gateway host or port when the exact live `gat
 
 ### Requirement: Agent gateway covers plugin overrides, public dashboard, service/web routes, open-browser, and CCCC
 
-The gateway skill SHALL cover retained lifecycle, browser and service inspection, plugin configuration at attach, and the public descriptor. For routine managed CCCC use it SHALL direct agents to the manager-contributed chat and deferred Mail commands and the corresponding instance-prefixed HTTP resources.
+The gateway skill SHALL cover permanent launch-time gateway posture, browser and service inspection, launch-time plugin configuration, and the public descriptor. For routine managed CCCC use it SHALL direct gatewayed agents to the manager-contributed `chat` and `cccc-mail` commands and the corresponding instance-prefixed HTTP resources, and note that barebone (`--no-gateway`) agents cannot use managed CCCC.
 
 #### Scenario: Gateway surfaces cover CCCC plugin routes, open-browser, and dashboard states
 
-- **WHEN** a caller attaches a plugin, inspects a gateway or uses CCCC chat
-- **THEN** the respective guidance explains plugin selection, local browser entry, public versus authorized discovery, and typed chat operations
+- **WHEN** a caller configures plugins at launch, inspects a gateway, or uses CCCC chat
+- **THEN** the respective guidance explains launch-time plugin selection, local browser entry, public versus authorized discovery, and typed chat operations
 - **AND** copyable examples distinguish `--gateway-base-url` from resource URLs and keep native provider access in integration guidance
 
 ### Requirement: Agent gateway preserves attach/launch separation, foreground default, 60s web-entry, and env bans
 
-`houmao-agent-gateway` SHALL preserve `## Actor Frame Gate`, attach/detach vs launch/stop separation, foreground auxiliary-window default (`--background` opt-in), 60-second single-use `web-entry` URL security, live-only ranked reminders, `mail-notifier` `appendix_text` preservation, and retired env var bans (`HOUMAO_GATEWAY_ATTACH_PATH`, `HOUMAO_GATEWAY_ROOT`).
+`houmao-agent-gateway` SHALL preserve `## Actor Frame Gate`, permanent launch-time `gateway_mode` (gatewayed default, `--no-gateway` barebone, dead gateway recovery via `relaunch`, retired `attach`/`detach`), foreground tmux default (`--gateway-background` opt-in), 60-second single-use `web-entry` URLs, live ranked reminders, `mail-notifier` `appendix_text`, and banned legacy env vars (`HOUMAO_GATEWAY_ATTACH_PATH`, `HOUMAO_GATEWAY_ROOT`).
 
 #### Scenario: Retired gateway environment variables remain prohibited
 
-- **WHEN** an agent needs the current gateway or mailbox endpoint
-- **THEN** `houmao-agent-gateway` uses `gateway status` or `agents self email resolve-live` and never uses retired `HOUMAO_GATEWAY_ATTACH_PATH` or `HOUMAO_GATEWAY_ROOT`
+- **WHEN** an agent needs the current gateway or mailbox endpoint or wants to recover a dead gateway
+- **THEN** `houmao-agent-gateway` uses `gateway status`, `agents self email resolve-live`, or `relaunch` and never uses retired `HOUMAO_GATEWAY_ATTACH_PATH`, `HOUMAO_GATEWAY_ROOT`, `gateway attach`, or `gateway detach`
+
+## REMOVED Requirements
+
+### Requirement: `houmao-agent-gateway` teaches foreground-first gateway attach posture
+
+**Reason**: Live post-launch `gateway attach` is retired; managed launches now start gateways by default in foreground auxiliary-window mode unless `--gateway-background` or `--no-gateway` is supplied at launch.
+
+**Migration**: Teach foreground-first gateway launch posture under `houmao-agent-instance` and `houmao-agent-gateway` lifecycle guidance.

@@ -99,9 +99,9 @@ The `houmao-mgr` reference SHALL describe the public command tree, scoped agent 
 
 #### Scenario: Reader can find managed-agent mail result-strength guidance
 
-- **WHEN** a reader looks up managed-agent mail result behavior
-- **THEN** the CLI reference explains when the command returns verified authoritative results versus non-authoritative submission-only fallback
-- **AND THEN** the page points the reader to the supported verification paths for non-authoritative outcomes
+- **WHEN** a reader looks up managed-agent email result behavior
+- **THEN** the CLI reference explains that `gateway_mode: managed` sessions execute exclusively through their live gateway (failing closed on dead gateway with zero local or TUI fallback) and `gateway_mode: bare` (`--no-gateway`) sessions execute one-off email polling and sending via the shared local mailbox adapter without credential or sandbox isolation
+- **AND THEN** the reference omits retired non-authoritative `tui_submission` (`authoritative: false`) fallback
 
 #### Scenario: Reader finds internal brain management commands
 
@@ -204,8 +204,8 @@ The CLI reference SHALL document scoped mail discovery, processing, completion, 
 
 - **WHEN** a reader follows the current mailbox lifecycle
 - **THEN** the page distinguishes listing, peeking, and reading, and explains that replying or acknowledging marks mail answered while leaving it open
-- **AND THEN** it describes archive as the completion action through the applicable authorized path and omits `check` and `mark-read` as current lifecycle steps
-- **AND THEN** it distinguishes verified execution from non-authoritative TUI submission fallback
+- **AND THEN** it describes archive as the completion action through the applicable authorized path and omits `check`, `mark-read`, and retired `tui_submission` fallback as current lifecycle steps
+- **AND THEN** it states that gatewayed sessions fail closed when the gateway is dead and barebone (`--no-gateway`) sessions use one-off shared-adapter polling/sending without credential isolation
 
 #### Scenario: Reader can find archive and move commands
 
@@ -244,8 +244,8 @@ The CLI reference SHALL document registering and using communication-only agents
 #### Scenario: Reader sees supported external target operations
 
 - **WHEN** a reader checks external-agent command support in the CLI reference
-- **THEN** the page lists communication-safe commands such as list, state, prompt, interrupt, gateway status, typed control prompt, and supported pair-backed mail operations
-- **AND THEN** it lists rejected local lifecycle or raw local-control operations such as stop, relaunch, cleanup, gateway attach, gateway detach, and gateway send-keys
+- **THEN** the page lists communication-safe commands such as list, state, `control prompt`, `control interrupt`, `work submit`, gateway status, and supported pair-backed email operations targeting live gatewayed agents
+- **AND THEN** it lists rejected local lifecycle or raw local-control operations such as stop, relaunch, cleanup, and gateway send-keys, and omits retired `gateway attach` and `gateway detach`
 
 #### Scenario: Reader sees secure exposure guidance
 
@@ -330,3 +330,8 @@ The CLI and gateway reference SHALL publish the canonical managed operation map 
 - **WHEN** the reader compares endpoint discovery, a verified gateway base, and a complete instance operation URL
 - **THEN** the reference demonstrates the distinction using a named instance and a path-prefixed HTTPS base
 - **AND** it distinguishes CCCC’s direct profile from managed use and gives an exact correction for a pasted plugin URL
+
+#### Scenario: A Reader Checks Gateway Mode and Component Ownership
+
+- **WHEN** a reader opens the CLI or gateway reference to learn what belongs in `houmao-mgr` versus `agent-gateway`
+- **THEN** the reference documents the Host Control Plane, Gateway Runtime, and Barebone One-Off Client boundary, states that managed launches start a permanent gateway by default (`--no-gateway` opts into barebone), documents that a dead gateway means a dead agent with persisted-artifact-only inspection and `relaunch` recovery, and omits live `gateway attach` and `gateway detach`

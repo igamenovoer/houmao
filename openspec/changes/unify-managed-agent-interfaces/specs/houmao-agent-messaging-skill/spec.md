@@ -26,11 +26,11 @@ That packaged skill SHALL remain the canonical Houmao-owned skill for communicat
 
 That packaged skill SHALL delegate the following operations to their owning routines:
 
-- managed-agent launch, join, stop, relaunch, and cleanup
+- managed-agent launch, stop, relaunch, and cleanup
 - project specialist and project agent authoring and lifecycle commands
 - ordinary mailbox status, reads, writes, and archive
 - filesystem or Stalwart mailbox transport internals
-- gateway attach and detach
+- launch-time gateway posture and gateway-only services (reminders, mail-notifier, web/terminal entry)
 
 #### Scenario: Installed skill points the agent at supported communication surfaces
 
@@ -170,13 +170,13 @@ The skill SHALL prefer `houmao-mgr agents ...` and managed-agent `/houmao/agents
 
 #### Scenario: Gateway is detached for a normal prompt
 
-- **WHEN** a direct conversational turn is explicitly requested and the target has no live gateway
-- **THEN** the skill uses the scoped managed-agent prompt command through the recorded owner route if authorized and available
-- **AND THEN** it reports unavailability when no authorized owner route can admit the prompt
+- **WHEN** a direct conversational turn is requested against a `gateway_mode: managed` target whose gateway is dead
+- **THEN** the skill reports `gateway_dead` and directs recovery to `relaunch` without falling back to local execution
+- **AND THEN** when targeting an explicitly `--no-gateway` (`gateway_mode: bare`) local agent, the skill uses unserialized immediate `control prompt` and never sends `work submit` or queued dispatch
 
 ### Requirement: Messaging Guidance Distinguishes Typed Requests From Direct Control
 
-The skill's `commands/request.md` SHALL use the typed work-request command through a verified gateway or qualified direct passive path. It SHALL select the path and proof before submission and explain eligibility for default admission. Direct prompts, native slash commands, and interruption SHALL require explicit intent and applicable authority. Observation, raw keys, and admission overrides SHALL retain separate effects.
+The skill's `commands/request.md` SHALL route `work submit` exclusively through a target's live verified gateway (directly or via passive gateway proxy), allowing barebone agents to act as senders while rejecting barebone or dead-gateway targets. Direct prompts, native slash commands, interruption, raw keys, and overrides SHALL keep their distinct intent and authorization.
 
 #### Scenario: Alice Requests That Bob Review a Patch
 
@@ -232,16 +232,15 @@ The skill's `commands/request.md` SHALL use the typed work-request command throu
 
 #### Scenario: Carol Sends Wrapped Work to Bob Through the Passive Server
 
-- **WHEN** Bob's gateway is detached and Carol chooses a qualified direct passive work-request path
-- **THEN** the routine uses the typed request command and reports the admission or handoff evidence from the passive server
-- **AND THEN** the routine preserves the distinction among accepted work, confirmed handoff, and eventual task completion
+- **WHEN** Carol (including a `gateway_mode: bare` sender) submits `work submit` for gatewayed Bob through the passive server's gateway proxy
+- **THEN** the routine forwards through Bob's live gateway and preserves the distinction among accepted work, confirmed handoff, and eventual task completion
+- **AND THEN** if Bob's gateway is dead or Bob is barebone, the routine reports the refusal without any detached direct-passive fallback
 
 #### Scenario: Carol Contacts Bob While His Gateway Is Detached
 
-- **WHEN** Carol wants to ask detached Bob to review a patch and chooses mail for the handoff
-- **THEN** the routine uses Carol's own sender binding and Bob's verified mailbox address
-- **AND THEN** it reports the mail transport's outcome without contacting Bob's gateway to check recipient permissions
-- **AND THEN** it explains that Bob's backend applies its configured placement policy while his gateway is detached
+- **WHEN** Carol wants to reach `gateway_mode: managed` Bob while Bob's gateway is dead
+- **THEN** `work submit` and `control prompt` fail closed with `gateway_dead`
+- **AND THEN** if Carol chooses ordinary email instead, the routine sends through Carol's own sender binding to Bob's verified mailbox address while Bob's backend applies its configured placement policy independently of Bob's gateway
 
 ## ADDED Requirements
 

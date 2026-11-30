@@ -58,12 +58,12 @@ Verified self and explicitly selected agent operations SHALL use `agents self` a
 
 ### Requirement: Self mail uses verified runtime routing for notifier rounds
 
-`agents self email` SHALL derive routing from the verified manifest and current mailbox binding. The CLI SHALL preserve gateway authorization and binding checks and use runtime-owned mailbox authority for eligible local fallback. Ordinary mailbox operations SHALL respect the backend's placement controls on a protected binding.
+`agents self email` SHALL route strictly by the verified manifest's immutable `gateway_mode` and current mailbox binding: `gateway_mode: managed` runs exclusively via `/v1/email/*` (failing closed when dead, with zero local or TUI fallback), while `gateway_mode: bare` runs one-off polling and sending via the shared mailbox adapter under local OS permissions. Both modes SHALL honor protected-binding placement controls.
 
 #### Scenario: A Web agent completes a notifier round after launch
 
-- **WHEN** a managed Web agent with an attached authorized gateway verifies identity and processes its notified mail with the definition directory unavailable
-- **THEN** `agents self email` can report status, list, read, and reply using the current binding
+- **WHEN** a managed Web agent (`gateway_mode: managed`) with a live gateway verifies identity and processes its notified mail with the definition directory unavailable
+- **THEN** `agents self email` reports status, lists, reads, and replies exclusively through the gateway using the current binding
 - **AND THEN** ordinary archive succeeds only where the selected binding permits ordinary placement changes
 - **AND THEN** mailbox commands use the verified runtime and current binding to establish the target
 
@@ -76,11 +76,21 @@ Verified self and explicitly selected agent operations SHALL use `agents self` a
 
 - **WHEN** an agent tries an ordinary move, archive, or placement-changing mark on a protected binding
 - **THEN** the CLI reports that the selected binding reserves placement for its backend
-- **AND THEN** a detached gateway or available local route leaves the backend's placement controls in force
+- **AND THEN** both gatewayed and barebone paths leave the backend's placement controls in force
+
+#### Scenario: A managed agent’s gateway dies before self email runs
+
+- **WHEN** a `gateway_mode: managed` agent’s gateway process is dead and the agent runs `agents self email list --channel offline`
+- **THEN** the command fails closed with `gateway_dead` and does not fall back to local mailbox execution or TUI submission
+
+#### Scenario: A barebone agent polls and sends email directly
+
+- **WHEN** an explicitly `--no-gateway` (`gateway_mode: bare`) agent runs `agents self email list --channel offline` or `email send --channel offline`
+- **THEN** `houmao-mgr` executes the one-off operation directly through the shared mailbox adapter under the agent process’s own OS permissions
 
 ### Requirement: Single Scope Sends Work Requests Without Recipient Enrollment
 
-`agents single --agent-id ID work submit --text TEXT` SHALL submit an attributed task to the selected verified gateway or an explicitly selected qualified passive endpoint. Resolve caller proof and transport before dispatch. Preserve requester permissions, anonymous/open policy, service and detached outcomes, and source identity.
+`agents single --agent-id ID work submit --text TEXT` SHALL submit an attributed task exclusively to a `gateway_mode: managed` target's live verified gateway (directly or via passive gateway proxy), preserving caller proof, requester policy, and attribution. Barebone (`--no-gateway`) agents MAY act as senders against gatewayed targets; targeting a barebone agent or dead gateway SHALL fail before dispatch.
 
 #### Scenario: Alice Requests Work From Bob Across Accounts
 
@@ -101,13 +111,18 @@ Verified self and explicitly selected agent operations SHALL use `agents self` a
 
 #### Scenario: Carol Requests Work From Detached Bob Through Passive Ingress
 
-- **WHEN** Carol selects a verified passive endpoint for Bob and Bob has a qualified detached native path
-- **THEN** the command submits the typed work request with the selected proof or unsigned admission
-- **AND THEN** it reports the passive request reference and known admission or handoff without revealing Bob's private output
+- **WHEN** Carol invokes `work submit` targeting a `gateway_mode: bare` Bob or a `gateway_mode: managed` Bob whose gateway is dead (directly or through a passive endpoint)
+- **THEN** the CLI fails with `gateway_required` (pointing to local `control prompt` or gatewayed launch) or `gateway_dead` (pointing to `relaunch`)
+- **AND THEN** it performs no detached direct-passive fallback, unsigned retry, native prompt, terminal input, or mail retry
+
+#### Scenario: A Barebone Agent Sends a Work Request to a Gatewayed Peer
+
+- **WHEN** a `gateway_mode: bare` agent invokes `houmao-mgr agents single --agent-id <bob-id> work submit --text "Review PR 42"` targeting gatewayed Bob
+- **THEN** `houmao-mgr` uses its normal gateway client path to verify Bob's gateway and submit the attributed work request under Bob's access policy
 
 #### Scenario: The Request Lane Is Unavailable
 
-- **WHEN** the selected path is unavailable, the selected proof fails, or the target refuses the work-request effect
+- **WHEN** the selected gateway path is unavailable, the selected proof fails, or the target refuses the work-request effect
 - **THEN** the CLI reports the outcome on that path
 - **AND THEN** it performs no unsigned, other-path, native prompt, terminal input, or mail retry
 
@@ -158,14 +173,14 @@ Commands that act on a terminal SHALL verify the owning tmux session. Supported 
 #### Scenario: Self scope omits destructive lifecycle controls
 
 - **WHEN** an operator runs `houmao-mgr agents self --help`
-- **THEN** the help output lists current-session `prompt`, `interrupt`, and `relaunch`
+- **THEN** the help output lists current-session `control` (`prompt`, `interrupt`) and `relaunch`
 - **AND THEN** it omits manual adoption and destructive lifecycle commands `stop` and `cleanup`
 - **AND THEN** the documentation directs selected-agent stopped/degraded relaunch recovery, stop, and cleanup to `houmao-mgr agents single --agent-id <id> ...` or `houmao-mgr agents single --agent-name <name> ...`
 
 #### Scenario: A Detached Hermes Tool Uses the Self Scope
 
-- **WHEN** a current managed Hermes service or TUI tool invokes `agents self identity`, `agents self state`, or a supported self mail command outside tmux
-- **THEN** the command targets the verified current managed runtime without accepting an explicit agent selector
+- **WHEN** a current managed Hermes service or TUI tool invokes `agents self identity`, `agents self state`, or a supported self email command outside tmux
+- **THEN** the command targets the verified current managed runtime without accepting an explicit agent selector and routes live operations through its launch-coupled gateway (or shared adapter if launched with `--no-gateway`)
 - **AND THEN** terminal-specific operations continue to require their own supported authority
 
 ## ADDED Requirements

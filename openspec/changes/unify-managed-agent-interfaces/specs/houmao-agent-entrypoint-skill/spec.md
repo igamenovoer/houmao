@@ -16,7 +16,7 @@ The entrypoint SHALL route managed team communication to `agents self chat`, add
 
 ### Requirement: Agent Orientation Names a Discoverable Starting Point
 
-Managed orientation SHALL give the `houmao-mgr agents self --help` entrypoint and distinguish it from live `agents self capabilities`. An agent SHALL be able to find normal messaging commands through the installed CLI without locating a private skill path or reconstructing a gateway URL.
+Managed orientation SHALL give `houmao-mgr agents self --help`, distinguish it from `agents self capabilities`, and explain default gatewayed posture (`gateway_mode: managed`, fail-closed when dead) versus explicit barebone mode (`--no-gateway`, one-off outbound sender and local email only). Agents SHALL discover routine commands through the CLI without private skill paths or manual gateway URLs.
 
 #### Scenario: A Managed Peer Has Never Used Team Chat
 

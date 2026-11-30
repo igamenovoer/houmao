@@ -158,63 +158,6 @@ The skill guidance SHALL NOT require the agent to:
 - **THEN** that skill points the agent at `houmao-mgr agents self email resolve-live`
 - **AND THEN** the skill does not instruct the agent to enumerate unrelated tmux environment state or invoke a direct Python-module resolver entrypoint
 
-### Requirement: Projected mailbox system skills keep routine attached-session actions on the shared gateway facade
-
-When a live gateway exposes the shared `/v1/email/*` mailbox surface for a mailbox-enabled session, the projected mailbox system skills SHALL use the shared gateway facade for ordinary mailbox work.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-Projected mailbox system skills for filesystem and `stalwart` SHALL resolve current mailbox state through `houmao-mgr agents self email resolve-live` and use a runtime-owned client for live calls. Managed self commands SHALL sign the challenge with the current generation's key. Scoped admins SHALL use an explicit signing key. Skill text, resolver output, and shell examples SHALL omit keys, proof material, and private credential references.
-
-The skills SHALL use the existing separately authorized manager path for ordinary mailbox work when the live gateway is absent. Ordinary mailbox calls through this path SHALL respect the backend's placement restrictions on a protected binding. An admission refusal or unavailable policy from a protected gateway SHALL end the request. Lifecycle actions SHALL retain the selected channel and expected binding. Manager lifecycle commands SHALL include `--channel offline|online`.
-
-Ordinary mailbox work includes:
-
-- checking unread mail
-- sending one new message
-- replying to one existing message
-- marking one processed message read
-
-When projected mailbox skills use `houmao-mgr agents self email ...` without a live gateway, they SHALL preserve the manager command's authority-aware result:
-
-- `authoritative: true` means Houmao verified the mailbox outcome through manager-owned or gateway-backed execution
-- `authoritative: false` means Houmao submitted the request through a TUI-mediated path and separate verification is required
-
-Thin session-local helpers SHALL delegate to the runtime-owned gateway client or maintained `houmao-mgr` mailbox commands. For attached filesystem and `stalwart` sessions, the routine fallback SHALL be manager-owned and transport-neutral.
-
-#### Scenario: Attached mailbox session uses the shared gateway facade when available
-
-- **WHEN** a mailbox-enabled session has a live attached gateway exposing `/v1/email/*`
-- **THEN** the skill resolves the current endpoint through `houmao-mgr agents self email resolve-live`
-- **AND THEN** its runtime-owned client signs the request challenge with the current generation's self key
-
-#### Scenario: Mailbox session without gateway falls back to `houmao-mgr agents mail`
-
-- **WHEN** a mailbox-enabled session has no live shared gateway mailbox facade and the caller has existing manager authority
-- **THEN** the skill directs the agent to use `houmao-mgr agents self email ...` for routine mailbox work
-- **AND THEN** the manager uses the established transport-neutral path
-
-#### Scenario: Protected gateway refuses mailbox access
-
-- **WHEN** the runtime-owned client receives an authentication or authorization failure for a protected mailbox operation
-- **THEN** it surfaces the refusal as the request outcome
-- **AND THEN** neither a local transport nor an admin binding is used as fallback
-
-#### Scenario: Non-authoritative manager fallback result triggers explicit verification
-
-- **WHEN** the manager returns `authoritative: false` for routine send or reply
-- **THEN** the skill treats the result as submission-only
-- **AND THEN** it verifies the result through supported mailbox state before treating delivery as complete
-
-#### Scenario: Thin shell helpers stay wrappers over supported surfaces
-
-- **WHEN** a projected mailbox skill provides a shell helper for local gateway work
-- **THEN** that helper delegates to the runtime-owned client or maintained scoped mailbox commands
-- **AND THEN** the same target and credential selection governs the operation
-
 ### Requirement: Unified ordinary-mailbox skill uses the manager-owned live resolver as the ordinary gateway discovery contract
 
 Projected runtime-owned mailbox skills SHALL direct agents to the manager-owned live resolver `houmao-mgr agents self email resolve-live` only when current prompt or context does not already provide the exact current gateway base URL needed for shared `/v1/email/*` mailbox operations.
@@ -261,3 +204,28 @@ Projected runtime-owned mailbox skills SHALL NOT present `python -m houmao.agent
 - **WHEN** a managed agent replies to or attaches files for a notified email during a gateway round
 - **THEN** the workflow uses the CLI `message_ref` or HTTP `message.message_ref` for a same-binding `peek` when needed, and treats offline deposit and provider submission as distinct transport outcomes
 - **AND THEN** a `mail.reply` or `mail.attachment.owner_file` denial or an unconfirmed required reply leaves the message open for follow-up
+
+## ADDED Requirements
+
+### Requirement: Projected mailbox system skills route routine email strictly by permanent gateway mode
+
+Projected mailbox skills SHALL resolve current state via `houmao-mgr agents self email resolve-live` and route `gateway_mode: managed` sessions exclusively through `/v1/email/*` (failing closed on `gateway_dead` or auth refusal, with zero local or TUI fallback). Only explicit `--no-gateway` (`gateway_mode: bare`) sessions SHALL use one-off shared-adapter `agents self email` commands under local OS permissions.
+
+#### Scenario: Gatewayed mailbox session uses the shared gateway facade
+
+- **WHEN** a `gateway_mode: managed` mailbox-enabled session runs ordinary email work (list, read, send, reply, mark)
+- **THEN** the skill routes through `/v1/email/*` signed with the current generation's self key without exposing credentials
+- **AND THEN** a dead gateway or authorization refusal ends the request with zero local-transport, admin-binding, or TUI fallback
+
+#### Scenario: Barebone mailbox session uses one-off shared-adapter email commands
+
+- **WHEN** an explicitly `--no-gateway` (`gateway_mode: bare`) session runs ordinary email polling or sending
+- **THEN** the skill directs the agent to `houmao-mgr agents self email ... --channel offline|online` through the shared adapter under local OS permissions while preserving protected-binding placement rules and noting no mail-notifier or credential isolation
+
+## REMOVED Requirements
+
+### Requirement: Projected mailbox system skills keep routine attached-session actions on the shared gateway facade
+
+**Reason**: Replaced by `Projected mailbox system skills route routine email strictly by permanent gateway mode`, retiring dead-gateway fallback and `authoritative: false` TUI submission.
+
+**Migration**: Route gatewayed sessions strictly through `/v1/email/*` (fail closed on dead gateway) and confine shared-adapter local email to explicit `--no-gateway` barebone sessions.

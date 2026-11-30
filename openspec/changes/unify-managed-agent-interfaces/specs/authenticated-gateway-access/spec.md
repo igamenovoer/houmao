@@ -36,3 +36,19 @@ The harness SHALL sign and verify the exact operation, target, caller, instance,
 
 - **WHEN** the caller has only `agent.request.submit` and sends verbatim control input or a legacy generic control envelope
 - **THEN** admission enforces the direct control permission and its native effects, and the caller cannot gain those permissions by using a public notice or the passive proxy
+
+### Requirement: Dead Gateways Fail Closed and Never Fall Open to Barebone Mode
+
+Local barebone execution SHALL require an immutable `gateway_mode: bare` manifest written by an explicit `--no-gateway` launch. A `gateway_mode: managed` agent whose gateway is dead SHALL fail closed on every live operation without falling back to local control, `manager_direct` email, or TUI submission. Barebone agents SHALL remain explicitly unguarded without gateway AuthZ or credential isolation.
+
+#### Scenario: A protected gateway crashes
+
+- **WHEN** a `gateway_mode: managed` agent’s gateway process terminates and a local caller invokes `control prompt` or `email send`
+- **THEN** the CLI reads `gateway_mode: managed`, detects the dead gateway, and refuses the operation with `gateway_dead`
+- **AND THEN** no local controller or shared mailbox adapter bypasses the dead gateway’s policy
+
+#### Scenario: A barebone agent runs local email or outbound calls
+
+- **WHEN** an agent launched explicitly with `--no-gateway` (`gateway_mode: bare`) polls or sends email or sends a request to a gatewayed peer
+- **THEN** outbound calls to a gatewayed peer still pass through the target’s full gateway proof and authorization checks
+- **AND THEN** barebone local email executes under the calling process’s own OS permissions without gateway credential isolation

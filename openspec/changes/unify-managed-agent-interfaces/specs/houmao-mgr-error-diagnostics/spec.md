@@ -63,3 +63,18 @@ Managed CLI and HTTP errors SHALL identify the operation, recognized field, appl
 - **WHEN** a CLI caller cannot tell whether its send committed
 - **THEN** the response includes the original operation ID, `dispatch_outcome=unknown`, and the exact reconcile command
 - **AND** it gives no instruction to submit a fresh send as a correction
+
+#### Scenario: A Managed Agent’s Gateway Is Dead
+
+- **WHEN** a caller invokes a live operation against a `gateway_mode: managed` agent whose gateway process is dead
+- **THEN** the diagnostic returns `code=gateway_dead`, reports zero local fallback, and directs the caller to persisted artifact inspection (`state`, `usage`, saved `turn` logs) or `relaunch`
+
+#### Scenario: A Barebone Agent Invokes a Gateway-Only Capability
+
+- **WHEN** a caller invokes `chat`, `cccc-mail`, `work submit` targeting a bare agent, `files`, `memory`, `reminders`, `mail-notifier`, or `gateway send-keys` against a `gateway_mode: bare` agent
+- **THEN** the error reports `code=gateway_required`, explains that barebone (`--no-gateway`) agents do not host gateway services or queues, and directs the caller to relaunch without `--no-gateway`
+
+#### Scenario: A Caller Invokes Retired Gateway Attach or Detach
+
+- **WHEN** a caller runs `agents single ... gateway attach` or `gateway detach`
+- **THEN** the CLI returns a non-executing migration diagnostic explaining that gateway mode is set permanently at launch (gatewayed by default, `--no-gateway` for barebone) and directing recovery of a dead gateway to `relaunch`
