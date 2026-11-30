@@ -4,6 +4,21 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.2.1] - 2026-11-30
+
+### Fixed
+
+- **Hermes service startup diagnostics.** When a managed Hermes service launch or relaunch reaches its 45-second deadline, `houmao-mgr` now reports the last startup step recorded for that attempt. If the step is unknown, the error identifies the outstanding wait for readiness. A verified private provider log is retained through rollback, and the error tells the operator where to open it. [Hermes service reference](https://igamenovoer.github.io/houmao/reference/run-phase/hermes-modes/#service) · [Issue #106](https://github.com/igamenovoer/houmao/issues/106)
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.2.1'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.1
+```
+
+[Compare v3.2.0 and v3.2.1](https://github.com/igamenovoer/houmao/compare/v3.2.0...v3.2.1)
+
 ## [3.2.0] - 2026-11-30
 
 ### Added
