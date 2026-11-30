@@ -116,16 +116,16 @@ Use `role-put` with one `--permission RESOURCE ACTION` per effect, then use `rol
 The source can now issue a signed request to the independently selected remote target. Obtain the target URL, execution context ID, runtime incarnation, and listener presence ID from trusted target deployment and discovery records. For a private TLS deployment, supply the independently provisioned CA bundle with `--ca-bundle`.
 
 ```bash
-houmao-mgr --print-json agents single --agent-id "$TARGET_AGENT_ID" access request \
-    --url "$TARGET_GATEWAY_URL" --context-id "$TARGET_CONTEXT_ID" \
+houmao-mgr --print-json internals gateway call --agent-id "$TARGET_AGENT_ID" \
+    --gateway-base-url "$TARGET_GATEWAY_URL" --context-id "$TARGET_CONTEXT_ID" \
     --generation "$TARGET_GENERATION" --presence "$TARGET_GATEWAY_PRESENCE" \
     GET /v1/status
 ```
 
-Run `access request` from the current managed source, or pass `--source-agent-id` to select a locally owned source, including a stopped one. The client verifies the selected gateway before it uses the source key. A changed target generation or listener requires a fresh trusted selection. `access request` supports protected gateway JSON operations. Use `--body` with a JSON object file or `-` for standard input.
+Run `internals gateway call` from the current managed source, or pass `--source-agent-id` to select a locally owned source, including a stopped one. The client verifies the selected gateway before it uses the source key. A changed target generation or listener requires a fresh trusted selection. `internals gateway call` supports protected gateway JSON operations. Use `--body` with a JSON object file or `-` for standard input.
 
 ## Change a Live Admin Roster
 
-Use `access admin-add --first --signer "$PROPOSED_PRIVATE_KEY" --public-key "$PROPOSED_PUBLIC_KEY" --principal operator` to enroll the first key. For subsequent additions, omit `--first` and use a current admin key as `--signer`. `access admin-remove KEY_ID --signer "$CURRENT_ADMIN_KEY"` removes only the selected admin qualification. Both commands use the attached owner-local gateway by default and accept `--url` with the exact remote coordinates shown above.
+Use `access admin-add --first --signer "$PROPOSED_PRIVATE_KEY" --public-key "$PROPOSED_PUBLIC_KEY" --principal operator` to enroll the first key. For subsequent additions, omit `--first` and use a current admin key as `--signer`. `access admin-remove KEY_ID --signer "$CURRENT_ADMIN_KEY"` removes only the selected admin qualification. Both commands use the attached owner-local gateway by default and accept `--gateway-base-url` with the exact remote coordinates shown above.
 
 After a confirmed removal, the CLI reads the current roster mode. If that observation fails, it reports `admin_mode` as `unknown` alongside the confirmed removal. The mutation runs once.

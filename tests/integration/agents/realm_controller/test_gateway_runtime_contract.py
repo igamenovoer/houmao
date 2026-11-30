@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import time
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any, Callable, cast
 from urllib import request
 
@@ -17,7 +18,8 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from houmao.agents.realm_controller import cli
+from houmao.agents.realm_controller import cli, runtime as runtime_module
+from houmao.agents.realm_controller.backends.headless_runner import _libc_pidfd_call
 from houmao.agents.realm_controller.backends.dispatch_control import HeadlessDispatchControl
 from houmao.agents.realm_controller.backends.headless_base import (
     HeadlessInteractiveSession,
@@ -31,11 +33,9 @@ from houmao.agents.realm_controller.gateway_storage import (
     gateway_paths_from_manifest_path,
     read_gateway_notifier_audit_records,
     read_pid_file,
-    write_gateway_desired_config,
 )
 from houmao.agents.realm_controller.gateway_client import GatewayClient, GatewayEndpoint
 from houmao.agents.realm_controller.gateway_models import (
-    GatewayDesiredConfigV1,
     GatewayMailMessageRequestV1,
     GatewayMailNotifierPutV1,
     GatewayReminderCreateBatchV1,
@@ -185,20 +185,6 @@ def _run_cli_json(
     captured = capsys.readouterr()
     payload = json.loads(captured.out) if captured.out.strip() else {}
     return exit_code, cast(dict[str, Any], payload), captured.err
-
-
-def _run_cli_events(
-    capsys: pytest.CaptureFixture[str],
-    argv: list[str],
-) -> tuple[int, list[dict[str, Any]], str]:
-    """Run the CLI and parse newline-delimited JSON events from stdout."""
-
-    exit_code = cli.main(argv)
-    captured = capsys.readouterr()
-    payload = [
-        cast(dict[str, Any], json.loads(line)) for line in captured.out.splitlines() if line.strip()
-    ]
-    return exit_code, payload, captured.err
 
 
 def _rewrite_manifest_terminal_id(manifest_path: Path, *, terminal_id: str) -> None:
@@ -550,32 +536,51 @@ def _install_gateway_runtime_fakes(
     )
 
 
-def _best_effort_cleanup_gateway(manifest_path: Path) -> None:
-    """Terminate any still-running gateway process for the addressed session."""
-
+def _signal_fixture_gateway(manifest_path: Path, sig: signal.Signals) -> bool:
+    """Pin the detached child's PID and verify its executable arguments before signaling."""
     paths = gateway_paths_from_manifest_path(manifest_path)
-    if paths is None:
-        return
+    assert paths is not None
     pid = read_pid_file(paths.pid_path)
     if pid is None:
-        return
+        return False
     try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        return
-    time.sleep(0.1)
+        descriptor = _libc_pidfd_call("pidfd_open", pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        expected = [
+            b"-m",
+            b"houmao.agents.realm_controller.gateway_service",
+            b"--gateway-root",
+            os.fsencode(paths.gateway_root),
+        ]
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except FileNotFoundError:
+            return False
+        if not any(args[index : index + len(expected)] == expected for index in range(len(args))):
+            return False
+        _libc_pidfd_call("pidfd_send_signal", descriptor, sig, None, 0)
+        return True
+    finally:
+        os.close(descriptor)
 
 
-def _force_detached_gateway_execution(manifest_path: Path) -> None:
-    """Force detached-process execution for REST-backed gateway integration tests."""
+@pytest.fixture(autouse=True)
+def cleanup_spawned_listeners(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Retire every real detached gateway this test allocated, including partial setup."""
+    manifests: list[Path] = []
+    start = runtime_module._start_gateway_process
 
-    paths = gateway_paths_from_manifest_path(manifest_path)
-    if paths is None:
-        raise AssertionError("Gateway paths could not be resolved for detached execution setup.")
-    write_gateway_desired_config(
-        paths.desired_config_path,
-        GatewayDesiredConfigV1(desired_execution_mode="detached_process"),
-    )
+    def remember_child(*, controller: Any, **kwargs: Any) -> int:
+        """Register session ownership before the child can enter its startup wait."""
+        manifests.append(controller.manifest_path)
+        return start(controller=controller, **kwargs)
+
+    monkeypatch.setattr(runtime_module, "_start_gateway_process", remember_child)
+    yield
+    for manifest in manifests:
+        _signal_fixture_gateway(manifest, signal.SIGTERM)
 
 
 def _assert_raw_cao_start_session_is_retired(
@@ -591,6 +596,7 @@ def _assert_raw_cao_start_session_is_retired(
     brain_manifest_path = _seed_brain_manifest(agent_def_dir, tmp_path)
     argv = [
         "start-session",
+        "--gateway-background",
         "--agent-def-dir",
         str(agent_def_dir),
         "--runtime-root",
@@ -639,6 +645,7 @@ def _start_headless_gateway_cli_session(
 
     argv = [
         "start-session",
+        "--gateway-background",
         "--agent-def-dir",
         str(agent_def_dir),
         "--runtime-root",
@@ -689,7 +696,6 @@ def test_start_session_rejects_retired_raw_cao_backend_even_with_gateway_auto_at
             capsys,
             tmp_path,
             extra_args=[
-                "--gateway-auto-attach",
                 "--gateway-host",
                 "127.0.0.1",
                 "--gateway-port",
@@ -737,21 +743,22 @@ def test_launch_python_api_threads_complete_plugin_selection(
         working_directory=tmp_path,
         agent_identity=headless.m_session_name,
         gateway_auto_attach=True,
+        gateway_execution_mode_override="detached_process",
         gateway_plugins=selection,
     )
-    assert controller.gateway_auto_attach_error is None
+    assert controller.gateway_mode == "managed"
     assert observed == [selection]
     paths = gateway_paths_from_manifest_path(controller.manifest_path)
     assert paths is not None
     assert load_gateway_desired_config(paths.desired_config_path).desired_plugins == selection
 
 
-def test_runtime_owned_headless_attach_uses_persisted_gateway_defaults(
+def test_runtime_owned_headless_launch_uses_persisted_gateway_defaults(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """Later headless attach should resolve host and port from persisted defaults."""
+    """Resolve the initial listener host and port from the launch defaults."""
 
     agent_def_dir = tmp_path / "repo"
     runtime_root = tmp_path / "runtime"
@@ -787,6 +794,7 @@ def test_runtime_owned_headless_attach_uses_persisted_gateway_defaults(
         capsys,
         [
             "start-session",
+            "--gateway-background",
             "--agent-def-dir",
             str(agent_def_dir),
             "--runtime-root",
@@ -806,34 +814,20 @@ def test_runtime_owned_headless_attach_uses_persisted_gateway_defaults(
     assert start_exit == 0, start_err
     assert start_err == ""
 
-    manifest_path = Path(str(start_payload["session_manifest"]))
-    attach_exit, attach_payload, attach_err = _run_cli_json(
-        capsys,
-        [
-            "attach-gateway",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-        ],
-    )
-
-    assert attach_exit == 0
-    assert attach_err == ""
-    assert attach_payload["status"] == "ok"
-    assert attach_payload["gateway_host"] == "127.0.0.1"
-    assert attach_payload["gateway_port"] == 43123
+    assert start_payload["gateway_mode"] == "managed"
+    assert start_payload["gateway_host"] == "127.0.0.1"
+    assert start_payload["gateway_port"] == 43123
     assert captured_attach["host"] == "127.0.0.1"
     assert captured_attach["port"] == 43123
     assert captured_attach["execution_mode"] == "detached_process"
 
 
-def test_runtime_owned_headless_between_turn_attach_rebuilds_internal_attach_contract(
+def test_runtime_owned_headless_launch_publishes_internal_attach_contract(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """Between-turn headless attach should rebuild internal attach metadata from the manifest."""
+    """Restore the internal launch contract from the same running body and manifest."""
 
     agent_def_dir = tmp_path / "repo"
     runtime_root = tmp_path / "runtime"
@@ -868,6 +862,7 @@ def test_runtime_owned_headless_between_turn_attach_rebuilds_internal_attach_con
         capsys,
         [
             "start-session",
+            "--gateway-background",
             "--agent-def-dir",
             str(agent_def_dir),
             "--runtime-root",
@@ -887,46 +882,17 @@ def test_runtime_owned_headless_between_turn_attach_rebuilds_internal_attach_con
     assert start_exit == 0, start_err
     assert start_err == ""
 
-    manifest_path = Path(str(start_payload["session_manifest"]))
-    paths = gateway_paths_from_manifest_path(manifest_path)
-    assert paths is not None
-
-    prompt_exit, prompt_events, prompt_err = _run_cli_events(
-        capsys,
-        [
-            "send-prompt",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-            "--prompt",
-            "between-turn",
-        ],
-    )
-    assert prompt_exit == 0
-    assert prompt_err == ""
-    assert prompt_events[-1]["message"] == "headless:between-turn"
-
+    assert start_payload["gateway_mode"] == "managed"
+    assert start_payload["gateway_host"] == "127.0.0.1"
+    assert start_payload["gateway_port"] == 43123
+    paths = gateway_paths_from_manifest_path(Path(str(start_payload["session_manifest"])))
+    assert paths is not None and paths.attach_path.is_file()
+    attach = json.loads(paths.attach_path.read_text())
+    assert attach["manifest_path"] == start_payload["session_manifest"]
+    assert attach["backend"] == "codex_headless"
     paths.attach_path.unlink()
-    assert not paths.attach_path.exists()
-
-    attach_exit, attach_payload, attach_err = _run_cli_json(
-        capsys,
-        [
-            "attach-gateway",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-        ],
-    )
-
-    assert attach_exit == 0
-    assert attach_err == ""
-    assert attach_payload["status"] == "ok"
-    assert attach_payload["gateway_host"] == "127.0.0.1"
-    assert attach_payload["gateway_port"] == 43123
-    assert paths.attach_path.is_file()
+    captured_attach["controller"].ensure_gateway_capability()
+    assert json.loads(paths.attach_path.read_text()) == attach
     assert captured_attach["host"] == "127.0.0.1"
     assert captured_attach["port"] == 0
 
@@ -936,7 +902,7 @@ def test_runtime_owned_local_interactive_gateway_link_uses_persisted_defaults(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """Later local-interactive gateway start should honor persisted defaults."""
+    """Start the managed local-interactive listener using the persisted defaults."""
 
     agent_def_dir = tmp_path / "repo"
     runtime_root = tmp_path / "runtime"
@@ -972,6 +938,7 @@ def test_runtime_owned_local_interactive_gateway_link_uses_persisted_defaults(
         capsys,
         [
             "start-session",
+            "--gateway-background",
             "--agent-def-dir",
             str(agent_def_dir),
             "--runtime-root",
@@ -993,37 +960,9 @@ def test_runtime_owned_local_interactive_gateway_link_uses_persisted_defaults(
     assert start_exit == 0, start_err
     assert start_err == ""
 
-    manifest_path = Path(str(start_payload["session_manifest"]))
-    offline_exit, offline_status, offline_err = _run_cli_json(
-        capsys,
-        [
-            "gateway-status",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-        ],
-    )
-    assert offline_exit == 0
-    assert offline_err == ""
-    assert offline_status["gateway_health"] == "not_attached"
-
-    attach_exit, attach_payload, attach_err = _run_cli_json(
-        capsys,
-        [
-            "attach-gateway",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-        ],
-    )
-
-    assert attach_exit == 0
-    assert attach_err == ""
-    assert attach_payload["status"] == "ok"
-    assert attach_payload["gateway_host"] == "127.0.0.1"
-    assert attach_payload["gateway_port"] == 43123
+    assert start_payload["gateway_mode"] == "managed"
+    assert start_payload["gateway_host"] == "127.0.0.1"
+    assert start_payload["gateway_port"] == 43123
     assert captured_attach["host"] == "127.0.0.1"
     assert captured_attach["port"] == 43123
     assert captured_attach["execution_mode"] == "detached_process"
@@ -1047,7 +986,7 @@ def test_gateway_http_mail_notifier_routes_follow_manifest_mailbox_contract(
     """Live gateway notifier routes should use the manifest-backed mailbox contract."""
 
     mailbox_root = tmp_path / "mailbox"
-    agent_def_dir, manifest_path, _headless_registry, _tmux_env, _start_payload = (
+    agent_def_dir, manifest_path, _headless_registry, _tmux_env, start_payload = (
         _start_headless_gateway_cli_session(
             monkeypatch,
             capsys,
@@ -1057,28 +996,14 @@ def test_gateway_http_mail_notifier_routes_follow_manifest_mailbox_contract(
     )
     paths = gateway_paths_from_manifest_path(manifest_path)
     assert paths is not None
-    _force_detached_gateway_execution(manifest_path)
 
     try:
-        attach_exit, attach_payload, attach_err = _run_cli_json(
-            capsys,
-            [
-                "attach-gateway",
-                "--agent-def-dir",
-                str(agent_def_dir),
-                "--agent-identity",
-                str(manifest_path),
-                "--gateway-host",
-                "127.0.0.1",
-            ],
-        )
-        assert attach_exit == 0
-        assert attach_err == ""
+        assert start_payload["gateway_mode"] == "managed"
 
         client = GatewayClient(
             endpoint=GatewayEndpoint(
                 host="127.0.0.1",
-                port=int(attach_payload["gateway_port"]),
+                port=int(start_payload["gateway_port"]),
             )
         )
 
@@ -1102,7 +1027,7 @@ def test_gateway_http_mail_notifier_routes_follow_manifest_mailbox_contract(
         assert "mail notifier enabled interval_seconds=60" in log_text
         assert "mail notifier disabled" in log_text
     finally:
-        _best_effort_cleanup_gateway(manifest_path)
+        _signal_fixture_gateway(manifest_path, signal.SIGTERM)
 
 
 def test_gateway_runtime_mail_notifier_repeats_when_prompt_ready_returns(
@@ -1112,6 +1037,11 @@ def test_gateway_runtime_mail_notifier_repeats_when_prompt_ready_returns(
 ) -> None:
     """Manifest-backed notifier polling should repeat for unchanged unread mail."""
 
+    # This case starts the actual service below in-process so it observes the fake native body.
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime._start_gateway_process",
+        lambda **_: 43123,
+    )
     mailbox_root = tmp_path / "mailbox"
     agent_def_dir, manifest_path, headless_registry, _tmux_env, start_payload = (
         _start_headless_gateway_cli_session(
@@ -1122,40 +1052,8 @@ def test_gateway_runtime_mail_notifier_repeats_when_prompt_ready_returns(
         )
     )
 
-    captured_attach: dict[str, object] = {}
-    monkeypatch.setattr(
-        "houmao.agents.realm_controller.runtime._start_gateway_process",
-        lambda *, controller, paths, host, port, execution_mode, tui_tracking_timings: (
-            captured_attach.update(
-                {
-                    "controller": controller,
-                    "paths": paths,
-                    "host": host,
-                    "port": port,
-                    "execution_mode": execution_mode,
-                    "tui_tracking_timings": tui_tracking_timings,
-                }
-            )
-            or port
-        ),
-    )
-
-    attach_exit, _attach_payload, attach_err = _run_cli_json(
-        capsys,
-        [
-            "attach-gateway",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-            "--gateway-host",
-            "127.0.0.1",
-        ],
-    )
-    assert attach_exit == 0
-    assert attach_err == ""
-
-    paths = cast(Any, captured_attach["paths"])
+    paths = gateway_paths_from_manifest_path(manifest_path)
+    assert paths is not None
     message_id = _deliver_unread_mailbox_message(
         mailbox_root,
         message_id="msg-20260316T090000Z-33333333333333333333333333333333",
@@ -1177,7 +1075,7 @@ def test_gateway_runtime_mail_notifier_repeats_when_prompt_ready_returns(
         assert message_id not in first_prompt
         assert "Use the mailbox API below directly for this round." in first_prompt
         assert f"Gateway: `http://127.0.0.1:{runtime.m_port}`" in first_prompt
-        assert "Mailbox API: `GET /v1/mail/status`;" in first_prompt
+        assert "Mailbox API: `GET /v1/email/status`" in first_prompt
 
         prompt_count = len(headless_registry.m_prompts)
         _wait_until(
@@ -1206,31 +1104,17 @@ def test_gateway_http_reminder_routes_are_ephemeral_and_do_not_expand_request_ki
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """Live gateway reminders should stay in memory and not extend `/v1/requests` kinds."""
+    """Keep reminder definitions ephemeral and reject them at the control prompt boundary."""
 
-    agent_def_dir, manifest_path, headless_registry, _tmux_env, _start_payload = (
+    agent_def_dir, manifest_path, headless_registry, _tmux_env, start_payload = (
         _start_headless_gateway_cli_session(monkeypatch, capsys, tmp_path)
     )
-    _force_detached_gateway_execution(manifest_path)
     try:
-        attach_exit, attach_payload, attach_err = _run_cli_json(
-            capsys,
-            [
-                "attach-gateway",
-                "--agent-def-dir",
-                str(agent_def_dir),
-                "--agent-identity",
-                str(manifest_path),
-                "--gateway-host",
-                "127.0.0.1",
-            ],
-        )
-        assert attach_exit == 0
-        assert attach_err == ""
+        assert start_payload["gateway_mode"] == "managed"
 
         endpoint = GatewayEndpoint(
             host="127.0.0.1",
-            port=int(attach_payload["gateway_port"]),
+            port=int(start_payload["gateway_port"]),
         )
         client = GatewayClient(endpoint=endpoint)
 
@@ -1261,7 +1145,7 @@ def test_gateway_http_reminder_routes_are_ephemeral_and_do_not_expand_request_ki
         assert client.list_reminders().reminders == []
 
         invalid_request = request.Request(
-            url=f"http://{endpoint.host}:{endpoint.port}/v1/requests",
+            url=f"http://{endpoint.host}:{endpoint.port}/v1/control/prompt",
             method="POST",
             headers={"Content-Type": "application/json"},
             data=json.dumps(
@@ -1278,7 +1162,7 @@ def test_gateway_http_reminder_routes_are_ephemeral_and_do_not_expand_request_ki
         assert getattr(error, "code", None) == 422
         assert client.list_reminders().reminders == []
     finally:
-        _best_effort_cleanup_gateway(manifest_path)
+        _signal_fixture_gateway(manifest_path, signal.SIGTERM)
 
 
 def test_gateway_http_mail_read_route_marks_message_read_through_live_gateway(
@@ -1297,22 +1181,8 @@ def test_gateway_http_mail_read_route_marks_message_read_through_live_gateway(
             mailbox_root=mailbox_root,
         )
     )
-    _force_detached_gateway_execution(manifest_path)
     try:
-        attach_exit, attach_payload, attach_err = _run_cli_json(
-            capsys,
-            [
-                "attach-gateway",
-                "--agent-def-dir",
-                str(agent_def_dir),
-                "--agent-identity",
-                str(manifest_path),
-                "--gateway-host",
-                "127.0.0.1",
-            ],
-        )
-        assert attach_exit == 0
-        assert attach_err == ""
+        assert start_payload["gateway_mode"] == "managed"
 
         message_id = _deliver_unread_mailbox_message(
             mailbox_root,
@@ -1322,7 +1192,7 @@ def test_gateway_http_mail_read_route_marks_message_read_through_live_gateway(
             ),
             recipient_address=str(start_payload["mailboxes"]["offline"]["binding"]["address"]),
         )
-        endpoint = f"http://127.0.0.1:{int(attach_payload['gateway_port'])}"
+        endpoint = f"http://127.0.0.1:{int(start_payload['gateway_port'])}"
         descriptor = GatewayClient(base_url=endpoint).describe_endpoint()
         signer = Ed25519PrivateKey.generate()
         signer_path = tmp_path / "gateway-mail-admin"
@@ -1378,7 +1248,7 @@ def test_gateway_http_mail_read_route_marks_message_read_through_live_gateway(
             ).fetchone()
         assert row == (1,)
     finally:
-        _best_effort_cleanup_gateway(manifest_path)
+        _signal_fixture_gateway(manifest_path, signal.SIGTERM)
 
 
 def test_gateway_http_mail_notifier_persists_queryable_audit_rows(
@@ -1388,6 +1258,11 @@ def test_gateway_http_mail_notifier_persists_queryable_audit_rows(
 ) -> None:
     """Live gateway notifier polling should persist queryable audit history."""
 
+    # This case starts the actual service below in-process so it observes the fake native body.
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime._start_gateway_process",
+        lambda **_: 43123,
+    )
     mailbox_root = tmp_path / "mailbox"
     agent_def_dir, manifest_path, headless_registry, _tmux_env, start_payload = (
         _start_headless_gateway_cli_session(
@@ -1398,40 +1273,8 @@ def test_gateway_http_mail_notifier_persists_queryable_audit_rows(
         )
     )
 
-    captured_attach: dict[str, object] = {}
-    monkeypatch.setattr(
-        "houmao.agents.realm_controller.runtime._start_gateway_process",
-        lambda *, controller, paths, host, port, execution_mode, tui_tracking_timings: (
-            captured_attach.update(
-                {
-                    "controller": controller,
-                    "paths": paths,
-                    "host": host,
-                    "port": port,
-                    "execution_mode": execution_mode,
-                    "tui_tracking_timings": tui_tracking_timings,
-                }
-            )
-            or port
-        ),
-    )
-
-    attach_exit, _attach_payload, attach_err = _run_cli_json(
-        capsys,
-        [
-            "attach-gateway",
-            "--agent-def-dir",
-            str(agent_def_dir),
-            "--agent-identity",
-            str(manifest_path),
-            "--gateway-host",
-            "127.0.0.1",
-        ],
-    )
-    assert attach_exit == 0
-    assert attach_err == ""
-
-    paths = cast(Any, captured_attach["paths"])
+    paths = gateway_paths_from_manifest_path(manifest_path)
+    assert paths is not None
     message_id = _deliver_unread_mailbox_message(
         mailbox_root,
         message_id="msg-20260316T090000Z-33333333333333333333333333333333",
@@ -1478,7 +1321,7 @@ def test_gateway_http_mail_notifier_persists_queryable_audit_rows(
         assert headless_registry.m_prompts
         latest_prompt = headless_registry.m_prompts[-1]
         assert message_id not in latest_prompt
-        assert "Use the mailbox API below directly for this round." in latest_prompt
+        assert "`GET /v1/email/offline/messages`" in latest_prompt
     finally:
         runtime.shutdown()
 
@@ -1490,33 +1333,26 @@ def test_gateway_status_cleans_up_stale_live_bindings_after_gateway_crash(
 ) -> None:
     """Gateway status should clear stale live bindings after an external crash."""
 
-    agent_def_dir, manifest_path, headless_registry, tmux_env, _start_payload = (
+    agent_def_dir, manifest_path, headless_registry, tmux_env, start_payload = (
         _start_headless_gateway_cli_session(monkeypatch, capsys, tmp_path)
     )
     paths = gateway_paths_from_manifest_path(manifest_path)
     assert paths is not None
-    _force_detached_gateway_execution(manifest_path)
 
     try:
-        attach_exit, attach_payload, attach_err = _run_cli_json(
-            capsys,
-            [
-                "attach-gateway",
-                "--agent-def-dir",
-                str(agent_def_dir),
-                "--agent-identity",
-                str(manifest_path),
-                "--gateway-port",
-                str(_pick_unused_loopback_port()),
-            ],
-        )
-        assert attach_exit == 0
-        assert attach_err == ""
-        assert attach_payload["status"] == "ok"
+        assert start_payload["gateway_mode"] == "managed"
 
         gateway_pid = read_pid_file(paths.pid_path)
         assert gateway_pid is not None
-        os.kill(gateway_pid, signal.SIGKILL)
+        assert (
+            GatewayClient(
+                endpoint=GatewayEndpoint(host="127.0.0.1", port=start_payload["gateway_port"])
+            )
+            .status()
+            .gateway_health
+            == "healthy"
+        )
+        assert _signal_fixture_gateway(manifest_path, signal.SIGKILL)
         time.sleep(0.2)
 
         status_exit, status_payload, status_err = _run_cli_json(
@@ -1561,4 +1397,4 @@ def test_gateway_status_cleans_up_stale_live_bindings_after_gateway_crash(
             is None
         )
     finally:
-        _best_effort_cleanup_gateway(manifest_path)
+        _signal_fixture_gateway(manifest_path, signal.SIGTERM)

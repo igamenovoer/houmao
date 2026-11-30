@@ -39,7 +39,7 @@ Temporary sibling files may appear briefly during atomic rewrites, but they are 
 
 - the runtime `manifest.json`,
 - the runtime session root,
-- gateway attach or status files,
+- gateway bootstrap and status files,
 - mailbox identity metadata when mailbox bindings exist.
 
 It does not copy:

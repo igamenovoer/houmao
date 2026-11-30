@@ -51,6 +51,7 @@ from houmao.agents.realm_controller.backends.tmux_runtime import (
     tmux_session_exists,
 )
 from houmao.agents.realm_controller.errors import BackendExecutionError, SessionManifestError
+from houmao.agents.realm_controller.headless_snapshots import headless_turn_artifacts_root
 from houmao.agents.realm_controller.hermes_self import (
     hermes_tui_native_root,
     publish_verified_hermes_daemon_for_generation,
@@ -394,14 +395,23 @@ class HermesTuiSession:
             raise HermesNativeError("The managed Hermes TUI generation is unavailable.")
         return generation
 
+    def _require_bare_generation(self, generation: str) -> None:
+        """Verify the permanent bare mode and generation before native control."""
+
+        manifest = load_session_manifest(self.manifest_path).payload
+        if (
+            manifest.get("gateway_mode") != "bare"
+            or manifest.get("registry_generation_id") != generation
+        ):
+            raise HermesNativeError("The selected bare Hermes generation changed.")
+
     def _turn_path(self, request_id: str) -> Path:
         """Resolve the owner journal locator for this single request."""
 
         if request_id in {"", ".", ".."} or Path(request_id).name != request_id:
             raise HermesNativeError("Invalid Hermes request identity.")
         return (
-            self.manifest_path.parent
-            / f"{self.manifest_path.stem}.turn-artifacts"
+            headless_turn_artifacts_root(self.manifest_path)
             / request_id
             / HERMES_TUI_ADMISSION_FILE
         )
@@ -414,18 +424,24 @@ class HermesTuiSession:
         authorize: Callable[[], None] | None = None,
         owner_claim: OwnerPromptClaim | None = None,
         existing_only: bool = False,
+        bare_local: bool = False,
     ) -> HermesTuiAdmission:
         """Reserve one native input and return its exact positive admission receipt."""
 
         generation = self._generation_id()
-        claim = owner_claim or reserve_owner_prompt(
-            self.manifest_path,
-            generation,
-            request_id=request_id,
-            origin="manager",
-            reconcile_tui=self.reconcile_owner_attempt,
-        )
-        if (
+        claim = owner_claim
+        if bare_local:
+            self._require_bare_generation(generation)
+            existing_only = True
+        elif claim is None:
+            claim = reserve_owner_prompt(
+                self.manifest_path,
+                generation,
+                request_id=request_id,
+                origin="manager",
+                reconcile_tui=self.reconcile_owner_attempt,
+            )
+        if claim is not None and (
             claim.manifest_path != self.manifest_path
             or claim.generation_id != generation
             or claim.request_id != request_id
@@ -436,7 +452,9 @@ class HermesTuiSession:
         def verify_claim() -> None:
             """Fence every native write to the original managed request authority."""
 
-            if not claim.active():
+            if bare_local:
+                self._require_bare_generation(generation)
+            if claim is not None and not claim.active():
                 raise HermesNativeError("The Hermes managed input claim expired.")
             if authorize is not None:
                 authorize()
@@ -470,7 +488,8 @@ class HermesTuiSession:
             raise
         except (OSError, ValueError, RuntimeError) as exc:
             if admission is None:
-                claim.finish("failed", evidence="hermes_pre_handoff")
+                if claim is not None:
+                    claim.finish("failed", evidence="hermes_pre_handoff")
                 if existing_only and not isinstance(
                     exc, (OwnerAdmissionError, HermesDeadlineExpired, HermesRpcRefused)
                 ):
@@ -521,7 +540,7 @@ class HermesTuiSession:
         admission: HermesTuiAdmission,
         prompt: str,
         path: Path,
-        claim: OwnerPromptClaim,
+        claim: OwnerPromptClaim | None,
         verify_claim: Callable[[], None],
     ) -> HermesTuiAdmission:
         """Recover a lost acknowledgment only with the original authenticated submission."""
@@ -531,7 +550,8 @@ class HermesTuiSession:
         except (HermesDeadlineExpired, HermesRpcRefused):
             rejected = admission.model_copy(update={"status": "failed"})
             write_hermes_evidence(path, rejected.model_dump(mode="json"))
-            claim.finish("failed", evidence="hermes_refused")
+            if claim is not None:
+                claim.finish("failed", evidence="hermes_refused")
             raise
         except HermesNativeError:
             try:
@@ -547,8 +567,9 @@ class HermesTuiSession:
                 unknown = admission.model_copy(update={"status": "uncertain"})
                 with suppress(OSError, RuntimeError):
                     write_hermes_evidence(path, unknown.model_dump(mode="json"))
-                with suppress(OSError, RuntimeError):
-                    claim.finish("uncertain", evidence="hermes_acknowledgment_lost")
+                if claim is not None:
+                    with suppress(OSError, RuntimeError):
+                        claim.finish("uncertain", evidence="hermes_acknowledgment_lost")
                 raise HermesAdmissionUncertain(
                     "The exact Hermes admission could not be recovered."
                 ) from exc
@@ -559,9 +580,10 @@ class HermesTuiSession:
                 "Hermes acknowledged the input but Houmao could not finalize its owner evidence."
             ) from exc
         # The durable receipt can reconcile this claim even if its ledger update is blocked.
-        with suppress(OwnerAdmissionError):
-            claim.handoff()
-            self._finish_claim(claim, accepted)
+        if claim is not None:
+            with suppress(OwnerAdmissionError):
+                claim.handoff()
+                self._finish_claim(claim, accepted)
         return accepted
 
     def _submit_rpc(
@@ -895,7 +917,38 @@ class HermesTuiSession:
             ),
         ]
 
-    def interrupt_native_admission(self, request_id: str) -> SessionControlResult:
+    def interrupt_bare_admission(self) -> SessionControlResult:
+        """Cancel a single active native admission recorded by this bare owner."""
+
+        generation = self._generation_id()
+        self._require_bare_generation(generation)
+        root = headless_turn_artifacts_root(self.manifest_path)
+        active = []
+        for path in root.glob(f"*/{HERMES_TUI_ADMISSION_FILE}"):
+            if path.is_symlink() or path.parent.is_symlink():
+                continue
+            saved = read_hermes_tui_admission(
+                path,
+                request_id=path.parent.name,
+                generation_id=generation,
+                native_session_id=self.state.native_session_id,
+            )
+            if saved is None or saved.terminal or saved.native_admission_id is None:
+                continue
+            current = self.read_native_admission(saved.request_id)
+            if current is not None and current.status in {"queued", "running"}:
+                active.append(current.request_id)
+        if len(active) != 1:
+            return SessionControlResult(
+                "error",
+                "interrupt",
+                "Bare Hermes interrupt requires exactly one attributable native admission.",
+            )
+        return self.interrupt_native_admission(active[0], bare_local=True)
+
+    def interrupt_native_admission(
+        self, request_id: str, *, bare_local: bool = False
+    ) -> SessionControlResult:
         """Cancel only the managed operation's exact queued or running admission."""
 
         try:
@@ -909,13 +962,15 @@ class HermesTuiSession:
             with self.daemon.client() as native:
                 if self.daemon.shared:
                     self.daemon.require_recorded_authority(native.identity)
+                if bare_local:
+                    self._require_bare_generation(admission.generation_id)
                 native.rpc(
                     "prompt.cancel",
                     session_id=admission.native_session_id,
                     admission_id=admission.native_admission_id,
                 )
             resolved = self.read_native_admission(request_id)
-            if resolved is not None:
+            if resolved is not None and not bare_local:
                 claim = OwnerPromptClaim(
                     self.manifest_path, resolved.generation_id, request_id, "tui"
                 )

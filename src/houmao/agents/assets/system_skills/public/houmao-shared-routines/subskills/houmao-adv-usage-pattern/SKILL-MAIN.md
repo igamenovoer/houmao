@@ -1,6 +1,6 @@
 ---
 name: houmao-adv-usage-pattern
-description: Use when composing lightweight multi-step Houmao coordination patterns for self-notification, notifier-prompt-driven mail rounds, local-close pairwise edge loops, forward relay loops, or `houmao-cccc` push/pull queues below full loop packages.
+description: Use when composing lightweight multi-step Houmao coordination patterns for self-notification, notifier-prompt-driven mail rounds, local-close pairwise edge loops, forward relay loops, or managed CCCC chat below full loop packages.
 license: MIT
 metadata:
   skill_invocation_notation: >
@@ -19,7 +19,7 @@ metadata:
 
 ## Overview
 
-Compose lightweight, non-polling multi-step Houmao patterns (self-notification, notifier mail loops, pairwise edge loops, relay loops, and `houmao-cccc` push/pull queues) layered above single-action skills and below generated `lite`/`pro` loop packages.
+Compose lightweight, non-polling multi-step Houmao patterns (self-notification, notifier mail loops, pairwise edge loops, relay loops, and managed CCCC chat) layered above single-action skills and below generated `lite`/`pro` loop packages.
 
 ## Workflow
 
@@ -46,7 +46,7 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 
 ## Multi-Agent Coordination Chooser and Help
 
-- **`pairwise-edge-loop`**: one driver delegates one `edge_loop_id` to one worker (via `agents single ... request --text` under `agent-requester` default or `prompt` under `agent-operator`) and receives the final result back directly.
+- **`pairwise-edge-loop`**: one driver delegates one `edge_loop_id` to one worker (via `agents single ... work submit --text` under `agent-requester` default or `prompt` under `agent-operator`) and receives the final result back directly.
 - **`relay-loop`**: one origin starts an ordered forward lane (`loop_id` + per-hop `handoff_id`) whose final egress emails the result back to the origin.
 - **`notifier-prompt-driven-mail-loop`**: `mail-notifier` wakes an idle agent for bounded `schema_version: 3` mail handling plus at most one `on-tick` pass.
 - **`houmao-cccc` group chat** works through the selected gateway instance (`/v1/plugins/{instance}/*`). Use `chat send` to address peers and `chat inbox` to list unread messages in any turn. Open and reply by handle. An explicit `--direct-profile` uses `chat pull` and event references. [Loop coordination and retries](references/shared-loop-ledger-and-resend.md)

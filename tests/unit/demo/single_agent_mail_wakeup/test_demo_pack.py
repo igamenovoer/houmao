@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -269,43 +270,49 @@ def test_driver_parser_accepts_supported_command_surface() -> None:
     assert parser.parse_args(["matrix"]).command == "matrix"
 
 
-def test_attach_gateway_can_request_foreground_window(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("foreground", [True, False])
+def test_launch_selects_gateway_process_mode(tmp_path, monkeypatch, foreground):
+    """Select console visibility at birth and inspect the launched permanent gateway."""
     paths = build_demo_layout(demo_output_dir=tmp_path / "outputs")
-    paths.project_dir.mkdir(parents=True)
+    commands = []
 
-    captured: dict[str, object] = {}
+    def capture(command, **kwargs):
+        """Capture a normal launch and return its persisted manifest pointer."""
+        commands.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"manifest_path":"run/manifest.json"}',
+            stdout_path=kwargs["stdout_path"],
+            stderr_path=kwargs["stderr_path"],
+        )
 
-    def fake_run_json_command(command: object, **kwargs: object) -> dict[str, object]:
-        captured["command"] = command
-        captured.update(kwargs)
-        return {"ok": True}
-
-    monkeypatch.setattr(runtime, "run_json_command", fake_run_json_command)
-
-    runtime.attach_gateway(
+    monkeypatch.setattr(runtime, "run_command", capture)
+    runtime.launch_instance(
         paths=paths,
         env={},
-        agent_name="single-mail-claude-demo",
-        timeout_seconds=30.0,
-        foreground=True,
+        specialist_name="specialist",
+        instance_name="peer",
+        session_name="session",
+        mail_root=tmp_path / "mail",
+        timeout_seconds=15,
+        gateway_foreground=foreground,
     )
+    assert commands[0][4:7] == ["project", "agents", "launch"]
+    assert ("--gateway-background" in commands[0]) == (not foreground)
 
-    command = captured["command"]
-    assert command == [
-        "pixi",
-        "run",
-        "houmao-mgr",
-        "--print-json",
-        "agents",
-        "gateway",
-        "attach",
-        "--agent-name",
-        "single-mail-claude-demo",
-        "--foreground",
-    ]
+    def status(command, **kwargs):
+        """Return only launch-time gateway coordinates through the canonical status operation."""
+        commands.append(command)
+        return {"gateway_host": "127.0.0.1", "gateway_port": 12345}
+
+    monkeypatch.setattr(runtime, "run_json_command", status)
+    assert (
+        runtime.gateway_status(paths=paths, env={}, agent_name="peer", timeout_seconds=15)[
+            "gateway_port"
+        ]
+        == 12345
+    )
+    assert commands[1][4:] == ["agents", "single", "--agent-name", "peer", "gateway", "status"]
 
 
 def test_capture_gateway_console_uses_authoritative_gateway_window(

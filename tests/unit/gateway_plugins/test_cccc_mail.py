@@ -152,7 +152,7 @@ def test_mail_requires_complete_contract_while_chat_stays_available(
             assert status.json()["mail"]["qualified"] is False
             assert "mail.read" not in status.json()["operations"]
             read = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -160,11 +160,10 @@ def test_mail_requires_complete_contract_while_chat_stays_available(
                 },
             )
             assert read.status_code == 501 and not h.authority.m_calls
-            members = await h.http.get("/v1/plugins/team/members")
+            assert (await h.http.get("/v1/plugins/team/chat/members")).status_code == 200
             sent = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": members.json()["connection_token"],
                     "operation_id": "chat1",
                     "to": ["a2"],
                     "text": "still chat",
@@ -220,14 +219,14 @@ def test_mail_send_reply_are_deferred_and_do_not_read(
                 },
             )
             assert sent.status_code == 200
-            assert sent.json()["backend"] == "cccc-mail"
-            assert sent.json()["stored"] and not sent.json()["consumed"]
+            assert set(sent.json()) == {"status", "operation_id", "event_ref"}
+            assert sent.json()["status"] == "stored"
             replied = await h.http.post(
                 "/v1/plugins/team/mail/reply",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "reply1",
-                    "event_ref": sent.json()["event"]["event_ref"],
+                    "event_ref": sent.json()["event_ref"],
                     "text": "deferred reply",
                 },
             )
@@ -294,7 +293,7 @@ def test_mail_read_passes_complete_budget_and_scoped_precondition_once(
         async with mail_harness(implementation, monkeypatch, tmp_path) as h:
             inspected = (await h.http.get("/v1/plugins/team/mail/cursor")).json()
             result = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -355,7 +354,7 @@ def test_mail_operation_identity_is_safe_for_receipt_addressing(
 
         async with mail_harness(implementation, monkeypatch, tmp_path) as h:
             result = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": operation_id,
@@ -383,7 +382,7 @@ def test_mail_stale_authority_fails_before_provider(
                 )
             else:
                 result = await h.http.post(
-                    "/v1/plugins/team/mail/read",
+                    "/v1/plugins/team/mail/consume",
                     json={
                         "expected_binding_id": "other" if kind == "binding" else "binding1",
                         "operation_id": "read1",
@@ -409,7 +408,7 @@ def test_mail_unknown_read_preserves_operation_and_receipt_reconciliation(
                 "provider_unavailable", 503, True, outcome="unknown"
             )
             result = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -451,7 +450,7 @@ def test_mail_repeated_empty_decision_does_not_claim_pending_mail_is_empty(
                 "receipt": read_receipt(ids=[]),
             }
             result = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -479,7 +478,7 @@ def test_mail_provider_precommit_refusals_do_not_retry_or_change_target(
                 code, 422 if code == "content_limit" else 409
             )
             response = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -518,7 +517,7 @@ def test_mail_malformed_committed_result_is_unknown_and_never_trimmed(
             else:
                 batch["messages"][0]["data"]["text"] = "x" * 300000
             response = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -555,7 +554,7 @@ def test_mail_authenticated_foreign_scope_is_rejected_before_access(
                 )
             else:
                 response = await h.http.post(
-                    "/v1/plugins/team/mail/read",
+                    "/v1/plugins/team/mail/consume",
                     json={
                         "expected_binding_id": "binding1",
                         "operation_id": "read1",
@@ -590,7 +589,7 @@ def test_mail_precommit_reserves_cover_maximum_reference_expansion(
                 "receipt": read_receipt(ids=ids),
             }
             response = await h.http.post(
-                "/v1/plugins/team/mail/read",
+                "/v1/plugins/team/mail/consume",
                 json={
                     "expected_binding_id": "binding1",
                     "operation_id": "read1",
@@ -638,9 +637,9 @@ def test_mail_notice_is_content_free_ordinary_and_never_consumes(
             await eventually(lambda: bool(h.service.m_outcomes))
             assert h.service.m_outcomes[0]["outcome"] == ("refused" if refused else "accepted")
             dispatched = h.context.events.dispatch.call_args.args[0]
-            assert "deferred Mail is pending" in dispatched.text
+            assert "deferred Mail has" in dispatched.text
             assert "PRIVATE MAIL BODY" not in dispatched.text
-            assert "/mail/read" in dispatched.text
+            assert "cccc-mail --instance team consume" in dispatched.text
             assert dispatched.metadata["backend"] == "cccc-mail"
             assert not h.authority.m_calls
             await asyncio.sleep(0.04)

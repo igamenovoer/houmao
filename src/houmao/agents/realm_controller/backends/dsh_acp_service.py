@@ -911,7 +911,10 @@ def _verify_native_arm(arguments: list[str]) -> bool:
             and proof.get("manifest_path") == manifest
             and proof.get("registry_generation_id") == generation
             and headless_dispatch_permission_allowed(guard)
-            and OwnerPromptClaim(manifest_path, generation, request_id, "service").active()
+            and (
+                saved.get("gateway_mode") == "bare"
+                or OwnerPromptClaim(manifest_path, generation, request_id, "service").active()
+            )
         )
     except (OSError, ValueError, RuntimeError):
         return False

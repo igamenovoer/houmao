@@ -30,12 +30,12 @@ Set file permissions to `0600`. Pass its absolute path as `--credential-source`;
 
 Prefer an explicit discovery URL. The development service uses `http://127.0.0.1:10080/.well-known/jmap`. `--base-url http://127.0.0.1:10080` derives that standard discovery path. The advertised JMAP method endpoint can differ; Houmao follows validated discovery rather than treating the discovery endpoint as the method endpoint. See [Project Services](../../../../SERVICES.md) for the running development service.
 
-## Attach the Gateway and Account
+## Attach the Account
 
 Set `agent_id` to the running agent's stable ID. Online attachment works with an open or keyed gateway. Attach to an already keyed gateway using the applicable caller authority, or attach on an open gateway and enroll the first administrator afterward. The gateway companion is required for online control commands.
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" gateway attach
+pixi run houmao-mgr agents single --agent-id "$agent_id" gateway status
 pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox online status
 pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox online attach \
   --address research@example.com --login-identity research-login \
@@ -67,18 +67,18 @@ Reconnect validates the current immutable copy and changes the connection epoch 
 
 Detach removes only online configuration, cancels unstarted old reminders, and fences old observations. It leaves provider mail, externally owned source files, and offline mail intact. Retired Houmao-owned credential copies are cleaned after admitted operations drain. Already-started sends and replies retain their old binding and explicit `confirmed`, `rejected`, or `uncertain` acknowledgement. An uncertain result requires reconciliation; Houmao does not resend automatically.
 
-Cross-process admission also covers ordinary direct manager online operations. Attaching a companion is an operator control prerequisite, not a requirement that all ordinary mail calls pass through HTTP. Slow provider requests do not hold the gateway's terminal lock. An admitted notifier body effect also holds online admission through prompt submission. A synchronous headless submission can remain active for its current turn; a control whose retirement deadline expires reports busy/uncertain and keeps the old binding. Retry the control after that turn finishes. Old poll results can finish after detach or replacement but cannot publish a checkpoint or wake the new binding.
+Online binding administration requires a live gateway. Ordinary managed email uses that same listener. A permanently bare agent with an existing binding can use the shared adapter for a same-host one-off poll or send.
 
 ## Inspect and Use Mail
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail status
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail resolve-live
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail list \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email status
+pixi run houmao-mgr agents single --agent-id "$agent_id" email resolve-live
+pixi run houmao-mgr agents single --agent-id "$agent_id" email list \
   --channel online --expected-binding-id "$binding_id" --limit 10
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail read \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email read \
   --channel online --expected-binding-id "$binding_id" --message-ref "$message_ref"
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail send \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email send \
   --channel online --expected-binding-id "$binding_id" \
   --to reviewer@example.test --subject "Review request" --body-content "Please review the result."
 ```
@@ -86,7 +86,7 @@ pixi run houmao-mgr agents single --agent-id "$agent_id" mail send \
 When the binding and caller authorize placement, archive processed mail after the work and any required reply succeed.
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail archive \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email archive \
   --channel online --expected-binding-id "$binding_id" --message-ref "$message_ref"
 ```
 

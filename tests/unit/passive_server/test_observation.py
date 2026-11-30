@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -621,6 +621,7 @@ class TestAgentStateServiceMethod:
                 runtime_root=tmp_path,
             )
         )
+        svc._persisted_gateway_detail = Mock(return_value=None)
         agent = _agent(agent_id="abc123")
         svc.m_discovery.m_index.replace({"abc123": agent})
 
@@ -653,6 +654,7 @@ class TestAgentStateServiceMethod:
                 runtime_root=tmp_path,
             )
         )
+        svc._persisted_gateway_detail = Mock(return_value=None)
         agent = _agent(agent_id="abc123")
         svc.m_discovery.m_index.replace({"abc123": agent})
         # Don't reconcile — no observer exists
@@ -674,6 +676,7 @@ class TestAgentStateDetailServiceMethod:
                 runtime_root=tmp_path,
             )
         )
+        svc._persisted_gateway_detail = Mock(return_value=None)
         agent = _agent(agent_id="abc123")
         svc.m_discovery.m_index.replace({"abc123": agent})
         svc.m_observation._reconcile_observers(svc.m_discovery.index.list_all())
@@ -707,6 +710,7 @@ class TestAgentHistoryServiceMethod:
                 runtime_root=tmp_path,
             )
         )
+        svc._persisted_gateway_detail = Mock(return_value=None)
         agent = _agent(agent_id="abc123")
         svc.m_discovery.m_index.replace({"abc123": agent})
         svc.m_observation._reconcile_observers(svc.m_discovery.index.list_all())
@@ -737,6 +741,7 @@ class TestAgentHistoryServiceMethod:
                 runtime_root=tmp_path,
             )
         )
+        svc._persisted_gateway_detail = Mock(return_value=None)
         agent = _agent(agent_id="abc123")
         svc.m_discovery.m_index.replace({"abc123": agent})
 

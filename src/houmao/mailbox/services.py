@@ -791,12 +791,12 @@ class FilesystemGatewayMailboxAdapter:
             statuses = ", ".join(f"`{str(row[0])}`" for row in rows)
             return (
                 f"filesystem mailbox recipient `{address}` is registered with status "
-                f"{statuses}, not `active`. `/v1/mail/offline/send` can deliver only to active "
+                f"{statuses}, not `active`. `/v1/email/offline/send` can deliver only to active "
                 "mailbox addresses."
             )
         return (
             f"filesystem mailbox recipient `{address}` is not an active registered mailbox "
-            "address. `/v1/mail/offline/send` expects a full mailbox address with an active "
+            "address. `/v1/email/offline/send` expects a full mailbox address with an active "
             "registration."
         )
 
@@ -1451,7 +1451,7 @@ def _invalid_recipient_address_detail(*, address: str, hint_address: str | None)
 
     detail = (
         f"filesystem mailbox recipient `{address}` is not a registered mailbox address. "
-        "`/v1/mail/offline/send` expects email-like mailbox addresses such as "
+        "`/v1/email/offline/send` expects email-like mailbox addresses such as "
         "`daq-mgr@houmao.localhost`, not managed-agent names. Resolve the target "
         "mailbox address first or use the managed-agent mail helper."
     )

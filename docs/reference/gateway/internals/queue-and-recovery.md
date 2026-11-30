@@ -57,7 +57,7 @@ sequenceDiagram
     participant GW as Gateway
     participant Q as queue.sqlite
     participant Be as Agent terminal
-    CLI->>GW: POST /v1/requests
+    CLI->>GW: POST /v1/control/prompt
     GW->>Q: insert accepted record
     GW-->>CLI: accepted response
     opt adjacent control-intent run

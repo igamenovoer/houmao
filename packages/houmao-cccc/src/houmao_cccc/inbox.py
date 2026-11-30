@@ -11,6 +11,9 @@ from houmao.gateway.plugins import plugin_route_action
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from houmao_cccc.client import ProviderError
+from houmao_cccc.projection import ChatProjection, Preview
+from houmao_cccc.references import ReferenceError
+from houmao_cccc.results import RESULTS
 
 if TYPE_CHECKING:
     from houmao_cccc.plugin import CcccPlugin
@@ -87,6 +90,7 @@ class ChatInbox:
 
         self.m_plugin: CcccPlugin | None = None
         self.m_router: APIRouter = APIRouter()
+        self.m_projection: ChatProjection = ChatProjection(self)
 
     @classmethod
     def from_plugin(cls, plugin: CcccPlugin) -> ChatInbox:
@@ -94,24 +98,26 @@ class ChatInbox:
 
         inbox = cls()
         inbox.m_plugin = plugin
-        inbox.m_router.add_api_route(
-            "/chat/inbox",
-            inbox.headers,
-            methods=["GET"],
-            openapi_extra=plugin_route_action("plugin.cccc.chat.inbox.read"),
-        )
-        inbox.m_router.add_api_route(
-            "/messages/{handle}",
-            inbox.details,
-            methods=["GET"],
-            openapi_extra=plugin_route_action("plugin.cccc.messages.read"),
-        )
-        inbox.m_router.add_api_route(
-            "/chat/ack",
-            inbox.acknowledge,
-            methods=["POST"],
-            openapi_extra=plugin_route_action("plugin.cccc.chat.inbox.ack"),
-        )
+        for path, method, endpoint, effects in (
+            ("/chat/inbox", "GET", inbox.headers, ("chat.inbox.read", "messages.read")),
+            ("/chat/history", "GET", inbox.history, ("chat.history.read", "messages.read")),
+            ("/chat/messages/{handle}", "GET", inbox.preview, ("messages.read",)),
+            ("/chat/messages/{handle}/body", "GET", inbox.m_projection.body, ("messages.read",)),
+            ("/chat/messages/{handle}/read", "PUT", inbox.mark_read, ("chat.inbox.ack",)),
+        ):
+            inbox.m_router.add_api_route(
+                path,
+                endpoint,
+                methods=[method],
+                response_model={
+                    "/chat/inbox": RESULTS["chat.inbox"],
+                    "/chat/history": RESULTS["chat.history"],
+                    "/chat/messages/{handle}": RESULTS["chat.preview"],
+                    "/chat/messages/{handle}/read": RESULTS["chat.mark-read"],
+                }.get(path),
+                response_model_exclude_unset=True,
+                openapi_extra=plugin_route_action(*("plugin.cccc." + effect for effect in effects)),
+            )
         return inbox
 
     @property
@@ -204,75 +210,205 @@ class ChatInbox:
         max_bytes: int | None = Query(default=None, ge=1, le=_MAX_RESPONSE_BYTES),
         cursor: str | None = Query(default=None, min_length=1, max_length=_MAX_CURSOR_LENGTH),
     ) -> dict[str, JsonValue]:
-        """List a bounded page of the selected registration's unread headers."""
+        """List addressed previews within the original unread snapshot and response budget."""
+
+        try:
+            return await self.page(request, "inbox", limit, max_bytes, cursor)
+        except ProviderError as exc:
+            raise self._error(exc) from None
+
+    async def history(
+        self,
+        request: Request,
+        limit: int | None = Query(default=None, ge=1, le=_MAX_MESSAGES),
+        max_bytes: int | None = Query(default=None, ge=1, le=_MAX_RESPONSE_BYTES),
+        cursor: str | None = Query(default=None, min_length=1, max_length=_MAX_CURSOR_LENGTH),
+    ) -> dict[str, JsonValue]:
+        """Read visible ordinary chat without advancing an unread cursor."""
+
+        try:
+            return await self.page(request, "history", limit, max_bytes, cursor)
+        except ProviderError as exc:
+            raise self._error(exc) from None
+
+    async def preview(self, request: Request, handle: str) -> dict[str, JsonValue]:
+        """Read one currently authorized projection."""
+
+        self._plugin()._queries(request, set())
+        self._require()
+        try:
+            return await self.m_projection.row(handle)
+        except ProviderError as exc:
+            raise self._error(exc) from None
+
+    async def page(
+        self,
+        request: Request,
+        kind: str,
+        limit: int | None,
+        max_bytes: int | None,
+        cursor: str | None,
+    ) -> dict[str, JsonValue]:
+        """Validate continuation scope and expose complete rows with a resumable boundary."""
 
         plugin = self._plugin()
         plugin._queries(request, {"limit", "max_bytes", "cursor"})
         self._require()
         limits = self.limits()
-        count = min(
-            limit if limit is not None else limits["default_inbox_messages"],
-            limits["max_inbox_messages"],
-        )
+        count = min(limit or limits["default_inbox_messages"], limits["max_inbox_messages"])
         budget = self._byte_budget(max_bytes)
-        arguments: dict[str, JsonValue] = {
-            "binding_tag": plugin._binding_tag(),
-            "limit": count,
-            "max_bytes": budget,
-            "per_event_overhead_bytes": self._handle_reserve(),
-        }
-        if cursor is not None:
-            arguments["cursor"] = cursor
-        try:
-            page = InboxPage.model_validate(await plugin._call("chat.inbox.list", arguments))
-            event_ids = [item.event_id for item in page.messages]
-            if (
-                len(event_ids) > min(count, page.unread_count)
-                or len(set(event_ids)) != len(event_ids)
-                or (page.cursor is not None) != page.has_more
-                or (page.has_more and (not event_ids or page.cursor == cursor))
-            ):
-                raise ProviderError("invalid_provider_response")
-            result = page.model_dump(mode="json", exclude={"messages"})
-            result["messages"] = [
-                {**item.model_dump(mode="json"), "handle": plugin._mint_handle(item.event_id)}
-                for item in page.messages
-            ]
-            return self._checked_response(result, budget)
-        except (ValidationError, UnicodeEncodeError):
-            raise self._error(ProviderError("invalid_provider_response")) from None
-        except ProviderError as exc:
-            raise self._error(exc) from None
+        shape: dict[str, JsonValue] = {"limit": count, "bytes": budget, "kind": kind}
+        position: str | None = None
+        if cursor:
+            try:
+                decoded = plugin._references().decode(cursor, "message-page")
+                if not isinstance(decoded, dict) or not isinstance(decoded.get("position"), str):
+                    raise ReferenceError("Invalid position")
+                position = cast(str, decoded.pop("position"))
+                if decoded != shape:
+                    raise ReferenceError("Query changed")
+            except ReferenceError:
+                raise ProviderError("cursor_stale", 409) from None
 
-    async def details(
-        self,
-        request: Request,
-        handle: str,
-        max_bytes: int | None = Query(default=None, ge=1, le=_MAX_RESPONSE_BYTES),
-        cursor: str | None = Query(default=None, min_length=1, max_length=_MAX_CURSOR_LENGTH),
-    ) -> dict[str, JsonValue]:
-        """Open one named immutable event independently of the unread queue."""
+        def response(rows: list[JsonValue], after: str | None) -> dict[str, JsonValue]:
+            """Render the same continuation bytes used to measure this response."""
+            continuation = (
+                plugin._references().encode("message-page", {**shape, "position": after})
+                if after is not None
+                else None
+            )
+            return {"messages": rows, "next_cursor": continuation}
+
+        rows: list[JsonValue] = []
+        seen: set[str] = set()
+        for _ in range(min(count + 32, 128)):
+            if kind == "inbox":
+                arguments: dict[str, JsonValue] = {
+                    "binding_tag": plugin._binding_tag(),
+                    "limit": 1,
+                    "max_bytes": limits["max_inbox_bytes"],
+                }
+                if position:
+                    arguments["cursor"] = position
+                try:
+                    page = InboxPage.model_validate(
+                        await plugin._call("chat.inbox.list", arguments)
+                    )
+                except ValidationError:
+                    raise ProviderError("invalid_provider_response") from None
+                if (
+                    len(page.messages) > 1
+                    or page.has_more != (page.cursor is not None)
+                    or (page.has_more and not page.messages)
+                ):
+                    raise ProviderError("invalid_provider_response")
+                selected = (
+                    await self.m_projection.row(plugin._mint_handle(page.messages[0].event_id))
+                    if page.messages
+                    else None
+                )
+                after = page.cursor
+            else:
+                selected, after = await self._history_row(position, deferred=kind == "deferred")
+            if after is not None and (after in seen or after == position):
+                raise ProviderError("invalid_provider_response")
+            if selected is not None:
+                candidate = response([*rows, selected], after)
+                if _response_size(candidate) > budget:
+                    if not rows:
+                        return self._checked_response(candidate, budget)
+                    break
+                rows.append(selected)
+            position = after
+            if position is None or len(rows) == count:
+                break
+            seen.add(position)
+        return self._checked_response(response(rows, position), budget)
+
+    async def _history_row(
+        self, position: str | None, *, deferred: bool
+    ) -> tuple[dict[str, JsonValue] | None, str | None]:
+        """Fetch exactly one retained event so size refusals identify a real enumeration gap."""
 
         plugin = self._plugin()
-        plugin._queries(request, {"max_bytes", "cursor"})
-        event_id = plugin._handle_event_id(handle)
-        self._require()
-        budget = self._byte_budget(max_bytes)
-        guidance: dict[str, JsonValue] = {
-            "ack_command": "houmao-cccc chat ack --handle HANDLE",
-            "processed_command": "houmao-cccc chat mark-processed --handle HANDLE",
-            "deliveries_command": "houmao-cccc chat deliveries --handle HANDLE",
+        args: dict[str, JsonValue] = {
+            "limit": 1,
+            "max_bytes": plugin._limits()["max_response_bytes"],
         }
-        reserve = self._handle_reserve() + _response_size(guidance) - 1
+        if position:
+            args["before_event_id"] = position
         try:
-            detail = await self._provider_detail(event_id, budget, cursor, reserve)
-            result = detail.model_dump(mode="json", exclude={"receipt"})
-            result.update(guidance, handle=handle)
-            response = self._checked_response(result, budget)
-            plugin._remember_body_page(request, cursor, response)
-            return response
+            result = await plugin._call("chat.history", args)
         except ProviderError as exc:
-            raise self._error(exc) from None
+            if exc.code == "content_limit":
+                raise ProviderError("history_event_unenumerable", 422) from None
+            raise
+        events, more = result.get("messages"), result.get("has_more")
+        if (
+            not isinstance(events, list)
+            or type(more) is not bool
+            or len(events) > 1
+            or (more and not events)
+        ):
+            raise ProviderError("invalid_provider_response")
+        if not events:
+            return None, None
+        event = events[0]
+        if (
+            not isinstance(event, dict)
+            or event.get("kind") != "chat.message"
+            or not isinstance(event.get("data"), dict)
+        ):
+            raise ProviderError("invalid_provider_response")
+        data = cast(dict[str, JsonValue], event["data"])
+        event_id, sender, stamp = event.get("id"), event.get("by"), event.get("ts")
+        if (
+            not isinstance(event_id, str)
+            or not event_id
+            or not isinstance(sender, str)
+            or not isinstance(stamp, str)
+        ):
+            raise ProviderError("invalid_provider_response")
+        after = event_id if more else None
+        mode = data.get("message_mode") or "send"
+        if mode not in {"mail", "send", "request_reply"}:
+            raise ProviderError("invalid_provider_response")
+        if deferred != (mode == "mail"):
+            return None, after
+        text = data.get("text")
+        if not isinstance(text, str):
+            raise ProviderError("invalid_provider_response")
+        if deferred:
+            return {
+                "sender": sender,
+                "timestamp": stamp,
+                "text": text,
+                "event_ref": plugin._references().encode("event", {"event_id": event_id}),
+            }, after
+        preview = Preview.from_text(text)
+        self.m_projection.remember(event_id, preview)
+        row: dict[str, JsonValue] = {
+            "handle": plugin._mint_handle(event_id),
+            "sender": sender,
+            "timestamp": stamp,
+            "mode": mode,
+            **preview.fields(),
+        }
+        parent = data.get("reply_to")
+        if isinstance(parent, str) and parent:
+            row["reply_to"] = plugin._mint_handle(parent)
+        return row, after
+
+    async def mark_read(self, request: Request, handle: str) -> dict[str, JsonValue]:
+        """Mark the selected copy and expose its status without receipt or body."""
+
+        async for chunk in request.stream():
+            if chunk:
+                raise HTTPException(
+                    422, detail={"error_code": "unexpected_body", "dispatch_outcome": "not_sent"}
+                )
+        await self.acknowledge(request, InboxAckRequest(handle=handle))
+        return {"status": "read", "handle": handle}
 
     async def _provider_detail(
         self, event_id: str, budget: int, cursor: str | None, response_reserve: int = 0

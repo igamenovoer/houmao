@@ -67,7 +67,7 @@ _MANAGED_CONFIGURATION_GUIDE = """Houmao managed configuration:
   project for reusable role, skill, setup, credential, and system-skill
   configuration. See the corresponding Houmao command's --help for its options.
 
-  On supported headless agents, Houmao prompt and turn-submit commands accept
+  On supported headless agents, the manager control prompt command accepts
   request-scoped --model and --reasoning-level overrides for a single turn.
   For Hermes, set the effort at launch. Web and TUI defaults take effect when
   the agent launches.
@@ -267,6 +267,10 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
             command.add_argument("--timeout", type=float, default=300)
         if name == "launch":
             command.add_argument("--passive-url")
+            command.add_argument("--agent-id", help="Use this provisioned opaque manager identity.")
+            command.add_argument(
+                "--plugins-config", type=Path, help="Select gateway plugins at manager launch."
+            )
     return parser.parse_args(argv)
 
 
@@ -467,7 +471,12 @@ def main(argv: list[str] | None = None) -> int:
             payload = retire_owner(selected_owner_root(args.hermes_owner_root))
         elif args.command == "launch":
             payload = launch_run(
-                args.run_dir, prompt=args.prompt, passive_url=args.passive_url, timeout=args.timeout
+                args.run_dir,
+                prompt=args.prompt,
+                passive_url=args.passive_url,
+                timeout=args.timeout,
+                agent_id=args.agent_id,
+                plugins_config=args.plugins_config,
             )
         elif args.command == "prompt":
             payload = prompt_run(args.run_dir, prompt=args.prompt, timeout=args.timeout)

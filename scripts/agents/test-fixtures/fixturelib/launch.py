@@ -537,12 +537,16 @@ def interrupt_run(path: Path) -> dict[str, Any]:
             raise FixtureError("No verified active raw fixture process to interrupt")
     elif run["configuration"]["surface"] == "manager":
         manager_root_call(
-            ["agents", "single", "--agent-id", identity["agent_id"], "interrupt"],
+            ["agents", "single", "--agent-id", identity["agent_id"], "control", "interrupt"],
             env=run_environment(run),
         )
     else:
         ref = quote(identity["tracked_agent_id"], safe="")
-        _http(identity["passive_url"], f"/houmao/agents/{ref}/interrupt", {})
+        _http(
+            identity["passive_url"],
+            f"/houmao/agents/{ref}/gateway/control/interrupt",
+            {"dispatch": "immediate"},
+        )
     return {"status": "interrupt_requested", "run_dir": run["run_dir"]}
 
 
@@ -914,7 +918,13 @@ def _passive_launch(run: dict[str, Any], base_url: str) -> dict[str, Any]:
 
 
 def launch_run(
-    path: Path, *, prompt: str | None = None, passive_url: str | None = None, timeout: float = 300
+    path: Path,
+    *,
+    prompt: str | None = None,
+    passive_url: str | None = None,
+    timeout: float = 300,
+    agent_id: str | None = None,
+    plugins_config: Path | None = None,
 ) -> dict[str, Any]:
     """Launch one prepared run and persist authoritative identity before follow-up."""
 
@@ -922,6 +932,10 @@ def launch_run(
     if run["status"] != "prepared":
         raise FixtureError("Launch requires an unused prepared run")
     config = run["configuration"]
+    if (agent_id is not None or plugins_config is not None) and config["surface"] != "manager":
+        raise FixtureError(
+            "An explicit agent ID or plugin selection requires the manager launch surface"
+        )
     if config["surface"] == "passive-server" and not passive_url:
         raise FixtureError("Passive-server launch requires explicit --passive-url")
     if config["surface"] == "raw" and config["mode"] == "headless" and not prompt:
@@ -994,6 +1008,12 @@ def launch_run(
                     "--workdir",
                     run["workdir"],
                     "--gateway-background",
+                    *(["--agent-id", agent_id] if agent_id is not None else []),
+                    *(
+                        ["--plugins-config", str(plugins_config.resolve())]
+                        if plugins_config is not None
+                        else []
+                    ),
                     "--mode",
                     config["mode"],
                 ],
@@ -1143,7 +1163,11 @@ def prompt_run(path: Path, *, prompt: str, timeout: float = 300) -> dict[str, An
             server.send_keys(target, "Enter")
     elif config["surface"] == "passive-server":
         ref = quote(identity["tracked_agent_id"], safe="")
-        accepted = _http(identity["passive_url"], f"/houmao/agents/{ref}/turns", {"prompt": prompt})
+        accepted = _http(
+            identity["passive_url"],
+            f"/houmao/agents/{ref}/gateway/control/prompt",
+            {"dispatch": "queued", "prompt": prompt},
+        )
         turn_id = accepted["turn_id"]
         deadline = time.monotonic() + timeout
         while True:

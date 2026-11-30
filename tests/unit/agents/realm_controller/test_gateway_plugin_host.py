@@ -1008,7 +1008,7 @@ def test_readiness_observation_fences_body_and_context(
 
 
 @pytest.mark.parametrize("max_bytes", [620, 4096])
-def test_projected_request_uses_host_binding_and_complete_escaped_fence(
+def test_projected_request_uses_host_binding_and_count_only_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_bytes: int
 ) -> None:
     """Validate the full prompt and keep sender-controlled fields inside one fence."""
@@ -1037,7 +1037,8 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
             ],
         ),
     )
-    assert isinstance(event.presentation, PluginRequestPresentation)
+    presentation = event.presentation
+    assert isinstance(presentation, PluginRequestPresentation)
     selection = PluginInstanceConfiguration(
         implementation="cccc", config={"group_id": "test-group", "actor_id": "reviewer"}
     )
@@ -1048,7 +1049,25 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
         prepare=lambda plugin: plugin.router.routes.clear(),
         bounds={"max_event_bytes": max_bytes},
     )
+    from houmao.gateway.plugins.commands import InstalledCommands, ManagedCommand
+
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.gateway_plugin_host.installed_commands",
+        lambda _: InstalledCommands(),
+    )
     host.stage(app)
+    host.m_managed_commands["team"] = tuple(
+        ManagedCommand(
+            operation_id="chat." + leaf,
+            command=("chat", leaf),
+            method="GET",
+            path="/" + leaf,
+            effects=("plugin.cccc.messages.read",),
+            help="Inspect an event.",
+            recovery="Check the selected Actor.",
+        )
+        for leaf in ("inbox", "mark-read", "reply", "get-body")
+    )
 
     async def exercise() -> None:
         """Check forged identity, full size, display structure, and sender data."""
@@ -1057,28 +1076,14 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
         try:
             await _wait_state(host, "team", "running")
             context = plugins["team"].m_context
-            if max_bytes == 620:
-                assert len(event.model_dump_json().encode()) < max_bytes
-                with pytest.raises(PluginDispatchError) as size:
-                    context.events.validate(event)
-                assert size.value.error_code == "event_too_large"
-                return
             context.events.validate(event)
             prompt = host.render_event(event, instance_id="team", binding_id=context.binding_id)
-            assert "Your CCCC identity is Actor reviewer in Group test-group." in prompt
-            assert prompt.count("http://127.0.0.1:43000") == 1
-            for route in ("binding", "messages/{handle}", "chat/reply"):
-                assert f"/v1/plugins/team/{route}" in prompt
-            assert "with handle, operation_id, and text" in prompt
-            assert "internal-correlation" not in prompt and "provider-private-target" not in prompt
-            assert context.binding_id not in prompt
-            begin, end = "<<< BEGIN CCCC REQUEST >>>", "<<< END CCCC REQUEST >>>"
-            assert prompt.count(begin) == prompt.count(end) == 1
-            _, _, fence = prompt.partition(begin)
-            messages = json.loads(fence.split(end)[0])["messages"]
-            presentation = event.presentation
-            assert isinstance(presentation, PluginRequestPresentation)
-            assert messages == [message.model_dump() for message in presentation.messages]
+            assert "2 unread CCCC messages" in prompt and "chat --instance team inbox" in prompt
+            assert (
+                body not in prompt
+                and "test-handle" not in prompt
+                and context.binding_id not in prompt
+            )
             forged = event.model_copy(
                 update={
                     "presentation": presentation.model_copy(
@@ -1116,7 +1121,26 @@ def test_host_renders_bounded_chat_inbox_notice(
         prepare=lambda plugin: plugin.router.routes.clear(),
         bounds={"max_event_bytes": max_bytes},
     )
+    from houmao.gateway.plugins.commands import InstalledCommands, ManagedCommand
+
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.gateway_plugin_host.installed_commands",
+        lambda _: InstalledCommands(),
+    )
     host.stage(app)
+    host.m_managed_commands[instance] = tuple(
+        ManagedCommand(
+            operation_id="chat." + leaf,
+            command=("chat", leaf),
+            method="GET",
+            path="/" + leaf,
+            effects=("plugin.cccc.messages.read",),
+            help="Inspect an event.",
+            recovery="Check the selected Actor.",
+        )
+        for leaf in ("inbox", "mark-read", "reply", "get-body")
+    )
+
     event = PluginEvent(
         source_event_id="private-event-id",
         metadata={"canary": "private-message-body"},
@@ -1130,25 +1154,15 @@ def test_host_renders_bounded_chat_inbox_notice(
         try:
             await _wait_state(host, instance, "running")
             context = plugins[instance].m_context
-            if max_bytes == 220:
-                assert len(event.model_dump_json().encode()) < max_bytes
-                with pytest.raises(PluginDispatchError) as error:
-                    context.events.validate(event)
-                assert error.value.error_code == "event_too_large"
-                return
             context.events.validate(event)
             prompt = host.render_event(event, instance_id=instance, binding_id=context.binding_id)
             noun = "message" if count == 1 else "messages"
             assert prompt.startswith(f"You have {count} unread CCCC {noun}.\n")
-            select = "" if instance == "cccc" else f" --instance {instance}"
-            for command in (
-                f"houmao-cccc{select} chat inbox",
-                "houmao-cccc chat details --handle HANDLE",
-                "houmao-cccc chat ack --handle HANDLE",
-                "houmao-cccc chat reply --handle HANDLE --operation-id REPLY_ID",
-            ):
-                assert command in prompt
-            assert len(prompt.encode()) <= 1024
+            assert f"houmao-mgr agents self chat --instance {instance} inbox" in prompt
+            if max_bytes >= 1024:
+                for leaf in ("get-body", "mark-read", "reply"):
+                    assert f"chat --instance {instance} {leaf}" in prompt
+            assert len(prompt.encode()) <= min(1024, max_bytes)
             assert "private-" not in prompt and "-private" not in prompt
             assert context.binding_id not in prompt
             assert "http" not in prompt

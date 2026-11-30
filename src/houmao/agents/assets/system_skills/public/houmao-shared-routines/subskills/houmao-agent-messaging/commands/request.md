@@ -25,7 +25,7 @@ metadata:
    - Verified local target with attached gateway: omit `--url` and `--passive-url`.
    - Remote live gateway: pass `--url <trusted-gateway-url>` alongside `--context-id`, `--generation`, `--presence`, and optional `--ca-bundle <file>` from trusted deployment/discovery records.
    - Qualified passive-managed detached target (such as detached DSH Headless/Service via passive listener): pass `--passive-url <trusted-passive-listener>` with the required target coordinates.
-4. **Execute `houmao-mgr agents single ... request`** and report the admission result or refusal verbatim; if the target is offline and asynchronous delivery is wanted instead, route to [mail.md](mail.md) (`houmao-shared-routines->houmao-agent-email-comms`) only with caller intent.
+4. **Execute `houmao-mgr agents single ... work submit`** and report the admission result or refusal verbatim; if the target is offline and asynchronous delivery is wanted instead, route to [mail.md](mail.md) (`houmao-shared-routines->houmao-agent-email-comms`) only with caller intent.
 
 If the request does not map cleanly to these steps, use the native planning tool to build a step-by-step plan from [../SKILL-MAIN.md](../SKILL-MAIN.md) and the user request, then execute the plan.
 
@@ -33,10 +33,10 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 ```bash
 # Automatic current managed-session peer signing (default inside a managed agent)
-<chosen houmao-mgr launcher> agents single --agent-id "$TARGET_ID" request --text 'Review the migration plan.'
+<chosen houmao-mgr launcher> agents single --agent-id "$TARGET_ID" work submit --text 'Review the migration plan.'
 
 # Owner-selected local source signer or remote/passive target coordinates
-<chosen houmao-mgr launcher> agents single --agent-id "$TARGET_ID" request \
+<chosen houmao-mgr launcher> agents single --agent-id "$TARGET_ID" work submit \
   --text 'Review the migration plan.' \
   [--source-agent-id "$SOURCE_ID" | --unsigned] \
   [--url "$GATEWAY_URL" --context-id "$CTX" --generation "$GEN" --presence "$PRESENCE" [--ca-bundle "$CA_FILE"]] \

@@ -2,7 +2,19 @@
 
 Houmao manager CLI for local projects and managed-agent workflows.
 
-`houmao-mgr` is the primary management CLI for local lifecycle, managed agents, mailbox administration, packaged Houmao-owned system-skill installation, repo-local project overlays, and administrative tasks. API-backed coordination is handled by `houmao-passive-server`.
+`houmao-mgr` is the primary management CLI for local lifecycle, managed agents, mailbox administration, packaged Houmao-owned system-skill installation, repo-local project overlays, and administrative tasks. The selected gateway owns live operations. The shared API proxy is `houmao-passive-server`.
+
+## Managed Operation Discovery
+
+Use `houmao-mgr agents self --help` offline and `houmao-mgr agents self capabilities` inside the selected runtime. The optional CCCC distribution adds live Actor chat, read-only operation reconciliation, and deferred Mail. Host lifecycle and retained policy use the manager. Live managed operations use the selected gateway. Only explicit `--no-gateway` sessions have same-host one-off control and email. [Gateway Lifecycle](../gateway/operations/lifecycle.md)
+
+| Intent | Canonical command | HTTP |
+| --- | --- | --- |
+| Attributed work | `agents single --agent-id ID work submit --text TEXT` | `POST /v1/work-requests` |
+| Verbatim input or interruption | `agents single --agent-id ID control prompt --text TEXT` or `control interrupt` | `POST /v1/control/prompt` or `POST /v1/control/interrupt` |
+| Public integration notice | Public integration | `POST /v1/public/notices` |
+| Address-based email | `agents self email list --channel online --read-state unread` | `GET /v1/email/online/messages` with signed binding and filters |
+| Raw signed inspection | `internals gateway call METHOD PATH --agent-id ID` | Target gateway base URL |
 
 ## Synopsis
 
@@ -39,7 +51,7 @@ Scripts and automation that previously relied on JSON-by-default output must add
 
 ## Help and Usage Errors
 
-Use `--help` on the full command path to discover arguments and inherited options before selecting an agent, initializing a project, or connecting to a service. For example, `houmao-mgr agents single access request --help` shows the request arguments and the parent agent selectors. Executing the request still requires a selector.
+Use `--help` on the full command path to discover arguments and inherited options before selecting an agent, initializing a project, or connecting to a service. For example, `houmao-mgr internals gateway call --help` shows the request arguments and target selectors. Executing the request requires a verified target and peer signer.
 
 In JSON mode, a usage error exits nonzero, leaves stdout empty, and writes one JSON document to stderr. Its `error` object includes the stable `code` (`usage_error`), `reason`, `message`, the deepest recognized `command_path`, any recognized `parameters`, and a copyable `help_command`. Parameters are declared argument and option labels. The diagnostic omits submitted values. Plain and fancy modes show human-readable Click diagnostics.
 
@@ -82,7 +94,7 @@ For dedicated coverage of complex nested command families, see:
 - [agents gateway](agents-gateway.md) - `agents single ... gateway` and `agents self gateway`
 - [agents external](agents-external.md) - external-agent registry/reference onboarding
 - [agents turn](agents-turn.md) - `agents single ... turn` and `agents self turn`
-- [agents mail](agents-mail.md) - `agents single ... mail` and `agents self mail`
+- [agents mail](agents-mail.md) - `agents single ... email` and `agents self email`
 - [agents mailbox](agents-mailbox.md) - `agents single ... mailbox` and `agents self mailbox`
 
 #### Subcommands
@@ -101,10 +113,10 @@ For dedicated coverage of complex nested command families, see:
 - `agents single` requires exactly one group-level selector, either `--agent-id <id>` or `--agent-name <name>`. Nested commands consume that group selector; leaf commands do not repeat it.
 - `agents single` does not fall back to the current tmux session. Use `agents self ...` for the current managed session.
 - `agents single` owns selected-agent lifecycle controls: `state`, `home`, `refresh`, `prompt`, `interrupt`, `stop`, `relaunch`, `gateway`, `mail`, `mailbox`, `memory`, `turn`, and `cleanup`.
-- `agents single request --text` submits an attributed work request to the selected agent. It uses the current managed caller's configured peer signer when available. `--source-agent-id` selects another verified owned source, while `--unsigned` selects anonymous admission. Add `--url` for a remote gateway or `--passive-url` for a detached agent's direct passive listener. For a remote target, select `--agent-id` and provide `--context-id`, `--generation`, and `--presence`. The command reports acceptance or handoff for one submission.
+- `agents single --agent-id ID work submit --text TEXT` sends attributed work using the current caller’s peer signer. Choose `--source-agent-id` for another owned signer or `--unsigned` for anonymous access. `--gateway-base-url` selects a remote gateway, and `--passive-url` selects its authenticated passive proxy. Specify the expected context, generation, and listener presence for a remote gateway.
 - `agents single relaunch` has selected-agent recovery authority. It may refresh an active tmux-backed surface, revive stopped relaunchable records, and recover degraded or stale active records where the runtime supports those paths.
 - `agents self` follow-up commands use the verified current runtime as their target. Tmux-backed runtimes can prove ownership through their socket and session. Supported headless runtimes can supply their runtime manifest locator. Hermes service and TUI tools can prove self through the current managed daemon, including when Ink is detached.
-- `agents self identity` reads the verified session manifest and checks the live registry generation. It works with a detached gateway and with the launch definition directory unavailable.
+- `agents self identity` reads the verified session manifest and checks the live registry generation. It works from a saved manifest and with the launch definition directory unavailable.
 - `agents self` exposes `identity`, `state`, `home`, `refresh`, `prompt`, `interrupt`, `relaunch`, `gateway`, `mail`, `mailbox`, `memory`, and `turn`. It intentionally does not expose `stop`, `cleanup`, or an effective-system-prompt retrieval command. Inspect secret-free prompt method and digest provenance in maintained manifests instead of retrieving prompt text through the manager.
 - `agents self relaunch` is active-current-session refresh only. Selected-agent stopped-record revival and degraded/stale recovery remain under `agents single --agent-id <id> relaunch` or `agents single --agent-name <name> relaunch`.
 - `agents external` manages remotely owned or communication-only references. It does not expose local lifecycle commands such as `prompt`, `interrupt`, `stop`, `relaunch`, `gateway`, `turn`, or `cleanup` under the `external` group.
@@ -119,8 +131,8 @@ Project launch can select an already-provisioned execution owner with `--executo
 |---|---|
 | List local managed agents across project overlays | `houmao-mgr agents global list` |
 | Inspect one selected agent | `houmao-mgr agents single --agent-id <id> state` |
-| Prompt one selected agent | `houmao-mgr agents single --agent-name <name> prompt --prompt <text>` |
-| Prompt the current managed session | `houmao-mgr agents self prompt --prompt <text>` |
+| Prompt one selected agent | `houmao-mgr agents single --agent-name <name> control prompt --text <text>` |
+| Prompt the current managed session | `houmao-mgr agents self control prompt --text <text>` |
 | Stop one selected agent | `houmao-mgr agents single --agent-id <id> stop` |
 | Relaunch one selected stopped/degraded agent | `houmao-mgr agents single --agent-id <id> relaunch` |
 | Read the current native home | `houmao-mgr agents self home` |
@@ -129,19 +141,19 @@ Project launch can select an already-provisioned execution owner with `--executo
 | Relaunch the current managed session | `houmao-mgr agents self relaunch` |
 | Selected-agent gateway operation | `houmao-mgr agents single --agent-id <id> gateway status` |
 | Current-session gateway operation | `houmao-mgr agents self gateway status` |
-| Selected-agent mail operation | `houmao-mgr agents single --agent-name <name> mail read --channel offline --message-ref <ref>` |
-| Current-session mail operation | `houmao-mgr agents self mail read --channel offline --message-ref <ref>` |
+| Selected-agent mail operation | `houmao-mgr agents single --agent-name <name> email read --channel offline --message-ref <ref>` |
+| Current-session mail operation | `houmao-mgr agents self email read --channel offline --message-ref <ref>` |
 | Selected-agent mailbox binding | `houmao-mgr agents single --agent-name <name> mailbox offline join` |
 | Current-session mailbox binding | `houmao-mgr agents self mailbox status` |
-| Selected-agent headless turn | `houmao-mgr agents single --agent-id <id> turn submit --prompt <text>` |
+| Selected-agent headless turn | `houmao-mgr agents single --agent-id <id> control prompt --text <text>` |
 | Current-session headless turn inspection | `houmao-mgr agents self turn status <turn-id>` |
 | Selected-agent cleanup | `houmao-mgr agents single --agent-id <id> cleanup session --dry-run` |
 | Register an external reference | `houmao-mgr agents external register --name <local-name> --api-base-url <url> --agent-ref <remote-ref>` |
 | Project-backed launch | `houmao-mgr project agents launch --profile <name>` |
 
-Plain and fancy `agents single state` output includes the retained roster mode and default permission setting when the CLI can verify the selected local owner's policy. The gateway can be detached. Use `agents single ... access list` for retained enrollments, signer identities, and per-principal fallback. To allow a verified principal to read only status, grant `agent agent.status.read` and use `access default-fallback set PRINCIPAL disabled` through the live, retained, or verified passive administration path. Use `access explain` to verify the principal's effective access. `--print-json` returns the operational state payload. [Gateway Authorization Policy](../gateway/operations/authorization-policy.md)
+Plain and fancy `agents single state` output includes the retained roster mode and default permission setting when the CLI can verify the selected local owner's policy. Use `agents single ... access list` for retained enrollments, signer identities, and per-principal fallback. To allow a verified principal to read only status, grant `agent agent.status.read` and use `access default-fallback set PRINCIPAL disabled` through the live, retained, or verified passive administration path. Use `access explain` to verify the principal's effective access. `--print-json` returns the operational state payload. [Gateway Authorization Policy](../gateway/operations/authorization-policy.md)
 
-A selected-agent `prompt` can reach a TUI peer with its gateway detached. The caller needs access to the owner route. For terminal-controlled peers, Houmao checks readiness and hands off input at the recorded pane. For Hermes TUI, Houmao uses the saved native conversation and reports the result of the request's native admission. [Managed Hermes](../run-phase/hermes-modes.md#terminal)
+Use `control prompt --text TEXT` on the selected agent. Managed targets require a live gateway. The same-host manager can send immediate input directly to an explicitly bare target. Hermes TUI returns native admission evidence for the selected conversation. [Managed Hermes](../run-phase/hermes-modes.md#terminal)
 
 #### Migration Examples
 
@@ -149,14 +161,14 @@ A selected-agent `prompt` can reach a TUI peer with its gateway detached. The ca
 |---|---|
 | `houmao-mgr agents list` | `houmao-mgr agents global list` |
 | `houmao-mgr agents stop --agent-id <id>` | `houmao-mgr agents single --agent-id <id> stop` |
-| `houmao-mgr agents prompt --agent-name <name> --prompt <text>` | `houmao-mgr agents single --agent-name <name> prompt --prompt <text>` |
+| `houmao-mgr agents prompt --agent-name <name> --prompt <text>` | `houmao-mgr agents single --agent-name <name> control prompt --text <text>` |
 | Manual session adoption | Start a new managed agent with `houmao-mgr project agents launch --profile <name>`. See [Upgrading From Manual Session Adoption](../run-phase/session-lifecycle.md#upgrading-from-manual-session-adoption) for existing sessions. |
-| `houmao-mgr agents prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self prompt --prompt <text>` |
-| `houmao-mgr agents interrupt` from inside the managed session | `houmao-mgr agents self interrupt` |
+| `houmao-mgr agents prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self control prompt --text <text>` |
+| `houmao-mgr agents interrupt` from inside the managed session | `houmao-mgr agents self control interrupt` |
 | `houmao-mgr agents relaunch` from inside the managed session | `houmao-mgr agents self relaunch` |
-| `houmao-mgr agents gateway prompt --agent-id <id> --prompt <text>` | `houmao-mgr agents single --agent-id <id> gateway prompt --prompt <text>` |
-| `houmao-mgr agents gateway prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self gateway prompt --prompt <text>` |
-| `houmao-mgr agents mail read --channel offline --message-ref <ref>` from inside the managed session | `houmao-mgr agents self mail read --channel offline --message-ref <ref>` |
+| `houmao-mgr agents gateway prompt --agent-id <id> --prompt <text>` | `houmao-mgr agents single --agent-id <id> control prompt --text <text>` |
+| `houmao-mgr agents gateway prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self control prompt --text <text>` |
+| `houmao-mgr agents mail read --channel offline --message-ref <ref>` from inside the managed session | `houmao-mgr agents self email read --channel offline --message-ref <ref>` |
 | `houmao-mgr agents launch --launch-profile <name>` | `houmao-mgr project [--project-dir <dir>] agents launch --profile <name>` |
 | `houmao-mgr agents external register ...` | unchanged: `houmao-mgr agents external register ...` |
 
@@ -164,19 +176,19 @@ A selected-agent `prompt` can reach a TUI peer with its gateway detached. The ca
 
 New agents use UUIDs by default. `--agent-id` supplies an opaque stable ID; explicit `--agent-id-mode name-hash` selects deterministic name hashing when the caller guarantees name uniqueness. Combining supplied ID and explicit mode fails. Resume, relaunch, rename, and mail changes preserve the persisted ID. See [Agent Identity](../run-phase/agent-identity.md).
 
-Mail lifecycle operations require `--channel offline|online`. Summary `mail status` and `resolve-live` expose both slots. Use `--expected-binding-id` from status or round context to pin an operation; stale targeting fails without retrying another mailbox. Canonical mail identity prefers configured online mail, then offline, and never routes delivery. Offline join/leave uses `mailbox offline status|join|leave` without restarting the body.
+Mail lifecycle operations require `--channel offline|online`. Summary `email status` and `resolve-live` expose both slots. Use `--expected-binding-id` from status or round context to pin an operation; stale targeting fails without retrying another mailbox. Canonical mail identity prefers configured online mail, then offline, and never routes delivery. Offline join/leave uses `mailbox offline status|join|leave` without restarting the body.
 
-Gateway commands live under both selected-agent and current-session surfaces: `agents single --agent-id <id> gateway ...`, `agents single --agent-name <name> gateway ...`, and `agents self gateway ...`. The gateway family includes `attach`, `detach`, `status`, `prompt`, `interrupt`, `send-keys`, `tui state|history|watch|note-prompt`, `mail-notifier status|enable|disable --channel <offline|online>`, and `reminders list|get|create|set|remove`. The single surface is explicit selected-agent authority; the self surface is current-session authority and does not expose explicit selectors.
+Selected agents use `agents single --agent-id ID` or a unique `--agent-name NAME`. The current agent uses `agents self`. Use `control prompt|interrupt` for verbatim control and `work submit` for attributed peer requests. The `gateway` group provides status, send-keys, TUI observation, reminders, and per-channel mail notifier administration.
 
 On a verified keyed gateway, select an enrolled signer before a versioned-file subcommand, as in `houmao-mgr agents single --agent-id "$TARGET_AGENT_ID" files --signer "$SIGNER" mounts`. An explicitly unsigned request uses the target's unsigned admission policy. If the gateway denies the selected caller, use the attempted action, mount, and available reason from stderr. The target owner can use `access list` and `access explain PRINCIPAL RESOURCE ACTION` to inspect the enrollment and effective permission. [Versioned Gateway File Edits](../gateway/operations/versioned-file-edits.md)
 
-Mail commands also live under both selected-agent and current-session surfaces. The maintained subcommands are `resolve-live`, `status`, `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive`. `resolve-live` returns structured mailbox binding data plus optional `gateway.base_url`; mailbox-specific shell export is not part of the supported contract. Verified pair-owned and manager-owned execution returns authoritative results, while local live-TUI fallback is non-authoritative submission-only. Use `status`, `list`, gateway `/v1/mail/*`, filesystem mailbox inspection, or transport-native mailbox state to verify non-authoritative outcomes.
+Use `email resolve-live` to discover binding IDs and the selected endpoint. Managed agents use their gateway for `email status|list|peek|read|send|post|reply|mark|move|archive`. Bare agents perform one-off operations through their shared adapter. To reconcile an uncertain write, inspect the original mailbox and binding.
 
 Mailbox commands (`register`, `unregister`, and `status`) update or inspect late filesystem mailbox bindings for an existing managed agent. Selected-agent binding uses `agents single --agent-name <name> mailbox ...`; current-session binding uses `agents self mailbox ...`.
 
 Memory commands live under `agents single ... memory ...` and `agents self memory ...`. The memo is a free-form `houmao-memo.md` file; page writes under `pages/` do not edit it. Use the scoped `memory resolve --path <page>` command to return page-relative, memo-relative, absolute, existence, and kind data when an operator or agent wants to author a link manually.
 
-Headless turn commands live under `agents single ... turn ...` and `agents self turn ...`. The submit path accepts request-scoped `--model` and `--reasoning-level` overrides for that turn only; they do not rewrite stored manifests, profiles, specialists, or future turns.
+Use `control prompt --text TEXT` for headless submission. Its supported model and reasoning options apply to that turn. Use scoped `turn status|events|stdout|stderr` with the returned turn ID to read saved evidence.
 
 Cleanup is selected-agent lifecycle authority and is maintained under `agents single ... cleanup session|logs|mailbox`. `agents self cleanup` is not a maintained public path.
 
@@ -205,7 +217,7 @@ Local operator commands for filesystem mailbox roots and address lifecycle. This
 
 `mailbox register` makes an exclusive ownership claim in the selected registry's configured store. A same-owner retry is idempotent; an occupied address owned by another agent conflicts. Force, stash, overwrite prompts, and `--yes` cannot replace its owner. Release the old registration explicitly before a new owner joins; retained history remains private to the old registration.
 
-`mailbox messages list|get` is structural inspection over canonical message metadata plus address-scoped projection metadata. Participant-local mutable state such as `read`, `starred`, `archived`, and `deleted` belongs on actor-scoped `houmao-mgr agents single ... mail ...` or `houmao-mgr agents self mail ...` workflows rather than this operator/admin surface.
+`mailbox messages list|get` is structural inspection over canonical message metadata plus address-scoped projection metadata. Participant-local mutable state such as `read`, `starred`, `archived`, and `deleted` belongs on actor-scoped `houmao-mgr agents single ... email ...` or `houmao-mgr agents self email ...` workflows rather than this operator/admin surface.
 
 `mailbox clear-messages` is the destructive whole-root message reset. It clears delivered filesystem mail, message projections, mailbox-local message/thread state, and mailbox-owned managed-copy attachments while preserving mailbox registrations and account directories. Use `--dry-run` to preview and `--yes` for non-interactive confirmation; external `path_ref` attachment targets are not deleted.
 
@@ -550,11 +562,8 @@ Both project profile authoring lanes validate and save the selector without cont
 - `--append-system-prompt-text` and `--append-system-prompt-file` are mutually exclusive one-shot appendix inputs. They append after any resolved project-profile prompt overlay and never rewrite the stored specialist or project profile.
 - Easy-instance inspection (`project agents list` and `project agents get`) reports the originating project-profile identity in addition to the originating specialist when runtime-backed state makes both resolvable.
 - `--name` is the managed-agent instance name and also seeds the default filesystem mailbox identity when mailbox association is enabled.
-- unless `--no-gateway` is supplied, the easy surface now requests launch-time gateway attach by default on loopback (`127.0.0.1`) with a system-assigned port.
-- by default, that easy auto-attach uses same-session foreground gateway execution and reports `gateway_execution_mode` plus `gateway_tmux_window_index` when foreground attach succeeds.
-- `--gateway-port <port>` keeps the default easy gateway attach enabled for that launch, but requests the specified loopback listener port instead of a system-assigned port.
-- `--gateway-background` keeps easy auto-attach enabled for that launch, but requests detached background gateway execution instead of the default foreground auxiliary-window execution.
-- `--gateway-tui-watch-poll-interval-seconds`, `--gateway-tui-stability-threshold-seconds`, `--gateway-tui-completion-stability-seconds`, `--gateway-tui-unknown-to-stalled-timeout-seconds`, `--gateway-tui-stale-active-recovery-seconds`, and `--gateway-tui-final-stable-active-recovery-seconds` are positive-second one-shot overrides for the gateway-owned TUI tracker. They affect the current launch-time gateway attach and are not stored in launch profiles or project profiles.
+- A managed launch starts a gateway on loopback. The default foreground gateway runs in an auxiliary tmux window. Select `--gateway-background` for a separate process or `--gateway-port` for a fixed port.
+- Positive `--gateway-tui-*` timing options apply to this launch. An explicit `--no-gateway` launch records permanent bare mode.
 - `--no-gateway` is mutually exclusive with `--gateway-port`, `--gateway-background`, and any `--gateway-tui-*` override.
 - `--workdir` overrides only the launched agent runtime cwd; the selected project overlay, specialist source, runtime root, jobs root, and default mailbox root remain pinned to the selected project.
 - the command honors the stored specialist launch posture instead of injecting a separate prompt-mode policy at launch time.
@@ -563,8 +572,7 @@ Both project profile authoring lanes validate and save the selector without cont
 - `--mail-transport filesystem` selects the filesystem mailbox. Set `--mail-root` to override the stored filesystem root, `HOUMAO_GLOBAL_MAILBOX_DIR`, or the project's mailbox directory. Use `--mail-account-dir` for a symlink-backed private mailbox directory.
 - `--mail-account-dir` must resolve outside the shared mailbox root; safe launch fails if the address slot already exists as a real directory or as a symlink to a different target.
 - `--mail-transport email` is reserved for a future real-email path and currently fails fast as not implemented.
-- when the managed session starts but launch-time gateway attach fails afterward, the command still reports the live session identity and manifest path, includes `gateway_auto_attach_error`, and exits with degraded-success status code `2`.
-- For a launch with `--executor`, the owner returns that same result. The operator publishes the locator before printing the result and exiting with status `2`.
+- A required gateway startup failure rolls back the new body and its publication. The launch exits unsuccessfully. Delegated launches apply the same startup contract.
 - Project-backed launch also accepts `--workdir`; the selected project stays authoritative for overlay-local defaults even if the runtime cwd points somewhere else.
 
 #### Headless Display Options
@@ -617,7 +625,7 @@ These flags configure the live headless tmux pane. Use `--print-json` for struct
 
 `project mailbox export --output-dir <dir> (--all-accounts | --address <full-address>...) [--symlink-mode materialize|preserve]` mirrors the generic export behavior, but targets `mailbox/` under the selected project overlay and includes the selected overlay details in the structured result.
 
-`project mailbox messages list|get` follows the same structural-only contract as `houmao-mgr mailbox messages list|get`; use `houmao-mgr agents single ... mail ...` or `houmao-mgr agents self mail ...` when the workflow needs actor-scoped unread/read follow-up state.
+`project mailbox messages list|get` follows the same structural-only contract as `houmao-mgr mailbox messages list|get`; use `houmao-mgr agents single ... email ...` or `houmao-mgr agents self email ...` when the workflow needs actor-scoped unread/read follow-up state.
 
 ### `internals` — Internal utility commands
 

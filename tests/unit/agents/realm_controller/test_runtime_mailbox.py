@@ -192,7 +192,7 @@ def _start_configured_session(**kwargs: Any) -> RuntimeSessionController:
             root = kwargs["runtime_root"] / root
     if root is not None:
         associate_registry_store(resolve_registry_root(), root)
-    return start_runtime_session(**kwargs)
+    return start_runtime_session(gateway_auto_attach=False, **kwargs)
 
 
 def _join_configured_mailbox(controller: RuntimeSessionController, **kwargs: Any) -> Any:
@@ -721,6 +721,7 @@ def _controller_for_mailbox_mutation(
 
     controller = RuntimeSessionController(
         launch_plan=launch_plan,
+        gateway_mode="bare",
         role_name="r",
         brain_manifest_path=tmp_path / "brain.yaml",
         manifest_path=manifest_path,
@@ -882,6 +883,10 @@ def test_relaunch_keeps_local_interactive_mailbox_active_without_live_metadata(
             address=existing_mailbox.address,
         ),
     )
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime.set_tmux_session_environment_shared",
+        lambda **_: None,
+    )
     controller, _ = _controller_for_mailbox_mutation(
         tmp_path=tmp_path,
         backend="codex_headless",
@@ -914,7 +919,7 @@ def test_relaunch_keeps_local_interactive_mailbox_active_without_live_metadata(
 
     result = controller.relaunch()
 
-    assert result.status == "ok"
+    assert result.status == "ok", result.detail
     assert controller.mailbox_activation_state() == "active"
     assert "mailbox_live_enabled" not in controller.launch_plan.metadata
     assert "mailbox_live_bindings_version" not in controller.launch_plan.metadata

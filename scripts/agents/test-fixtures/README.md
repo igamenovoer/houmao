@@ -67,7 +67,7 @@ Use the `run_dir` returned by `prepare`. Preparation performs local validation a
 
 Manager launches install the managed `agent` system-skill pack by default. For isolation tests that need a minimal runtime home, add the manager-only `--no-system-skills` option to `prepare`. Use `check` with the same case arguments to preview the policy without launching. The prepared run records `configuration.system_skill_policy` in `run.json` as `default` or `none`.
 
-`--surface passive-server` supports headless birth only. Start `houmao-passive-server` with external runtime/registry roots, then pass its local authority URL with `launch --passive-url http://127.0.0.1:PORT`. The helper builds the selected brain and uses `/houmao/agents/headless/launches` and `/houmao/agents/{id}/turns`. The server runs on the same dev box and must be able to read those private paths. TUI birth uses the manager.
+`--surface passive-server` supports headless birth only. Start `houmao-passive-server` with external runtime/registry roots, then pass its local authority URL with `launch --passive-url http://127.0.0.1:PORT`. The helper builds the selected brain and uses `/houmao/agents/headless/launches` and `/houmao/agents/{id}/gateway/control/prompt`. A queued submission returns a turn ID for subsequent status and artifact reads. The server runs on the same dev box and must be able to read those private paths. TUI birth uses the manager.
 
 For native login, select `prepare --client claude --auth-method native-login --auth-bundle work` (or Codex/Kimi). This path neither reads the API env file nor injects DeepSeek settings. Native source/store files are copied into the run before client launch. Imported Codex auth tied to a custom config-backed provider is reported as unsupported; configure that provider through an explicit API case instead.
 
@@ -216,3 +216,5 @@ For a standalone stock run, prepare with `--surface raw --reasoning-effort xhigh
 ## Qualification
 
 Default automated tests use synthetic credentials and harmless clients. Live qualification is explicit and requires working credentials, installed clients, declared compatible protocols, and a qualified model. Reports include the selected case, model, protocol, mode, backend, and the native build version when the executable reports it. Interactive runs include the verified terminal or browser surface. Record completed and resumed prompts, direct human-interface interaction, and available public usage. Report rejected credentials or unavailable self-hosted/native prerequisites as gaps. Never label an unexecuted lane as passed. Historical captures and completed change-local wrappers retain their factual model names; maintained launch paths use this helper.
+
+For a pre-provisioned manager Actor, `fixture.py launch --run-dir DIR --agent-id ID --plugins-config FILE` binds the selected plugins at initial launch.

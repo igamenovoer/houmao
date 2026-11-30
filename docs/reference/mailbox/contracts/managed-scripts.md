@@ -2,7 +2,7 @@
 
 This page documents the optional compatibility helper surface under `rules/scripts/` when a filesystem mailbox publishes it.
 
-Ordinary mailbox work should use `pixi run houmao-mgr agents self mail resolve-live` inside the owning managed session or `pixi run houmao-mgr agents single --agent-name <name> mail resolve-live` for a selected agent, gateway `/v1/mail/{channel}/*` when available, and the matching scoped `agents ... mail ...` commands when it is not. The scripts documented here matter for repair, debugging, and intentionally direct filesystem workflows, not for the default attached-session path.
+Use `houmao-mgr agents self email resolve-live` or `houmao-mgr agents single --agent-id ID email resolve-live` to resolve a mailbox binding. Use the scoped `email` commands or the live gateway’s protected `/v1/email/*` routes for ordinary work. The helper scripts below support filesystem repair and debugging.
 
 ## Mental Model
 

@@ -16,6 +16,9 @@ from pydantic import BaseModel, ConfigDict
 from houmao.mailbox.models import MailChannel
 
 from houmao.agents.realm_controller.gateway_models import (
+    GatewayAcceptedRequestV1,
+    GatewayInterruptControlRequestV1,
+    GatewayPromptControlRequestV1,
     GatewayControlInputRequestV1,
     GatewayControlInputResultV1,
     GatewayHeadlessControlStateV1,
@@ -295,6 +298,20 @@ class PairAuthorityClientProtocol(Protocol):
         request_model: HoumaoManagedAgentGatewayRequestCreate,
     ) -> HoumaoManagedAgentGatewayRequestAcceptedResponse:
         """Submit one managed-agent gateway request."""
+
+    def queue_managed_agent_gateway_prompt(
+        self,
+        agent_ref: str,
+        request_model: GatewayPromptControlRequestV1,
+    ) -> GatewayAcceptedRequestV1:
+        """Place a prompt on the selected gateway queue."""
+
+    def interrupt_managed_agent_gateway(
+        self,
+        agent_ref: str,
+        request_model: GatewayInterruptControlRequestV1,
+    ) -> GatewayAcceptedRequestV1:
+        """Forward the selected interrupt policy to the gateway."""
 
     def control_managed_agent_gateway_prompt(
         self,

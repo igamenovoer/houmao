@@ -1,6 +1,6 @@
 ---
 name: houmao-agent-gateway
-description: Use when a Houmao managed-agent gateway needs attachment (`--plugin-config-override`), discovery, public dashboard/endpoint checks, `web-entry` or `open-browser`, `service`/`web`/TUI/plugin (`houmao-cccc`) services, reminders, or `mail-notifier` management.
+description: Discover a managed gateway, inspect its permitted services, operate its web and terminal interfaces, and configure reminders or email notifications.
 license: MIT
 metadata:
   skill_invocation_notation: >
@@ -19,13 +19,13 @@ metadata:
 
 ## Overview
 
-Operate the per-agent Houmao gateway sidecar: `attach`/`detach`/`status` (including `--plugins-config` and `--plugin-config-override`), endpoint/dashboard discovery (`GET /` and `/v1/endpoint` `admin_mode`), `web-entry` and local `open-browser`, gateway-only `service`/`web`/TUI/`houmao-cccc` services, non-durable ranked `reminders`, and `mail-notifier`.
+Use `houmao-mgr agents self --help` for installed operations and `agents self capabilities` for live, permitted instances. Managed launch provisions the gateway. Select an explicit bare launch with `--no-gateway` when only local immediate control, email and outbound calls are needed.
 
 ## Workflow
 
 1. **Answer explicit `help` first** from **Help** without probing targets or mutating gateway state.
 2. **Enforce the Actor Frame Gate**: require an explicit `--agent-id`/`--agent-name` target in `admin` posture; default to verified `agents self` in `agent` posture and require explicit coordinates/authority for peer gateways.
-3. **Route non-gateway tasks cleanly**: agent `launch`/`stop`/`relaunch`/`cleanup` -> `houmao-shared-routines->houmao-agent-instance` (`native-resources()` for native skill/MCP refresh), generic inspection/usage -> `houmao-shared-routines->houmao-agent-inspect`, ordinary `request`/`prompt`/`interrupt` -> `houmao-shared-routines->houmao-agent-messaging`, `/v1/mail/*` -> `houmao-shared-routines->houmao-agent-email-comms`, access policy/keys -> `houmao-shared-routines->houmao-agent-access`, and versioned `skills`/`mcp` mounts -> `houmao-shared-routines->houmao-agent-files`.
+3. **Route non-gateway tasks cleanly**: agent `launch`/`stop`/`relaunch`/`cleanup` -> `houmao-shared-routines->houmao-agent-instance` (`native-resources()` for native skill/MCP refresh), generic inspection/usage -> `houmao-shared-routines->houmao-agent-inspect`, ordinary `request`/`prompt`/`interrupt` -> `houmao-shared-routines->houmao-agent-messaging`, `/v1/email/*` -> `houmao-shared-routines->houmao-agent-email-comms`, access policy/keys -> `houmao-shared-routines->houmao-agent-access`, and versioned `skills`/`mcp` mounts -> `houmao-shared-routines->houmao-agent-files`.
 4. **Resolve one `houmao-mgr` launcher** (`command -v houmao-mgr`, then `uv tool run --from houmao houmao-mgr`, or repo `pixi run houmao-mgr`, honoring an explicit user launcher), load the selected page in **Subcommands** (and [references/http-surface.md](references/http-surface.md) or [references/scope-and-routing.md](references/scope-and-routing.md) when direct `/v1/*` routes apply), and ask for any missing required input before execution.
 5. **Execute and report** without exposing private signer material, `--access-config` secrets, or single-use `web-entry` URLs in shared logs.
 
@@ -39,7 +39,7 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 
 | Subcommand | Use For | Detail |
 | --- | --- | --- |
-| `lifecycle` | Attach (foreground auxiliary window by default), detach, inspect, or configure `--access-config` / `--plugins-config` / `--plugin-config-override`. | [Lifecycle](commands/lifecycle.md) |
+| `lifecycle` | Select launch mode, inspect status, or recover an existing generation. | [Lifecycle](commands/lifecycle.md) |
 | `discover` | Resolve live gateway coordinates (`HOUMAO_AGENT_GATEWAY_HOST/PORT`, `gateway status`, `/v1/endpoint` `admin_mode`, `GET /` dashboard). | [Discover](commands/discover.md) |
 | `gateway-services` | Operate gateway-only `prompt`/`send-keys`, `service`/`web`/headless/TUI control routes, and `houmao-cccc` plugin CLI & `/v1/plugins/{instance}/*` routes. | [Gateway Services](commands/gateway-services.md) |
 | `web-entry` | Issue a 60-second single-use `gateway web-entry` bearer URL or open a local Kimi Web browser via `agents single ... open-browser`. | [Web Entry](commands/web-entry.md) |
@@ -49,11 +49,11 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 
 ## Help
 
-Summarize `lifecycle` (attach != launch, foreground default, `--plugin-config-override`), `discover` (`GET /` dashboard and `/v1/endpoint` `admin_mode: open|keyed|unavailable`), `gateway-services` (`/v1/control/{service,web,headless,tui}/*` and `houmao-cccc` `/v1/plugins/{instance}/*`), `web-entry` vs `open-browser`, in-memory `reminders`, and `mail-notifier` read-only.
+Explain gateway startup, discovery, instance selection, signed control, browser entry, reminders, and the email notifier. Read nested help before resolving live identity.
 
 ## Guardrails
 
-- DO NOT conflate `gateway attach|detach` with launching or stopping the agent body, or pass `--background` unless explicitly requested.
-- DO NOT use retired `HOUMAO_GATEWAY_ATTACH_PATH` or `HOUMAO_GATEWAY_ROOT` env vars, guess `{gateway.base_url}`, or scrape env vars for mail when `agents self mail resolve-live` applies.
+- If a managed gateway has died, inspect saved state and use managed relaunch. A bare agent needs a new managed launch for gateway services.
+- DO NOT use retired `HOUMAO_GATEWAY_ATTACH_PATH` or `HOUMAO_GATEWAY_ROOT` env vars, guess `{gateway.base_url}`, or scrape env vars for mail when `agents self email resolve-live` applies.
 - DO NOT describe `/v1/reminders` as durable across gateway stop/restart, drop `mail-notifier` `appendix_text` unasked, or treat endpoint reachability (`GET /` or `/v1/endpoint`) as authorization for protected routes.
 - DO NOT leak single-use `web-entry` URLs, private keys, or `--access-config` / `--signer-binding` secrets into logs, mail, or shared summaries.

@@ -336,7 +336,15 @@ def test_usage_proxy_sanitizes_upstream_errors(
         method="GET", url="http://127.0.0.1:1/v1/usage", detail="safe error", status_code=status
     )
     monkeypatch.setattr(service, "_gateway_client_for_agent", lambda _: gateway)
-    assert service.get_usage("gateway-a") == (502, {"detail": "Agent gateway request failed"})
+    expected = {
+        422: (422, {"detail": "The selected gateway refused the operation."}),
+        503: (502, {"detail": "Agent gateway request failed"}),
+        None: (
+            502,
+            {"code": "gateway_dead", "detail": "Inspect saved artifacts or relaunch the agent."},
+        ),
+    }
+    assert service.get_usage("gateway-a") == expected[status]
 
 
 def test_usage_resolution_unknown_ambiguous_and_missing_gateway(

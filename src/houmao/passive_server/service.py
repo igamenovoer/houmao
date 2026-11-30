@@ -25,9 +25,9 @@ from uuid import uuid4
 
 from houmao.agents.realm_controller.backends.tmux_runtime import (
     kill_tmux_session,
-    tmux_session_exists,
 )
 from houmao.agents.realm_controller.errors import (
+    GATEWAY_AVAILABILITY_GUIDANCE,
     GatewayHttpError,
     RetiredJoinedSessionError,
     SessionManifestError,
@@ -50,14 +50,14 @@ from houmao.agents.realm_controller.managed_control import (
 )
 from houmao.agents.realm_controller.manifest import (
     load_session_manifest,
-    require_registry_mode_authority,
+    load_registry_mode_authority,
 )
 from houmao.agents.realm_controller.native_surface import TerminalNativeSurfaceV1
-from houmao.agents.realm_controller.runtime import _gateway_lifecycle_lock, resume_runtime_session
 from houmao.mailbox.models import MailChannel
 from houmao.agents.realm_controller.gateway_models import (
     GatewayAcceptedRequestV1,
     GatewayControlInputRequestV1,
+    GatewayInterruptControlRequestV1,
     GatewayControlInputResultV1,
     GatewayHeadlessControlStateV1,
     GatewayMailActionResponseV1,
@@ -82,9 +82,6 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayReminderPutV1,
     GatewayReminderV1,
     GatewayRequestCreateV1,
-    GatewayRequestPayloadInterruptV1,
-    GatewayRequestPayloadSubmitPromptV1,
-    GatewayRequestPayloadSubmitWorkRequestV1,
     GatewayStatusV1,
     GatewayWebControlStateV1,
     GatewayWebHistoryV1,
@@ -99,7 +96,6 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayMemoryPageWriteRequestV1,
     GatewayMemorySummaryV1,
 )
-from houmao.agents.realm_controller.gateway_storage import gateway_paths_from_manifest_path
 from houmao.agents.realm_controller.registry_storage import (
     remove_live_agent_record,
     resolve_known_managed_agent_records,
@@ -120,8 +116,6 @@ from houmao.gateway.authorization_models import (
     DefaultPermissionGroupRequest,
 )
 from houmao.gateway.owner_authority import RELAY_HEADER, issue_gateway_relay
-from houmao.gateway.operations import WORK_REQUEST, native_command_candidate
-from houmao.gateway.work_requests import render_work_request
 from houmao.passive_server.admission import (
     CURRENT_ADMISSION,
     PASSIVE_PERMISSIONS,
@@ -171,14 +165,9 @@ from houmao.passive_server.models import (
     PassiveCurrentInstance,
     PassiveHeadlessLaunchRequest,
     PassiveHeadlessLaunchResponse,
-    PassiveHeadlessTurnAcceptedResponse,
     PassiveHeadlessTurnEventsResponse,
-    PassiveHeadlessTurnRequest,
     PassiveHeadlessTurnStatusResponse,
     PassiveHealthResponse,
-    PassivePromptRequest,
-    PassiveRequestAcceptedResponse,
-    PassiveWorkRequestReceipt,
 )
 from houmao.passive_server.observation import AgentTuiObserver, TuiObservationService
 from houmao.server.models import (
@@ -692,7 +681,7 @@ class PassiveServerService:
             target = admitted.target.runtime.target
             by_id = self.m_discovery.index.get_by_id(target.owner.agent_id)
             if by_id is None:
-                return (502, {"detail": "No gateway attached to agent"})
+                return self._gateway_availability_result("gateway_dead")
             retirement = _retired_manifest_error(by_id.record)
             if retirement is not None:
                 return (410, {"detail": str(retirement)})
@@ -704,7 +693,7 @@ class PassiveServerService:
             if known:
                 self.require_access_target_current(admitted.target)
                 if known[0].lifecycle.state != "active":
-                    return (502, {"detail": "No active gateway attached to agent"})
+                    return self._gateway_unavailable(by_id)
                 return DiscoveredAgent(record=known[0], summary=by_id.summary)
             return by_id
 
@@ -733,9 +722,51 @@ class PassiveServerService:
             )
         return (404, {"detail": f"Agent not found: {agent_ref}"})
 
+    @staticmethod
+    def _gateway_availability_result(code: str) -> tuple[int, dict[str, Any]]:
+        """Use the admitted route's command definition to describe a refused or uncertain operation."""
+
+        payload: dict[str, Any] = {"code": code, "detail": GATEWAY_AVAILABILITY_GUIDANCE[code]}
+        admission = CURRENT_ADMISSION.get()
+        if admission is not None and admission.relay_operations:
+            from houmao.gateway.agent_commands import core_definitions
+            from houmao.gateway.plugins.commands import command_error
+
+            method, _, route = admission.relay_operations[-1]
+            command = next(
+                (
+                    item
+                    for item in core_definitions()
+                    if item.method == method and item.path == route.path
+                ),
+                None,
+            )
+            if command is not None:
+                payload["error"] = command_error(
+                    command, code, unknown=code == "gateway_outcome_unknown"
+                )
+        return 502, payload
+
+    @staticmethod
+    def _gateway_unavailable(agent: DiscoveredAgent) -> tuple[int, dict[str, Any]]:
+        """Report the selected agent's permanent mode without attempting alternate dispatch."""
+
+        try:
+            mode = load_registry_mode_authority(agent.record).gateway_mode
+        except (OSError, RuntimeError, ValueError):
+            code = "gateway_unavailable"
+        else:
+            code = "gateway_required" if mode == "bare" else "gateway_dead"
+        return PassiveServerService._gateway_availability_result(code)
+
     def _gateway_client_for_agent(self, agent: DiscoveredAgent) -> GatewayClient | None:
         """Build a ``GatewayClient`` from the agent's registry record, or ``None``."""
 
+        try:
+            if load_registry_mode_authority(agent.record).gateway_mode == "bare":
+                return None
+        except (RuntimeError, ValueError, OSError):
+            return None
         gw = agent.record.gateway
         if gw is None or gw.host is None or gw.port is None:
             return None
@@ -775,7 +806,7 @@ class PassiveServerService:
                 self.require_access_target_current(admitted.target)
                 if not admitted.target.policy.revalidate(grant):
                     raise GatewayAccessError(401, "invalid_proof")
-                permissions = operation.permissions(body)
+                permissions = operation.permissions(body, query=parts.query)
                 if not set(permissions).issubset(grant.permissions):
                     raise GatewayAccessError(403, "insufficient_authority")
                 if receiver_id is None:
@@ -816,7 +847,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.status()
         except GatewayHttpError as exc:
@@ -1024,7 +1055,7 @@ class PassiveServerService:
             return (501, {"detail": "Terminal parser state is unsupported for Hermes TUI"})
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.get_tui_state()
         except GatewayHttpError as exc:
@@ -1059,7 +1090,7 @@ class PassiveServerService:
             return (501, {"detail": "Terminal tracker history is unsupported for Hermes TUI"})
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.get_tui_history(limit=limit)
         except GatewayHttpError as exc:
@@ -1080,7 +1111,7 @@ class PassiveServerService:
             return (501, {"detail": "Terminal tracker prompt notes are unsupported for Hermes TUI"})
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.note_tui_prompt_submission(prompt=prompt)
         except GatewayHttpError as exc:
@@ -1097,7 +1128,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.get_headless_control_state()
         except GatewayHttpError as exc:
@@ -1115,7 +1146,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.set_headless_next_prompt_session(payload)
         except GatewayHttpError as exc:
@@ -1131,9 +1162,27 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.create_request(payload)
+        except GatewayHttpError as exc:
+            return self._gateway_http_error_tuple(exc)
+
+    def gateway_control_interrupt(
+        self,
+        agent_ref: str,
+        payload: GatewayInterruptControlRequestV1,
+    ) -> GatewayAcceptedRequestV1 | tuple[int, dict[str, Any]]:
+        """Forward the admitted interrupt under this exact caller's authority."""
+
+        resolved = self._resolve_agent_or_error(agent_ref)
+        if isinstance(resolved, tuple):
+            return resolved
+        client = self._gateway_client_for_agent(resolved)
+        if client is None:
+            return self._gateway_unavailable(resolved)
+        try:
+            return client.control_interrupt(payload)
         except GatewayHttpError as exc:
             return self._gateway_http_error_tuple(exc)
 
@@ -1141,7 +1190,11 @@ class PassiveServerService:
         self,
         agent_ref: str,
         payload: HoumaoManagedAgentGatewayPromptControlRequest,
-    ) -> HoumaoManagedAgentGatewayPromptControlResponse | tuple[int, dict[str, Any]]:
+    ) -> (
+        HoumaoManagedAgentGatewayPromptControlResponse
+        | GatewayAcceptedRequestV1
+        | tuple[int, dict[str, Any]]
+    ):
         """Proxy `POST /v1/control/prompt` to the agent's gateway."""
 
         resolved = self._resolve_agent_or_error(agent_ref)
@@ -1149,8 +1202,10 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
+            if payload.dispatch == "queued":
+                return client.queue_prompt(payload)
             response = client.control_prompt(payload)
         except GatewayHttpError as exc:
             return self._gateway_http_error_tuple(exc)
@@ -1170,7 +1225,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.send_control_input(payload)
         except GatewayHttpError as exc:
@@ -1189,7 +1244,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.get_mail_notifier(channel=channel)
         except GatewayHttpError as exc:
@@ -1209,7 +1264,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.put_mail_notifier(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1228,7 +1283,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.delete_mail_notifier(channel=channel)
         except GatewayHttpError as exc:
@@ -1245,7 +1300,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.list_reminders()
         except GatewayHttpError as exc:
@@ -1263,7 +1318,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.create_reminders(payload)
         except GatewayHttpError as exc:
@@ -1281,7 +1336,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.get_reminder(reminder_id=reminder_id)
         except GatewayHttpError as exc:
@@ -1300,7 +1355,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.put_reminder(reminder_id=reminder_id, payload=payload)
         except GatewayHttpError as exc:
@@ -1318,7 +1373,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.delete_reminder(reminder_id=reminder_id)
         except GatewayHttpError as exc:
@@ -1334,7 +1389,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.online_binding_status()
         except GatewayHttpError as exc:
@@ -1350,7 +1405,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.attach_online_binding(request)
         except GatewayHttpError as exc:
@@ -1366,7 +1421,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.refresh_online_binding(request)
         except GatewayHttpError as exc:
@@ -1382,7 +1437,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.reconnect_online_binding(request)
         except GatewayHttpError as exc:
@@ -1398,7 +1453,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.detach_online_binding(request)
         except GatewayHttpError as exc:
@@ -1407,14 +1462,14 @@ class PassiveServerService:
     def gateway_mail_status(
         self, agent_ref: str
     ) -> GatewayMailStatusV1 | tuple[int, dict[str, Any]]:
-        """Proxy ``GET /v1/mail/status`` to the agent's gateway."""
+        """Proxy ``GET /v1/email/status`` to the agent's gateway."""
 
         resolved = self._resolve_agent_or_error(agent_ref)
         if isinstance(resolved, tuple):
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.mail_status()
         except GatewayHttpError as exc:
@@ -1434,7 +1489,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.list_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1454,7 +1509,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.peek_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1474,7 +1529,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.read_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1494,7 +1549,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.send_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1514,7 +1569,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.post_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1534,7 +1589,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.reply_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1554,7 +1609,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.mark_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1574,7 +1629,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.move_mail(payload, channel=channel)
         except GatewayHttpError as exc:
@@ -1594,141 +1649,13 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return client.archive_mail(payload, channel=channel)
         except GatewayHttpError as exc:
             return self._gateway_http_error_tuple(exc)
 
     # -- request submission (Tier 6) -------------------------------------------
-
-    def submit_work_request(
-        self, payload: GatewayRequestCreateV1
-    ) -> PassiveWorkRequestReceipt | tuple[int, dict[str, Any]]:
-        """Deliver an admitted work request on the verified detached owner route."""
-
-        admission = CURRENT_ADMISSION.get()
-        if (
-            admission is None
-            or admission.grant is None
-            or WORK_REQUEST not in admission.grant.permissions
-        ):
-            raise GatewayAccessError(403, "insufficient_authority")
-        if not isinstance(payload.payload, GatewayRequestPayloadSubmitWorkRequestV1):
-            return (422, {"error_code": "invalid_operation"})
-        target = admission.target
-        tracked_id = target.tracked_agent_id
-        if tracked_id is None:
-            return (501, {"error_code": "unsupported_backend"})
-        grant = admission.grant
-
-        def fence(operation_id: str | None = None) -> None:
-            """Verify detached selection, live generation, and current caller authority."""
-
-            try:
-                self.require_access_target_current(target)
-                paths = gateway_paths_from_manifest_path(target.manifest_path)
-                if paths is None:
-                    raise GatewayAccessError(503, "policy_unavailable")
-                try:
-                    paths.current_instance_path.stat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise GatewayAccessError(409, "gateway_attached")
-                if not self.m_headless.access_body_is_live(
-                    tracked_id, manifest_path=target.manifest_path
-                ):
-                    raise GatewayAccessError(503, "target_unavailable")
-                if operation_id is not None:
-                    target.policy.handoff(grant, operation_id=operation_id)
-                elif not target.policy.revalidate(grant):
-                    raise GatewayAccessError(409, "authorization_retired")
-            except GatewayAccessError:
-                raise
-            except (OSError, RuntimeError, ValueError):
-                raise GatewayAccessError(503, "policy_unavailable") from None
-
-        try:
-            with _gateway_lifecycle_lock(target.manifest_path, wait=False):
-                fence()
-                return self.m_headless.submit_work_request(
-                    tracked_id,
-                    render_work_request(payload.payload.text, actor=grant.actor),
-                    authorize_handoff=fence,
-                )
-        except BlockingIOError:
-            return (409, {"error_code": "gateway_transition"})
-        except OSError:
-            raise GatewayAccessError(503, "policy_unavailable") from None
-
-    def submit_request(
-        self, agent_ref: str, payload: PassivePromptRequest
-    ) -> PassiveRequestAcceptedResponse | tuple[int, dict[str, Any]]:
-        """Forward a prompt request to the agent's gateway.
-
-        The passive server never does ``tmux send-keys`` directly; requests
-        are always mediated by the gateway.  Returns 502 when no gateway is
-        attached.
-        """
-
-        resolved = self._resolve_agent_or_error(agent_ref)
-        if isinstance(resolved, tuple):
-            return resolved
-        client = self._gateway_client_for_agent(resolved)
-        if client is None:
-            return (502, {"detail": "No gateway attached to agent — cannot deliver request"})
-        try:
-            gw_payload = GatewayRequestCreateV1(
-                kind="submit_prompt",
-                payload=GatewayRequestPayloadSubmitPromptV1(prompt=payload.prompt),
-            )
-            gw_result = client.create_request(gw_payload)
-            return PassiveRequestAcceptedResponse(
-                request_id=gw_result.request_id,
-                detail="Request forwarded to gateway",
-            )
-        except GatewayHttpError as exc:
-            return self._gateway_http_error_tuple(exc)
-
-    def interrupt_agent(
-        self, agent_ref: str
-    ) -> PassiveAgentActionResponse | tuple[int, dict[str, Any]]:
-        """Interrupt an agent via gateway or, for managed headless, directly."""
-
-        managed_tracked_agent_id, resolved, error = self._resolve_managed_headless_target(agent_ref)
-        if error is not None:
-            return error
-        if managed_tracked_agent_id is not None:
-            return self.m_headless.interrupt_managed(
-                managed_tracked_agent_id, authorize_effect=self._claim_direct_effect
-            )
-        if resolved is None:
-            return (404, {"detail": f"Agent not found: {agent_ref}"})
-
-        agent_id = resolved.record.agent_id
-
-        # Otherwise try gateway
-        client = self._gateway_client_for_agent(resolved)
-        if client is None:
-            return (
-                502,
-                {
-                    "detail": "No gateway attached and agent is not managed headless — cannot interrupt"
-                },
-            )
-        try:
-            gw_payload = GatewayRequestCreateV1(
-                kind="interrupt",
-                payload=GatewayRequestPayloadInterruptV1(),
-            )
-            client.create_request(gw_payload)
-            return PassiveAgentActionResponse(
-                agent_id=agent_id,
-                detail="Interrupt forwarded to gateway",
-            )
-        except GatewayHttpError as exc:
-            return self._gateway_http_error_tuple(exc)
 
     def stop_agent(self, agent_ref: str) -> PassiveAgentActionResponse | tuple[int, dict[str, Any]]:
         """Stop an agent by killing its tmux session and cleaning up.
@@ -1783,36 +1710,6 @@ class PassiveServerService:
         """Delegate headless launch to ``HeadlessAgentService``."""
 
         return self.m_headless.launch(payload)
-
-    def submit_turn(
-        self, agent_ref: str, payload: PassiveHeadlessTurnRequest
-    ) -> PassiveHeadlessTurnAcceptedResponse | tuple[int, dict[str, Any]]:
-        """Submit a turn to a managed headless agent."""
-
-        if native_command_candidate(payload.prompt) is not None:
-            return (422, {"error_code": "unsupported_command"})
-        managed_tracked_agent_id, _resolved, error = self._resolve_managed_headless_target(
-            agent_ref
-        )
-        if error is not None:
-            return error
-        if managed_tracked_agent_id is None:
-            return (400, {"detail": f"Agent {agent_ref} is not a managed headless agent"})
-
-        admitted = CURRENT_ADMISSION.get()
-
-        def authorize_effect() -> None:
-            """Carry the original direct prompt decision into the native worker."""
-
-            self._require_direct_access(handoff=True, admission=admitted)
-
-        return self.m_headless.submit_turn(
-            managed_tracked_agent_id,
-            payload.prompt,
-            chat_session=payload.chat_session,
-            execution=payload.execution.to_model_config() if payload.execution else None,
-            authorize_effect=authorize_effect,
-        )
 
     def inspect_backing(
         self, agent_ref: str
@@ -1904,6 +1801,50 @@ class PassiveServerService:
 
         return self.m_headless.turn_artifact_text(managed_tracked_agent_id, turn_id, name)
 
+    def _persisted_gateway_detail(
+        self,
+        agent: DiscoveredAgent | None,
+    ) -> HoumaoManagedAgentDetailResponse | tuple[int, dict[str, Any]] | None:
+        """Use only the selected manifest and saved turns once live authority is lost."""
+
+        from houmao.srv_ctrl.commands.managed_agent_observation import observe_selected_agent
+
+        if agent is None:
+            return (
+                502,
+                {"code": "gateway_dead", "detail": "Only persisted turn artifacts are available."},
+            )
+        record = agent.record
+        try:
+            manifest = load_registry_mode_authority(record)
+        except (OSError, RuntimeError, ValueError):
+            return (503, {"detail": "Selected manifest authority is unavailable."})
+        client = (
+            self._gateway_client_for_agent(agent) if manifest.gateway_mode == "managed" else None
+        )
+        if client is not None:
+            try:
+                descriptor = client.describe_endpoint()
+                if (
+                    descriptor.target.owner.agent_id == record.agent_id
+                    and descriptor.target.incarnation == record.generation_id
+                    and record.execution_binding is not None
+                    and descriptor.target.owner.context_id == record.execution_binding.context_id
+                ):
+                    return None
+            except (GatewayHttpError, OSError, ValueError):
+                pass
+        identity = managed_identity_from_discovered_agent(agent).model_copy(
+            update={"runtime_session_id": manifest.runtime.session_id}
+        )
+        return observe_selected_agent(
+            identity=identity,
+            record=record,
+            manifest_path=Path(record.runtime.manifest_path),
+            manifest=manifest,
+            persisted_only=True,
+        )
+
     def managed_agent_state(
         self, agent_ref: str
     ) -> HoumaoManagedAgentStateResponse | tuple[int, dict[str, Any]]:
@@ -1912,6 +1853,9 @@ class PassiveServerService:
         managed_tracked_agent_id, resolved, error = self._resolve_managed_headless_target(agent_ref)
         if error is not None:
             return error
+        saved = self._persisted_gateway_detail(resolved)
+        if saved is not None:
+            return saved if isinstance(saved, tuple) else saved.summary_state
         if managed_tracked_agent_id is not None:
             return self._managed_headless_state_response(
                 managed_tracked_agent_id=managed_tracked_agent_id,
@@ -1950,6 +1894,9 @@ class PassiveServerService:
         managed_tracked_agent_id, resolved, error = self._resolve_managed_headless_target(agent_ref)
         if error is not None:
             return error
+        saved = self._persisted_gateway_detail(resolved)
+        if saved is not None:
+            return saved
         if managed_tracked_agent_id is not None:
             return self._managed_headless_detail_response(
                 managed_tracked_agent_id=managed_tracked_agent_id,
@@ -2016,57 +1963,52 @@ class PassiveServerService:
 
         record = agent.record
         try:
-            require_registry_mode_authority(record)
-            controller = resume_runtime_session(
-                session_manifest_path=Path(record.runtime.manifest_path),
-                read_only=True,
+            manifest = load_registry_mode_authority(record)
+            client = self._gateway_client_for_agent(agent)
+            if client is None:
+                return self._gateway_unavailable(agent)
+            status = client.status()
+            identity = managed_identity_from_discovered_agent(agent).model_copy(
+                update={"runtime_session_id": manifest.runtime.session_id}
             )
-            with controller.execution_scope():
-                manifest = controller.require_managed_control_owner()
-                if (
-                    manifest.agent_id != record.agent_id
-                    or manifest.registry_generation_id != record.generation_id
-                    or manifest.runtime.execution_binding != record.execution_binding
-                ):
-                    raise SessionManifestError("Observation belongs to a different managed owner")
-                identity = managed_identity_from_discovered_agent(agent).model_copy(
-                    update={"runtime_session_id": manifest.runtime.session_id}
+            mailboxes = mailbox_summary_from_registry_record(record)
+            gateway = gateway_summary_from_status(status)
+            if record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
+                if status.observation is None:
+                    raise ValueError("Native TUI observation unavailable")
+                return managed_native_tui_detail_response(
+                    identity=identity,
+                    observation=status.observation,
+                    mailbox_summary=mailboxes,
+                    gateway_summary=gateway,
                 )
-                mailbox = mailbox_summary_from_registry_record(record)
-                gateway = self._managed_gateway_summary(agent)
-                if record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-                    return managed_native_tui_detail_response(
+            if record.mode == "service":
+                observation = status.service or status.observation
+                if observation is None:
+                    raise ValueError("Native service observation unavailable")
+                return managed_service_detail_response(
+                    managed_service_state_from_observation(
                         identity=identity,
-                        observation=controller.observe_managed_tui(),
-                        mailbox_summary=mailbox,
+                        observation=observation,
+                        mailbox_summary=mailboxes,
                         gateway_summary=gateway,
                     )
-                if record.mode == "service":
-                    return managed_service_detail_response(
-                        managed_service_state_from_observation(
-                            identity=identity,
-                            observation=controller.observe_managed_service(),
-                            mailbox_summary=mailbox,
-                            gateway_summary=gateway,
-                        )
-                    )
-                latest = latest_headless_turn(
-                    manifest_path=controller.manifest_path,
-                    tool=manifest.tool,
-                    backend=manifest.backend,
                 )
-                owner_available = tmux_session_exists(session_name=record.terminal.session_name)
-                controller.require_managed_control_owner()
-            summary = managed_runtime_headless_state_from_observation(
-                identity=identity,
-                latest_turn=latest,
-                owner_available=owner_available,
-                native_session_id=manifest.headless.session_id if manifest.headless else None,
-                mailbox_summary=mailbox,
-                gateway_summary=gateway,
+            latest = latest_headless_turn(
+                manifest_path=Path(record.runtime.manifest_path),
+                tool=manifest.tool,
+                backend=manifest.backend,
             )
             return managed_runtime_headless_detail_response(
-                summary_state=summary, latest_turn=latest
+                summary_state=managed_runtime_headless_state_from_observation(
+                    identity=identity,
+                    latest_turn=latest,
+                    owner_available=status.managed_agent_connectivity == "connected",
+                    native_session_id=manifest.headless.session_id if manifest.headless else None,
+                    mailbox_summary=mailboxes,
+                    gateway_summary=gateway,
+                ),
+                latest_turn=latest,
             )
         except (OSError, RuntimeError, ValueError):
             if record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
@@ -2098,6 +2040,14 @@ class PassiveServerService:
             return self._managed_headless_history_response(
                 managed_tracked_agent_id=managed_tracked_agent_id,
                 limit=limit,
+            )
+        if self._persisted_gateway_detail(resolved) is not None:
+            return (
+                502,
+                {
+                    "code": "gateway_dead",
+                    "detail": "Use saved headless turn artifacts or relaunch.",
+                },
             )
         if resolved is None:
             return (404, {"detail": f"Agent not found: {agent_ref}"})
@@ -2315,6 +2265,9 @@ class PassiveServerService:
         tracked_id, resolved, error = self._resolve_managed_headless_target(agent_ref)
         if error is not None:
             return error
+        saved = self._persisted_gateway_detail(resolved)
+        if saved is not None:
+            return saved if isinstance(saved, tuple) else saved.summary_state
         if tracked_id is not None:
             return self._managed_headless_state_response(
                 managed_tracked_agent_id=tracked_id, resolved=resolved
@@ -2348,6 +2301,9 @@ class PassiveServerService:
         tracked_id, resolved, error = self._resolve_managed_headless_target(agent_ref)
         if error is not None:
             return error
+        saved = self._persisted_gateway_detail(resolved)
+        if saved is not None:
+            return saved
         if tracked_id is not None:
             return self._managed_headless_detail_response(
                 managed_tracked_agent_id=tracked_id, resolved=resolved
@@ -2375,6 +2331,14 @@ class PassiveServerService:
         if isinstance(resolved, tuple):
             return resolved
         self._require_direct_access()
+        if self._persisted_gateway_detail(resolved) is not None:
+            return (
+                502,
+                {
+                    "code": "gateway_dead",
+                    "detail": "Use saved headless turn artifacts or relaunch.",
+                },
+            )
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
             return (501, {"detail": "Terminal tracker history is unsupported for Hermes TUI"})
         if resolved.record.mode == "web":
@@ -2421,6 +2385,26 @@ class PassiveServerService:
     def _gateway_http_error_tuple(self, exc: GatewayHttpError) -> tuple[int, dict[str, Any]]:
         """Project one gateway HTTP error into a passive proxy response tuple."""
 
+        if exc.status_code is None:
+            # A transport failure during a write can follow a committed handoff.
+            code = "gateway_dead" if exc.method in {"GET", "HEAD"} else "gateway_outcome_unknown"
+            return self._gateway_availability_result(code)
+        if exc.status_code == 409 and "/v1/email/" in urlsplit(exc.url).path:
+            try:
+                refusal = json.loads(exc.detail)
+            except ValueError:
+                refusal = None
+            known = {
+                "mail_binding_conflict": "Refresh email status before selecting the binding.",
+                "mail_scope_conflict": "Select a message from the current channel and binding.",
+                "invalid_mail_cursor": "Start a fresh list with the same mailbox filters.",
+                "stale_mail_cursor": "Start a fresh list to refresh the mailbox snapshot.",
+            }
+            conflict = refusal.get("error_code") if isinstance(refusal, dict) else None
+            if isinstance(conflict, str) and conflict in known:
+                return 409, {"detail": {"error_code": conflict, "detail": known[conflict]}}
+        if exc.status_code in {409, 422, 501}:
+            return (exc.status_code, {"detail": "The selected gateway refused the operation."})
         if exc.status_code == 401:
             return (401, {"detail": "Caller proof is required or invalid"})
         if exc.status_code == 403:
@@ -2446,7 +2430,7 @@ class PassiveServerService:
             return resolved
         client = self._gateway_client_for_agent(resolved)
         if client is None:
-            return (502, {"detail": "No gateway attached to agent"})
+            return self._gateway_unavailable(resolved)
         try:
             return callback(client)
         except GatewayHttpError as exc:

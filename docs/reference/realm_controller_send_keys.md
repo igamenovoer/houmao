@@ -18,7 +18,7 @@ Typical cases:
 - send arrow keys to move through a menu
 - send `C-c`, `C-d`, or `C-z` to the live tool session
 
-Use `houmao-mgr agents single --agent-name <name> prompt` or `houmao-mgr agents self prompt` instead when you want normal prompt-turn behavior:
+Use `houmao-mgr agents single --agent-name <name> control prompt` or `houmao-mgr agents self control prompt` instead when you want normal prompt-turn behavior:
 
 - wait for readiness before submission
 - wait for completion after submission
@@ -169,7 +169,7 @@ That means these commands stay meaningfully different:
   This types `/model` and stops.
 - `agents single ... gateway send-keys --sequence '/model<[Enter]>'`
   This types `/model` and then presses `Enter`.
-- `agents single ... prompt --prompt '/model<[Enter]>'`
+- `agents single ... control prompt --text '/model<[Enter]>'`
   This submits the literal text `/model<[Enter]>` as one semantic prompt turn.
 
 ## Tmux Target Resolution

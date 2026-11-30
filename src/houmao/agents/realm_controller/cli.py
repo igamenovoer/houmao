@@ -17,7 +17,6 @@ from houmao.agents.brain_builder import (
 )
 from houmao.agents.definition_parser import resolve_explicit_or_named_preset_path
 from houmao.agents.realm_controller.run_modes import RUN_MODES
-from houmao.mailbox.protocol import mailbox_address_path_segment
 from houmao.project.overlay import (
     PROJECT_OVERLAY_DIR_ENV_VAR,
     resolve_materialized_project_aware_agent_def_dir,
@@ -26,15 +25,9 @@ from houmao.project.overlay import (
 from houmao.agents.mailbox_runtime_support import safe_registry_mailboxes_projection
 
 from .agent_identity import AGENT_DEF_DIR_ENV_VAR
+from .models import GATEWAY_LIFECYCLE_GUIDANCE
 from .errors import BrainLaunchRuntimeError
 from .loaders import load_blueprint, load_brain_recipe_from_path
-from .mail_commands import (
-    ensure_mailbox_command_ready,
-    load_mail_body_file,
-    prepare_mail_prompt,
-    run_mail_prompt,
-    validate_attachment_paths,
-)
 from .models import BackendKind
 from .registry_storage import cleanup_stale_live_agent_records
 from .runtime import (
@@ -73,34 +66,36 @@ def main(argv: list[str] | None = None) -> int:
         Process exit code.
     """
 
+    arguments = sys.argv[1:] if argv is None else argv
+    replacements = {
+        "send-prompt": "control prompt",
+        "gateway-send-prompt": "control prompt",
+        "send-keys": "gateway send-keys",
+        "gateway-interrupt": "control interrupt",
+        "mail": "email",
+    }
+    if arguments and arguments[0] in replacements:
+        command = replacements[arguments[0]]
+        print(f"Use houmao-mgr agents single --agent-id ID {command} --help.", file=sys.stderr)
+        return 2
     parser = _build_parser()
-    args = parser.parse_args(argv or sys.argv[1:])
+    args = parser.parse_args(arguments)
 
     try:
         if args.command == "build-brain":
             return _cmd_build_brain(args)
         if args.command == "start-session":
             return _cmd_start_session(args)
-        if args.command == "send-prompt":
-            return _cmd_send_prompt(args)
-        if args.command == "gateway-send-prompt":
-            return _cmd_gateway_send_prompt(args)
-        if args.command == "send-keys":
-            return _cmd_send_keys(args)
-        if args.command == "gateway-interrupt":
-            return _cmd_gateway_interrupt(args)
         if args.command == "stop-session":
             return _cmd_stop_session(args)
         if args.command == "attach-gateway":
-            return _cmd_attach_gateway(args)
+            return _cmd_retired_gateway_lifecycle(args)
         if args.command == "detach-gateway":
-            return _cmd_detach_gateway(args)
+            return _cmd_retired_gateway_lifecycle(args)
         if args.command == "gateway-status":
             return _cmd_gateway_status(args)
         if args.command == "cleanup-registry":
             return _cmd_cleanup_registry(args)
-        if args.command == "mail":
-            return _cmd_mail(args)
     except BrainLaunchRuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -224,10 +219,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mailbox-stalwart-login-identity",
         help="Optional Stalwart login identity override.",
     )
+    start.add_argument("--no-gateway", action="store_true", help="Launch a permanently bare agent.")
     start.add_argument(
-        "--gateway-auto-attach",
-        action="store_true",
-        help="Attach a live gateway immediately after session startup.",
+        "--gateway-background", action="store_true", help="Start a background gateway."
     )
     start.add_argument(
         "--gateway-host",
@@ -239,79 +233,6 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Optional gateway listener port override for attach actions.",
     )
-
-    prompt = subparsers.add_parser("send-prompt", help="Send a prompt to a resumed session")
-    prompt.add_argument(
-        "--agent-def-dir",
-        default=None,
-        help=_CONTROL_AGENT_DEF_DIR_HELP,
-    )
-    prompt.add_argument(
-        "--agent-identity",
-        required=True,
-        help="Agent name or manifest path",
-    )
-    _add_cao_parsing_mode_arg(prompt)
-    prompt.add_argument("--prompt", required=True, help="Prompt text")
-
-    gateway_prompt = subparsers.add_parser(
-        "gateway-send-prompt",
-        help="Submit a prompt through an already attached live gateway",
-    )
-    gateway_prompt.add_argument(
-        "--agent-def-dir",
-        default=None,
-        help=_CONTROL_AGENT_DEF_DIR_HELP,
-    )
-    gateway_prompt.add_argument(
-        "--agent-identity",
-        required=True,
-        help="Agent name or manifest path",
-    )
-    _add_cao_parsing_mode_arg(gateway_prompt)
-    gateway_prompt.add_argument("--prompt", required=True, help="Prompt text")
-
-    send_keys = subparsers.add_parser(
-        "send-keys",
-        help="Send raw control input to a resumed session",
-    )
-    send_keys.add_argument(
-        "--agent-def-dir",
-        default=None,
-        help=_CONTROL_AGENT_DEF_DIR_HELP,
-    )
-    send_keys.add_argument(
-        "--agent-identity",
-        required=True,
-        help="Agent name or manifest path",
-    )
-    _add_cao_parsing_mode_arg(send_keys)
-    send_keys.add_argument(
-        "--sequence",
-        required=True,
-        help="Mixed literal/special-key control-input sequence",
-    )
-    send_keys.add_argument(
-        "--escape-special-keys",
-        action="store_true",
-        help="Send the full sequence literally without parsing <[key-name]> tokens",
-    )
-
-    gateway_interrupt = subparsers.add_parser(
-        "gateway-interrupt",
-        help="Submit an interrupt through an already attached live gateway",
-    )
-    gateway_interrupt.add_argument(
-        "--agent-def-dir",
-        default=None,
-        help=_CONTROL_AGENT_DEF_DIR_HELP,
-    )
-    gateway_interrupt.add_argument(
-        "--agent-identity",
-        required=True,
-        help="Agent name or manifest path",
-    )
-    _add_cao_parsing_mode_arg(gateway_interrupt)
 
     cleanup_registry = subparsers.add_parser(
         "cleanup-registry",
@@ -399,52 +320,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Agent name or manifest path",
     )
     _add_cao_parsing_mode_arg(gateway_status)
-
-    mail = subparsers.add_parser("mail", help="Run mailbox operations against a resumed session")
-    mail_subparsers = mail.add_subparsers(dest="mail_command")
-
-    mail_list = mail_subparsers.add_parser("list", help="Ask a session to list its mailbox")
-    _add_mail_common_args(mail_list)
-    mail_list.add_argument("--box", default="inbox")
-    mail_list.add_argument("--read-state", choices=["any", "read", "unread"], default="any")
-    mail_list.add_argument(
-        "--answered-state",
-        choices=["any", "answered", "unanswered"],
-        default="any",
-    )
-    mail_list.add_argument("--archived", action="store_true", default=None)
-    mail_list.add_argument("--not-archived", action="store_false", dest="archived")
-    mail_list.add_argument("--limit", type=int)
-    mail_list.add_argument("--since", help="Optional RFC3339 lower bound")
-
-    mail_send = mail_subparsers.add_parser("send", help="Ask a session to send mailbox content")
-    _add_mail_common_args(mail_send)
-    mail_send.add_argument("--to", action="append", required=True, dest="to_recipients")
-    mail_send.add_argument("--cc", action="append", default=[], dest="cc_recipients")
-    mail_send.add_argument("--subject", required=True)
-    mail_send.add_argument("--body-file")
-    mail_send.add_argument("--body-content")
-    mail_send.add_argument("--attach", action="append", default=[], dest="attachments")
-
-    mail_reply = mail_subparsers.add_parser(
-        "reply",
-        help="Ask a session to reply to an existing mailbox message",
-    )
-    _add_mail_common_args(mail_reply)
-    reply_target_group = mail_reply.add_mutually_exclusive_group(required=True)
-    reply_target_group.add_argument(
-        "--message-ref",
-        dest="message_ref",
-        help="Opaque message reference from shared mailbox list results",
-    )
-    reply_target_group.add_argument(
-        "--message-id",
-        dest="message_ref",
-        help=argparse.SUPPRESS,
-    )
-    mail_reply.add_argument("--body-file")
-    mail_reply.add_argument("--body-content")
-    mail_reply.add_argument("--attach", action="append", default=[], dest="attachments")
 
     return parser
 
@@ -581,7 +456,8 @@ def _cmd_start_session(args: argparse.Namespace) -> int:
         mailbox_stalwart_management_url=args.mailbox_stalwart_management_url,
         mailbox_stalwart_login_identity=args.mailbox_stalwart_login_identity,
         blueprint_gateway_defaults=blueprint.gateway if blueprint is not None else None,
-        gateway_auto_attach=bool(args.gateway_auto_attach),
+        gateway_auto_attach=not args.no_gateway,
+        gateway_execution_mode_override="detached_process" if args.gateway_background else None,
         gateway_host=args.gateway_host,
         gateway_port=args.gateway_port,
     )
@@ -593,6 +469,7 @@ def _cmd_start_session(args: argparse.Namespace) -> int:
 
     payload: dict[str, object] = {
         "session_manifest": str(controller.manifest_path),
+        "gateway_mode": controller.gateway_mode,
         "backend": controller.launch_plan.backend,
         "tool": controller.launch_plan.tool,
     }
@@ -624,9 +501,6 @@ def _cmd_start_session(args: argparse.Namespace) -> int:
     gateway_port = getattr(controller, "gateway_port", None)
     if gateway_port is not None:
         payload["gateway_port"] = gateway_port
-    gateway_auto_attach_error = getattr(controller, "gateway_auto_attach_error", None)
-    if gateway_auto_attach_error is not None:
-        payload["gateway_auto_attach_error"] = gateway_auto_attach_error
     payload["mailboxes"] = safe_registry_mailboxes_projection(controller.launch_plan.mailboxes)
     payload["canonical_mail_identity"] = controller.launch_plan.mailboxes.canonical_mail_identity
     launch_policy_provenance = getattr(controller.launch_plan, "launch_policy_provenance", None)
@@ -642,98 +516,6 @@ def _cmd_start_session(args: argparse.Namespace) -> int:
         payload["launch_policy"] = launch_policy_metadata
 
     print(json.dumps(payload, indent=2))
-    return 2 if gateway_auto_attach_error is not None else 0
-
-
-def _cmd_send_prompt(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-
-    events = controller.send_prompt(args.prompt)
-    for event in events:
-        print(json.dumps(asdict(event), sort_keys=True))
-    _emit_controller_operation_warnings(controller)
-    return 0
-
-
-def _cmd_gateway_send_prompt(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-    payload = controller.send_prompt_via_gateway(args.prompt)
-    print(json.dumps(payload.model_dump(mode="json"), indent=2, sort_keys=True))
-    return 0
-
-
-def _cmd_send_keys(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-
-    result = controller.send_input_ex(
-        args.sequence,
-        escape_special_keys=bool(args.escape_special_keys),
-    )
-    print(json.dumps(asdict(result), indent=2, sort_keys=True))
-    _emit_controller_operation_warnings(controller)
-    return 0 if result.status == "ok" else 2
-
-
-def _cmd_gateway_interrupt(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-    payload = controller.interrupt_via_gateway()
-    print(json.dumps(payload.model_dump(mode="json"), indent=2, sort_keys=True))
     return 0
 
 
@@ -760,49 +542,10 @@ def _cmd_stop_session(args: argparse.Namespace) -> int:
     return 0 if result.status == "ok" else 2
 
 
-def _cmd_attach_gateway(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+def _cmd_retired_gateway_lifecycle(args: argparse.Namespace) -> int:
+    """Explain the permanent gateway lifecycle before resolving a target."""
 
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-    result = controller.attach_gateway(
-        host_override=args.gateway_host,
-        port_override=args.gateway_port,
-    )
-    print(json.dumps(asdict(result), indent=2, sort_keys=True))
-    return 0 if result.status == "ok" else 2
-
-
-def _cmd_detach_gateway(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-    result = controller.detach_gateway()
-    print(json.dumps(asdict(result), indent=2, sort_keys=True))
-    return 0 if result.status == "ok" else 2
+    raise BrainLaunchRuntimeError(GATEWAY_LIFECYCLE_GUIDANCE)
 
 
 def _cmd_gateway_status(args: argparse.Namespace) -> int:
@@ -854,64 +597,6 @@ def _cmd_cleanup_registry(args: argparse.Namespace) -> int:
         "failed_count": len(failed_agent_ids),
     }
     print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
-
-
-def _cmd_mail(args: argparse.Namespace) -> int:
-    if args.mail_command is None:
-        raise BrainLaunchRuntimeError("mail requires a subcommand: list, send, or reply.")
-
-    cwd = Path.cwd().resolve()
-    agent_def_dir, resolved = _resolve_control_target(
-        agent_identity=args.agent_identity,
-        agent_def_dir_cli_value=args.agent_def_dir,
-        cwd=cwd,
-    )
-    for warning in resolved.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-
-    controller = resume_runtime_session(
-        agent_def_dir=agent_def_dir,
-        session_manifest_path=resolved.session_manifest_path,
-        cao_parsing_mode=args.cao_parsing_mode,
-    )
-    _reject_deprecated_cao_runtime_controller(controller)
-    mailbox = ensure_mailbox_command_ready(
-        controller.launch_plan,
-        channel=args.channel,
-        expected_binding_id=args.expected_binding_id,
-        tmux_session_name=getattr(controller, "tmux_session_name", None),
-    )
-    prefer_live_gateway = False
-    try:
-        gateway_status = controller.gateway_status()
-        prefer_live_gateway = (
-            gateway_status.gateway_health == "healthy"
-            and gateway_status.gateway_host == "127.0.0.1"
-        )
-    except Exception:
-        prefer_live_gateway = False
-    prompt_request = prepare_mail_prompt(
-        launch_plan=controller.launch_plan,
-        operation=args.mail_command,
-        args=_mail_args_from_cli(args, cwd=cwd),
-        channel=args.channel,
-        expected_binding_id=args.expected_binding_id,
-        prefer_live_gateway=prefer_live_gateway,
-        tmux_session_name=getattr(controller, "tmux_session_name", None),
-    )
-    result = run_mail_prompt(
-        send_prompt=controller.send_prompt,
-        send_mail_prompt=(
-            controller.send_mail_prompt
-            if callable(getattr(controller, "send_mail_prompt", None))
-            else None
-        ),
-        prompt_request=prompt_request,
-        mailbox=mailbox,
-    )
-    print(json.dumps(result, indent=2, sort_keys=True))
-    _emit_controller_operation_warnings(controller)
     return 0
 
 
@@ -992,24 +677,6 @@ def _resolve_agent_def_dir(cli_value: str | None, *, cwd: Path) -> Path:
         raise BrainLaunchRuntimeError(str(exc)) from exc
 
 
-def _add_mail_common_args(parser: argparse.ArgumentParser) -> None:
-    """Require explicit mail and binding scope for prompt-mediated operations."""
-
-    parser.add_argument("--channel", choices=["offline", "online"], required=True)
-    parser.add_argument("--expected-binding-id", required=True)
-    parser.add_argument(
-        "--agent-def-dir",
-        default=None,
-        help=_CONTROL_AGENT_DEF_DIR_HELP,
-    )
-    parser.add_argument(
-        "--agent-identity",
-        required=True,
-        help="Agent name or manifest path",
-    )
-    _add_cao_parsing_mode_arg(parser)
-
-
 def _add_cao_parsing_mode_arg(parser: argparse.ArgumentParser) -> None:
     """Add one optional CAO parsing-mode override for resumed session control."""
 
@@ -1022,65 +689,3 @@ def _add_cao_parsing_mode_arg(parser: argparse.ArgumentParser) -> None:
             "or native CAO-path validation."
         ),
     )
-
-
-def _mail_args_from_cli(args: argparse.Namespace, *, cwd: Path) -> dict[str, object]:
-    if args.mail_command == "list":
-        payload: dict[str, object] = {}
-        payload["box"] = str(args.box)
-        payload["read_state"] = str(args.read_state)
-        payload["answered_state"] = str(args.answered_state)
-        if args.archived is not None:
-            payload["archived"] = bool(args.archived)
-        if args.limit is not None:
-            payload["limit"] = int(args.limit)
-        if args.since is not None:
-            payload["since"] = str(args.since)
-        return payload
-
-    attachments = validate_attachment_paths(
-        [_resolve_path(value, base=cwd) for value in list(getattr(args, "attachments", ()) or ())]
-    )
-    body_file = getattr(args, "body_file", None)
-    body_content = getattr(args, "body_content", None)
-    if body_file and body_content:
-        raise BrainLaunchRuntimeError(
-            f"mail {args.mail_command} accepts only one of --body-file or --body-content."
-        )
-    body_markdown = load_mail_body_file(_resolve_path(body_file, base=cwd)) if body_file else None
-    if body_markdown is None and (body_content is None or not str(body_content).strip()):
-        raise BrainLaunchRuntimeError(
-            f"mail {args.mail_command} requires explicit body content via --body-file or --body-content."
-        )
-    if body_markdown is None:
-        body_markdown = str(body_content)
-
-    if args.mail_command == "send":
-        return {
-            "to": _validated_mailbox_addresses(list(args.to_recipients)),
-            "cc": _validated_mailbox_addresses(list(args.cc_recipients)),
-            "subject": str(args.subject),
-            "body_content": body_markdown,
-            "attachments": attachments,
-        }
-    if args.mail_command == "reply":
-        return {
-            "message_ref": str(args.message_ref),
-            "body_content": body_markdown,
-            "attachments": attachments,
-        }
-    raise BrainLaunchRuntimeError(f"Unsupported mail subcommand: {args.mail_command!r}")
-
-
-def _validated_mailbox_addresses(values: list[str]) -> list[str]:
-    """Validate full mailbox recipient addresses for runtime mail commands."""
-
-    normalized: list[str] = []
-    for value in values:
-        try:
-            normalized.append(mailbox_address_path_segment(str(value)))
-        except RuntimeError as exc:
-            raise BrainLaunchRuntimeError(
-                f"mail recipients must use full mailbox addresses; got `{value}` ({exc})"
-            ) from exc
-    return normalized

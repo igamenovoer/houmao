@@ -71,6 +71,6 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 
 - DO NOT guess missing mailbox roots, project paths, agent selectors, addresses, principal IDs, or credential files.
 - DO NOT invent `houmao-mgr mailbox ...` or `project mailbox ...` root/account CRUD commands for Stalwart (`mailbox` and `project mailbox` are filesystem-only; Stalwart online binding uses `agents single|self mailbox online`).
-- DO NOT route ordinary mail participation (`agents self|single mail ...`, `/v1/mail/*`) or gateway `mail-notifier`/`reminders` through this skill.
+- DO NOT route ordinary mail participation (`agents self|single mail ...`, `/v1/email/*`) or gateway `mail-notifier`/`reminders` through this skill.
 - DO NOT suggest `HOUMAO-<agentname>@houmao.localhost` as an ordinary agent email address or manually preregister `<agent-name>@houmao.localhost` before same-root specialist easy launch.
 - DO NOT conflate structural message projections with actor-scoped unread/read state, use `cleanup` to delete message bodies (`clear-messages` / `messages clear --address`), or hand-edit mailbox-root files.

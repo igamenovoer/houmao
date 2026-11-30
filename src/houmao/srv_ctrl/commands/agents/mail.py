@@ -43,7 +43,7 @@ from ..managed_agents import (
 from ..renderers.receipts import emit_receipt
 
 
-@click.group(name="mail")
+@click.group(name="email")
 def mail_group() -> None:
     """Managed-agent mailbox follow-up commands."""
 

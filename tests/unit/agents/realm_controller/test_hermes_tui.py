@@ -273,6 +273,9 @@ def manager_target(tui: HermesTuiSession, monkeypatch: pytest.MonkeyPatch):
     """Use both manager entrypaths with real Hermes admission and a stubbed owner reader."""
 
     controller = SimpleNamespace(
+        require_managed_control_owner=lambda: SimpleNamespace(
+            registry_generation_id="managed-generation", gateway_mode="bare"
+        ),
         manifest_path=tui.manifest_path,
         registry_generation_id="managed-generation",
         backend_session=tui,
@@ -299,8 +302,15 @@ def manager_target(tui: HermesTuiSession, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(managed_agents, "resolve_managed_agent_target", lambda **_: target)
     monkeypatch.setattr(
         managed_agents,
-        "_manager_prompt_readiness",
-        lambda *args, **kwargs: pytest.fail("Hermes must bypass parser readiness"),
+        "_read_running_agent_manifest",
+        lambda _: SimpleNamespace(gateway_mode="bare"),
+    )
+    monkeypatch.setattr(
+        hermes_tui,
+        "load_session_manifest",
+        lambda _: SimpleNamespace(
+            payload={"gateway_mode": "bare", "registry_generation_id": "managed-generation"}
+        ),
     )
     monkeypatch.setattr(tui, "terminal_attachment", lambda: "attached")
     return target
@@ -317,8 +327,9 @@ def _local_manager_prompt():
             "single",
             "--agent-id",
             "hermes-manager",
+            "control",
             "prompt",
-            "--prompt",
+            "--text",
             "literal",
         ],
     )
@@ -345,16 +356,23 @@ def _delegated_manager_prompt(monkeypatch: pytest.MonkeyPatch, *, seconds: float
 
 
 @pytest.mark.parametrize("delegated", [False, True])
-@pytest.mark.parametrize("attachment", ["attached", "detached", "other_session"])
-def test_manager_hermes_settles_one_native_prompt_without_gateway(
-    tui, monkeypatch, hermes_owner_queue, manager_target, delegated, attachment
+@pytest.mark.parametrize(
+    ("status", "outcome", "delivery"),
+    [
+        ("queued", None, "queued"),
+        ("started", None, "handed_off"),
+        ("terminal", "completed", "completed"),
+        ("terminal", "failed", "failed"),
+        ("terminal", "cancelled", "interrupted"),
+    ],
+)
+def test_bare_hermes_uses_native_receipt_without_gateway_queue(
+    tui, monkeypatch, manager_target, delegated, status, outcome, delivery
 ) -> None:
-    """Observe the pinned conversation and settle its one accepted request through either command."""
+    """Report the verified native state without taking a gateway queue reservation."""
 
     identity = _instance(tui)
     calls = []
-    polls = iter(["started", "terminal"])
-    monkeypatch.setattr(tui, "terminal_attachment", lambda: attachment)
 
     def rpc(method, **params):
         calls.append(method)
@@ -362,195 +380,51 @@ def test_manager_hermes_settles_one_native_prompt_without_gateway(
         if method == "prompt.submit":
             assert params["text"] == "literal"
             assert (current_execution_deadline() is not None) is delegated
-            with pytest.raises(OwnerAdmissionError, match="unresolved"):
-                reserve_owner_prompt(tui.manifest_path, "managed-generation", origin="gateway")
-            return _receipt(tui, identity, "queued")
-        if method == "prompt.receipt":
-            assert params["admission_id"] == "native-admission"
-            assert current_execution_deadline() is not None
-            status = next(polls)
-            if status == "terminal":
-                return _receipt(tui, identity, status, outcome="completed")
-            return _receipt(tui, identity, status)
-        assert method == "session.events.since"
-        return {
-            "replay_epoch": "replay-one",
-            "latest_seq": 2,
-            "events": [
-                {
-                    "seq": 2,
-                    "session_id": tui.state.native_session_id,
-                    "admission_id": "human-turn",
-                    "authority_epoch": 1,
-                    "execution_generation": 3,
-                    "type": "message.delta",
-                    "payload": {"text": "a different turn"},
-                }
-            ],
-        }
+        else:
+            assert method == "prompt.receipt"
+        return _receipt(tui, identity, status, outcome=outcome)
 
     _install_peer(monkeypatch, tui, SimpleNamespace(identity=identity, rpc=rpc))
     if delegated:
         response = _delegated_manager_prompt(monkeypatch, seconds=2.0)
     else:
         result = _local_manager_prompt()
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 0, (result.output, result.exception)
         response = json.loads(result.output)
-
-    assert response["delivery_state"] == "completed" and response["success"] is True
+    assert response["success"] is (delivery in {"queued", "handed_off", "completed"})
+    assert response["delivery_state"] == delivery
     assert response["evidence_source"] == "tui_native"
-    request_id = response["request_id"]
-    receipt = tui.read_native_admission(request_id)
-    assert receipt is not None and receipt.terminal_outcome == "completed"
-    assert receipt.events == ()
-    assert calls == [
-        "prompt.submit",
-        "prompt.receipt",
-        "session.events.since",
-        "prompt.receipt",
-        "session.events.since",
-    ]
-    with sqlite3.connect(hermes_owner_queue) as connection:
-        assert connection.execute(
-            "SELECT request_id, state FROM managed_prompt_attempts"
-        ).fetchall() == [(request_id, "completed")]
+    assert calls.count("prompt.submit") == 1
+    assert not (tui.manifest_path.parent / "gateway" / "queue.sqlite").exists()
 
 
-@pytest.mark.parametrize("reason", ["busy", "unavailable", "gateway-owned", "final-check"])
-def test_manager_hermes_refusal_keeps_native_input_closed(
-    tui, monkeypatch, hermes_owner_queue, manager_target, reason
+@pytest.mark.parametrize("reason", ["busy", "unavailable"])
+def test_bare_hermes_refusal_keeps_native_input_closed(
+    tui, monkeypatch, manager_target, reason
 ) -> None:
-    """Refuse native busy or unavailable authority without a stale reserved claim."""
-
-    identity = _instance(tui)
-    peer = SimpleNamespace(identity=identity, rpc=lambda *a, **kw: pytest.fail("Unexpected input"))
-    _install_peer(monkeypatch, tui, peer, busy=reason == "busy")
-    if reason == "gateway-owned":
-        gateway_claim = reserve_owner_prompt(
-            tui.manifest_path, "managed-generation", origin="gateway"
-        )
-    elif reason == "unavailable":
+    """Return native refusal before writing input or reserving a manager queue."""
+    _install_peer(
+        monkeypatch,
+        tui,
+        SimpleNamespace(
+            identity=_instance(tui), rpc=lambda *a, **k: pytest.fail("unexpected input")
+        ),
+        busy=reason == "busy",
+    )
+    if reason == "unavailable":
 
         def unavailable():
             raise HermesNativeError("The daemon went away.")
 
         monkeypatch.setattr(tui.daemon, "client", unavailable)
-    elif reason == "final-check":
-        resume = tui.daemon.resume_session
-        checks = iter([False, True])
-
-        def resume_after_race(client, session_id):
-            snapshot = resume(client, session_id)
-            return replace(snapshot, payload={**snapshot.payload, "running": next(checks)})
-
-        monkeypatch.setattr(tui.daemon, "resume_session", resume_after_race)
-
-    code = "unavailable" if reason == "unavailable" else "not_ready"
     with pytest.raises(ExecutionOwnerAdmissionError) as refusal:
         _delegated_manager_prompt(monkeypatch, seconds=2.0)
-    assert refusal.value.code == code
-    with sqlite3.connect(hermes_owner_queue) as connection:
-        rows = connection.execute(
-            "SELECT request_id, state FROM managed_prompt_attempts"
-        ).fetchall()
-    if reason == "gateway-owned":
-        assert rows == [(gateway_claim.request_id, "reserved")]
-    elif reason == "final-check":
-        assert len(rows) == 1 and rows[0][1] == "failed"
-        assert observe_owner_prompt(tui.manifest_path, "managed-generation") is None
-    else:
-        assert rows == []
-
-
-@pytest.mark.parametrize("disposition", ["queued", "running", "wrong-receipt", "lost-ack"])
-def test_delegated_hermes_reports_exact_admission_under_shorter_deadline(
-    tui, monkeypatch, hermes_owner_queue, manager_target, disposition
-) -> None:
-    """Keep the original owner claim when the finite request cannot observe settlement."""
-
-    identity = _instance(tui)
-    calls = []
-    clock = [application.monotonic()]
-    monkeypatch.setattr(application, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(
-        hermes_tui,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: clock[0], sleep=lambda value: clock.__setitem__(0, clock[0] + value)
-        ),
-    )
-
-    def rpc(method, **params):
-        calls.append(method)
-        if method == "prompt.receipt":
-            assert disposition == "wrong-receipt"
-            return _receipt(tui, identity, "terminal", outcome="completed", admission_id="human")
-        assert method == "prompt.submit"
-        if disposition == "lost-ack":
-            raise HermesNativeError("The original acknowledgment was lost.")
-        return _receipt(tui, identity, "started" if disposition == "running" else "queued")
-
-    peer = SimpleNamespace(identity=identity, rpc=rpc)
-    _install_peer(monkeypatch, tui, peer)
-    if disposition == "lost-ack":
-        connections = iter(
-            [peer, peer, SimpleNamespace(identity=_instance(tui, name="replaced"), rpc=rpc)]
-        )
-
-        @contextmanager
-        def native_client():
-            yield next(connections)
-
-        monkeypatch.setattr(tui.daemon, "client", native_client)
-
-    response = _delegated_manager_prompt(
-        monkeypatch, seconds=0.8 if disposition == "wrong-receipt" else 0.12
-    )
-    expected = {
-        "queued": "queued",
-        "running": "handed_off",
-        "wrong-receipt": "queued",
-        "lost-ack": "uncertain",
-    }
-    assert response["delivery_state"] == expected[disposition]
-    assert response["success"] is (disposition != "lost-ack")
-    assert calls.count("prompt.submit") == 1
-    active = observe_owner_prompt(tui.manifest_path, "managed-generation")
-    assert active is not None and active.request_id == response["request_id"]
-    assert active.state == ("uncertain" if disposition == "lost-ack" else "handed_off")
-
-
-@pytest.mark.parametrize(
-    ("native_outcome", "delivery"), [("failed", "failed"), ("cancelled", "interrupted")]
-)
-def test_manager_reports_the_attributable_native_terminal_disposition(
-    tui, monkeypatch, hermes_owner_queue, manager_target, native_outcome, delivery
-) -> None:
-    """Project native failure and cancellation as supported terminal outcomes."""
-
-    identity = _instance(tui)
-    calls = []
-
-    def rpc(method, **params):
-        calls.append(method)
-        assert params["session_id"] == tui.state.native_session_id
-        return _receipt(tui, identity, "terminal", outcome=native_outcome)
-
-    _install_peer(monkeypatch, tui, SimpleNamespace(identity=identity, rpc=rpc))
-    result = _local_manager_prompt()
-    assert result.exit_code == 0, result.output
-    response = json.loads(result.output)
-
-    assert response["success"] is False and response["delivery_state"] == delivery
-    assert calls == ["prompt.submit", "prompt.receipt"]
-    with sqlite3.connect(hermes_owner_queue) as connection:
-        assert connection.execute(
-            "SELECT request_id, state FROM managed_prompt_attempts"
-        ).fetchall() == [(response["request_id"], delivery)]
+    assert refusal.value.code == ("unavailable" if reason == "unavailable" else "not_ready")
+    assert not (tui.manifest_path.parent / "gateway" / "queue.sqlite").exists()
 
 
 def test_durable_queue_receipt_recovers_an_unwritten_handoff(
-    tui, monkeypatch, hermes_owner_queue, manager_target
+    tui, monkeypatch, hermes_owner_queue
 ) -> None:
     """Keep a verified admission recoverable when the SQLite handoff write is busy."""
 
@@ -573,12 +447,10 @@ def test_durable_queue_receipt_recovers_an_unwritten_handoff(
     _install_peer(monkeypatch, tui, SimpleNamespace(identity=identity, rpc=rpc))
     monkeypatch.setattr(owner_admission.OwnerPromptClaim, "handoff", busy_handoff)
     monkeypatch.setattr(hermes_tui, "_TURN_TIMEOUT", 0)
-    result = _local_manager_prompt()
-    assert result.exit_code == 0, result.output
-    response = json.loads(result.output)
-    assert response["delivery_state"] == "queued" and response["success"] is True
+    receipt = tui.submit_native_prompt("literal", request_id="gatewayed-request")
+    assert receipt.status == "queued"
     active = observe_owner_prompt(tui.manifest_path, "managed-generation")
-    assert active is not None and active.request_id == response["request_id"]
+    assert active is not None and active.request_id == receipt.request_id
     assert active.state == "reserved"
 
     assert (
@@ -591,7 +463,7 @@ def test_durable_queue_receipt_recovers_an_unwritten_handoff(
     with sqlite3.connect(hermes_owner_queue) as connection:
         assert connection.execute(
             "SELECT request_id, state FROM managed_prompt_attempts"
-        ).fetchall() == [(response["request_id"], "completed")]
+        ).fetchall() == [(receipt.request_id, "completed")]
 
 
 @pytest.mark.parametrize("bad_receipt", ["partial", "missing-sequence", "other-session", "json"])
@@ -874,7 +746,8 @@ def test_native_turn_loss_keeps_uncertainty_without_submitting_again(tui, monkey
     assert not claim.finished
 
 
-def test_cancel_targets_the_recorded_native_admission(tui, monkeypatch):
+@pytest.mark.parametrize("bare", [False, True])
+def test_cancel_targets_the_recorded_native_admission(tui, monkeypatch, bare):
     """Read and cancel only the exact queued admission belonging to this request."""
 
     identity = _instance(tui)
@@ -901,13 +774,26 @@ def test_cancel_targets_the_recorded_native_admission(tui, monkeypatch):
     monkeypatch.setattr(
         tui, "_finish_claim", lambda _, admission: claim.finished.append(admission.state)
     )
-    accepted = tui.submit_native_prompt("literal", request_id=claim.request_id, owner_claim=claim)
+    if bare:
+        monkeypatch.setattr(
+            hermes_tui,
+            "load_session_manifest",
+            lambda _: SimpleNamespace(
+                payload={"gateway_mode": "bare", "registry_generation_id": "managed-generation"}
+            ),
+        )
+    accepted = tui.submit_native_prompt(
+        "literal", request_id=claim.request_id, owner_claim=None if bare else claim, bare_local=bare
+    )
     claim.finished.clear()
-    assert tui.interrupt_native_admission(claim.request_id).status == "ok"
+    cancellation = (
+        tui.interrupt_bare_admission() if bare else tui.interrupt_native_admission(claim.request_id)
+    )
+    assert cancellation.status == "ok"
     assert cancelled == [
         {"session_id": tui.state.native_session_id, "admission_id": accepted.native_admission_id}
     ]
-    assert claim.finished == ["interrupted"]
+    assert claim.finished == ([] if bare else ["interrupted"])
 
 
 def test_terminal_hint_tracks_switch_and_exit_without_changing_managed_session(tui, monkeypatch):

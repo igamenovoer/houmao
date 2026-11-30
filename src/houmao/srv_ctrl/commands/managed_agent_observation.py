@@ -74,6 +74,7 @@ def observe_selected_agent(
     gateway_client: GatewayClient | None = None,
     gateway_summary: HoumaoManagedAgentGatewaySummaryView | None = None,
     authority_error: str | None = None,
+    persisted_only: bool = False,
 ) -> HoumaoManagedAgentDetailResponse:
     """Compose summary and detail from the same mode-specific observation."""
 
@@ -93,7 +94,12 @@ def observe_selected_agent(
             # A protected binding that cannot be decoded leaves the published summary visible.
             pass
 
-    live_candidate = record.lifecycle.state == "active"
+    live_candidate = record.lifecycle.state == "active" and not persisted_only
+    if manifest is not None and manifest.gateway_mode == "managed" and gateway_client is None:
+        live_candidate = False
+        authority_error = (
+            "gateway_dead: Only persisted evidence is available. Relaunch for live operations."
+        )
     detail: HoumaoManagedAgentDetailResponse | None = None
     if manifest is not None:
         try:
@@ -111,9 +117,11 @@ def observe_selected_agent(
                     identity=identity,
                     mailbox_summary=mailboxes,
                     gateway_summary=gateway_summary,
-                    observation=_native_controller(
-                        manifest_path, manifest
-                    ).observe_managed_service(),
+                    observation=(
+                        gateway_client.get_service_state()
+                        if gateway_client is not None
+                        else _native_controller(manifest_path, manifest).observe_managed_service()
+                    ),
                 )
                 detail = managed_service_detail_response(summary)
             elif live_candidate and manifest.mode == "web":
@@ -125,11 +133,18 @@ def observe_selected_agent(
                 )
                 detail = _detail(summary, HoumaoManagedAgentWebDetailView(state=summary.web))
             elif live_candidate and manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
+                observation = (
+                    gateway_client.status().observation
+                    if gateway_client is not None
+                    else _native_controller(manifest_path, manifest).observe_managed_tui()
+                )
+                if observation is None:
+                    raise SessionManifestError("Native terminal observation is unavailable.")
                 detail = managed_native_tui_detail_response(
                     identity=identity,
                     mailbox_summary=mailboxes,
                     gateway_summary=gateway_summary,
-                    observation=_native_controller(manifest_path, manifest).observe_managed_tui(),
+                    observation=observation,
                 )
             elif live_candidate and manifest.mode == "tui":
                 detail = _tui_detail(
@@ -315,6 +330,10 @@ def _observe_web(
                 return state.model_copy(update={"source": "gateway"})
         except GatewayHttpError:
             pass
+    if manifest.gateway_mode == "managed":
+        return WebObservation(
+            metadata=metadata, state=lambda: {}, history=lambda **_: {}
+        ).unavailable()
     try:
         controller = _native_controller(path, manifest)
         backend = controller.backend_session
@@ -442,6 +461,8 @@ def _observe_tui(
                 return tracked
         except GatewayHttpError:
             pass
+    if manifest.gateway_mode == "managed":
+        raise SessionManifestError("Current gateway terminal evidence is unavailable.")
     tracker = SingleSessionTrackingRuntime(
         identity=HoumaoTrackedSessionIdentity(
             tracked_session_id=identity.tracked_agent_id,

@@ -6,14 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import click
+from click.testing import CliRunner
 import pytest
 
 from houmao.agents.realm_controller.backends.dsh_web import DshWebSession
-from houmao.agents.realm_controller.gateway_models import GatewayTuiTrackingTimingOverridesV1
+from houmao.srv_ctrl.commands.main import cli
 from houmao.agents.realm_controller.manifest import write_session_manifest
 from houmao.execution.tmux import TmuxServer
-from houmao.server.models import HoumaoManagedAgentIdentity
 from houmao.srv_ctrl.commands import managed_agent_observation, managed_agents
 from tests.unit.agents.realm_controller.test_dsh_web_models import _manifest
 from tests.unit.agents.realm_controller.test_dsh_web_observation import _page, _state
@@ -30,7 +29,7 @@ def test_manager_native_web_detail_uses_fresh_structured_state_without_terminal_
     """Native inspection reads the recorded Web owner without probing its supervisor."""
 
     manifest = tmp_path / "manifest.json"
-    write_session_manifest(manifest, _manifest(tmp_path))
+    write_session_manifest(manifest, {**_manifest(tmp_path), "gateway_mode": "bare"})
     plan = replace(
         _sample_headless_plan(tmp_path), backend="dsh_web", tool="dsh", native_surface_kind="web"
     )
@@ -87,21 +86,25 @@ def test_manager_native_web_detail_uses_fresh_structured_state_without_terminal_
     open_native_adapter.assert_called_once_with(session_manifest_path=manifest, read_only=True)
 
 
-def test_manager_web_gateway_attach_rejects_terminal_timing_before_any_controller_effect() -> None:
-    """Terminal-only timing flags cannot reach a Web provider or its supervisor."""
+def test_retired_gateway_attach_refuses_before_web_controller_resolution(monkeypatch) -> None:
+    """Reject even retired timing overrides before reaching an owner or its supervisor."""
 
-    controller = Mock()
-    target = managed_agents.ManagedAgentTarget(
-        mode="local",
-        agent_ref="owner",
-        controller=controller,
-        identity=HoumaoManagedAgentIdentity(tracked_agent_id="owner", transport="web", tool="dsh"),
+    resolver = Mock(side_effect=AssertionError("Unexpected target resolution"))
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target", resolver
     )
-    with pytest.raises(click.ClickException, match="timing.*unsupported.*Web"):
-        managed_agents.attach_gateway(
-            target,
-            tui_tracking_timing_overrides=GatewayTuiTrackingTimingOverridesV1(
-                watch_poll_interval_seconds=0.1
-            ),
-        )
-    assert controller.mock_calls == []
+    result = CliRunner().invoke(
+        cli,
+        [
+            "agents",
+            "single",
+            "--agent-id",
+            "owner",
+            "gateway",
+            "attach",
+            "--gateway-tui-watch-poll-interval-seconds",
+            "0.1",
+        ],
+    )
+    assert result.exit_code and "--no-gateway" in result.stderr
+    resolver.assert_not_called()

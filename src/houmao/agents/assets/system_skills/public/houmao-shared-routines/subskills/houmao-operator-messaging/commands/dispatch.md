@@ -31,7 +31,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 | Route | When to Select | Authority & Run-Mode Behavior |
 | --- | --- | --- |
 | `prompt` (default) | Default for operator packets unless `request` attribution or `mailbox` delivery is requested. | Requires `agent-operator` on keyed gateways; uses `ready-only` gateway admission by default (`if-no-pending` or `always` only when requested) across `tui`, `headless`, `service` (persistent service request protocol), and `web`. |
-| `request` | Operator wants attributed task submission under the target agent's existing instructions or caller holds `agent-requester` default authority without `agent-operator`. | Uses `agents single ... request --text <task>` (`agent.request.submit`, allowed by default `agent-requester` group) across live/passive targets including `service` and `web`. |
+| `request` | Operator wants attributed task submission under the target agent's existing instructions or caller holds `agent-requester` default authority without `agent-operator`. | Uses `agents single ... work submit --text <task>` (`agent.request.submit`, allowed by default `agent-requester` group) across live/passive targets including `service` and `web`. |
 | `mailbox` | Prompt or context asks for mail, inbox, threaded, or asynchronous mailbox delivery. | Uses `houmao-shared-routines->houmao-agent-email-comms` (`post` for external operator origin); never chosen merely because a mailbox exists. |
 | `houmao-cccc` (out of band) | Explicit `houmao-cccc` group chat/queue work only. | Handled via `houmao-cccc` CLI / gateway plugin (`houmao-shared-routines->houmao-agent-gateway`), separate from operator `prompt`, `request`, and `mailbox` dispatch. |
 

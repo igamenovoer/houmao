@@ -2,7 +2,7 @@
 
 - Who this is for: operators and maintainers who need to understand the live gateway reminder surface without reading the raw HTTP contract first.
 - What it explains: what reminders are, how ranking and pause semantics work, when reminders actually dispatch, and which boundaries are intentionally unsupported.
-- Assumes: you already understand basic gateway attach and lifecycle concepts from [Lifecycle And Operator Flows](lifecycle.md).
+- Assumes: you already understand basic gateway startup and recovery from [Lifecycle And Operator Flows](lifecycle.md).
 
 ## Mental Model
 
@@ -256,7 +256,7 @@ Use reminders for live attached-gateway timing only. Use mailbox backlog when yo
 
 ## Common Confusions
 
-- `start_after_seconds` is relative to the create or update time, not to gateway attach time.
+- `start_after_seconds` is relative to the create or update time, not to gateway startup.
 - `paused` is not the same thing as blocked. A paused reminder can still be the effective reminder.
 - `ranking` is not bounded and may be negative.
 - `title` is inspection metadata; prompt reminders dispatch `prompt`, while send-keys reminders dispatch `send_keys.sequence`.

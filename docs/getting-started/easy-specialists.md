@@ -36,7 +36,7 @@ flowchart TD
 - A **specialist** is a stored source definition. It lives in the project catalog at `.houmao/catalog.sqlite` with content under `.houmao/content/`. The compatibility projection lands under `.houmao/agents/roles/<name>/` and `.houmao/agents/presets/<name>-<tool>-default.yaml`.
 - An **project profile** is an optional reusable birth-time launch configuration that targets exactly one specialist. It lives in the same shared launch-profile catalog family that backs native launch dossiers, with `profile_lane=easy_profile`. The compatibility projection lands under `.houmao/agents/launch-profiles/<name>.yaml`.
 - An **instance** is a running managed agent launched from either a specialist directly or from an project profile. It gets its own tmux session, brain home, and registry entry.
-- An instance IS a managed agent - it appears in `agents global list`, can be targeted by `agents single ... prompt`, `agents single ... gateway`, `agents single ... mail`, and the matching `agents self ...` commands when called from its own tmux session.
+- An instance IS a managed agent - it appears in `agents global list`, can be targeted by `agents single ... control prompt`, `agents single ... gateway`, `agents single ... email`, and the matching `agents self ...` commands when called from its own tmux session.
 
 ## Register Project Skills First
 
@@ -87,7 +87,7 @@ Key options:
 
 Use `specialist set --tool-params` to patch stored parameters and `specialist set --clear-tool-params` to restore inheritance from the adapter and setup. The specialist's projection stores the mapping under top-level `tool_params` in its preset YAML.
 
-Those two flags set the **launch-owned default** model selection that is written into the specialist-backed launch profile. After the agent is already running, headless prompt routes also support one-turn overrides through `houmao-mgr agents single --agent-name <name> prompt`, `houmao-mgr agents single --agent-name <name> gateway prompt`, and `houmao-mgr agents single --agent-name <name> turn submit` with the same `--model` plus optional `--reasoning-level` shape. Those runtime overrides apply only to the submitted headless turn and never rewrite the specialist, launch profile, or persisted manifest defaults.
+Those two flags set the **launch-owned default** model selection that is written into the specialist-backed launch profile. After the agent is already running, headless prompt routes also support one-turn overrides through `houmao-mgr agents single --agent-name <name> control prompt`, `houmao-mgr agents single --agent-name <name> control prompt`, and `houmao-mgr agents single --agent-name <name> control prompt` with the same `--model` plus optional `--reasoning-level` shape. Those runtime overrides apply only to the submitted headless turn and never rewrite the specialist, launch profile, or persisted manifest defaults.
 
 Claude-specific auth inputs now support four maintained credential lanes plus separate optional bootstrap state:
 
@@ -221,7 +221,7 @@ Key options:
 | `--mail-transport` | None | Optional declarative mailbox transport (`filesystem` or `stalwart`). |
 | `--mail-root`, `--mail-principal-id`, `--mail-address`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url` | None | Optional declarative mailbox identity and endpoints (Stalwart-only fields apply only when `--mail-transport stalwart`). |
 | `--mode {headless\|service\|tui\|web}` | Omitted | Persist a native run mode under `defaults.posture.mode`. |
-| `--no-gateway` | False | Persist gateway auto-attach disabled. |
+| `--no-gateway` | False | Legacy profile field. Pass `--no-gateway` explicitly on the launch command to select bare mode. |
 | `--gateway-port` | None | Persist one fixed loopback gateway port for launches from this profile. |
 | `--managed-header`, `--no-managed-header` | `inherit` | Store managed prompt-header policy for launches from this profile. |
 | `--managed-header-section SECTION=enabled|disabled` | Section defaults | Repeatable stored policy for one managed-header section. Supported sections are `identity`, `memo-cue`, `houmao-runtime-guidance`, `automation-notice`, `task-reminder`, and `mail-ack`. |
@@ -289,7 +289,7 @@ Stored gateway mail-notifier appendix defaults are written into the launched ses
 
 Direct launch-time overrides such as `--auth`, `--workdir`, `--name`, `--mail-transport`, `--mail-root`, `--mail-account-dir`, `--managed-header` or `--no-managed-header`, repeatable `--managed-header-section SECTION=enabled|disabled`, and `--append-system-prompt-text` or `--append-system-prompt-file` win over project-profile defaults but **never rewrite the stored project profile**. The next launch from the same profile sees the original stored defaults again.
 
-By default, easy instance launch also auto-attaches a live loopback gateway for the new session on `127.0.0.1` with a system-assigned port. Use `--no-gateway` to skip that default for one launch, or `--gateway-port <port>` when you want one fixed loopback listener port on the current launch. The `--gateway-tui-*` options tune gateway-owned TUI tracking timings for the current launch only; they do not rewrite the selected specialist or project profile. If the managed session starts but gateway attachment fails afterward, Houmao keeps the session running and reports the attach error together with the manifest/session identity so you can retry or stop it explicitly.
+A managed launch starts a live loopback gateway on a system-assigned port. Set `--gateway-port` for a fixed port or `--gateway-tui-*` to tune tracking for this launch. Startup failure rolls back the new session. Pass `--no-gateway` explicitly to create a permanently bare session.
 
 Key options:
 
@@ -300,7 +300,7 @@ Key options:
 | `--name` | Required (or supplied by profile) | Managed-agent instance name. Optional only when `--profile` is used and the selected profile stores a default managed-agent name. |
 | `--workdir` | None | Optional runtime working directory override for the launched agent session. |
 | `--mode` | Profile or tool default | Select `headless`, `service`, `tui`, or `web` for this launch. |
-| `--no-gateway` | False | Skip the default launch-time gateway attach for this instance. |
+| `--no-gateway` | False | Create a permanently bare session with same-host immediate control and one-off email. |
 | `--gateway-port` | Auto | Request one fixed loopback gateway listener port for this launch. |
 | `--gateway-tui-watch-poll-interval-seconds` | Default | One-shot gateway-owned TUI watch poll interval override. |
 | `--gateway-tui-stability-threshold-seconds` | Default | One-shot gateway-owned TUI stability threshold override. |
@@ -322,7 +322,7 @@ Kimi specialists and Kimi-backed profiles can launch through the TUI/local-inter
 
 `--workdir` changes only the launched agent cwd. The selected project overlay and stored specialist remain the launch source for recipe resolution plus overlay-local runtime, managed-agent memory, and mailbox defaults.
 
-`--no-gateway` and `--gateway-port` are mutually exclusive because one launch cannot both skip gateway attach and request a listener port. `--no-gateway` also cannot be combined with any `--gateway-tui-*` override because those timings only affect an attached gateway sidecar.
+A bare launch accepts no gateway listener or TUI tracking options.
 
 `--managed-header` and `--no-managed-header` are mutually exclusive. When neither flag is supplied, easy-instance launch inherits managed-header policy from the selected project profile when one is present; otherwise it falls back to the default enabled behavior. `--managed-header-section SECTION=enabled|disabled` resolves per section and wins over stored profile section policy for that launch only.
 

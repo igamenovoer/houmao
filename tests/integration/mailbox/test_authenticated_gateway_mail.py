@@ -237,7 +237,7 @@ def _deployed_gateway(
                 admin = enroll_admin() if keyed else own
                 yield _Gateway(manifest, unsigned, own, admin, enroll_admin, remote_url, ca_bundle)
                 assert f"{_PREFIX}/v1/auth/challenge" in MailProxy.forwarded_paths
-                assert f"{_PREFIX}/v1/mail/status" in MailProxy.forwarded_paths
+                assert f"{_PREFIX}/v1/email/status" in MailProxy.forwarded_paths
             finally:
                 proxy.shutdown()
                 worker.join(timeout=5)

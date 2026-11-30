@@ -4,7 +4,7 @@ The tester asks four Qwen 3.8 peers to produce one fast, correct Gated Delta Net
 
 ## Sub-cases
 
-- **Team introduction before timing.** The tester prompts each peer to introduce itself via CCCC to the other three. Require 12 delivered introductions and 12 delivered acknowledgments, with one of each on every directed route. Check stored event IDs against native recipient rows in `initialization/exchange.json`. Release the shared CUDA task only after all four peers are ready. Timed route counts exclude the initialization exchange.
+- **Team introduction before timing.** The tester prompts each peer to introduce itself via CCCC to the other three. Require 12 delivered introductions and 12 delivered acknowledgments, with one of each on every directed route. Check stored event IDs against native recipient rows in `initialization/routes.json`. Release the shared CUDA task only after all four peers are ready. Timed route counts exclude the initialization exchange.
 
 - **Default launch.** Four peers receive the same GDN starter, permissions, and kernel assignment in separate working directories.
 - **First delivery and subsequent traffic.** Trace the first attempted send, then account for every subsequent attempt until the deadline, including retries and sends to busy peers if they occur.

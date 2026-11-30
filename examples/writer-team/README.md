@@ -117,9 +117,9 @@ houmao-mgr project easy profile create \
 ## Launch The Team
 
 ```bash
-houmao-mgr project easy instance launch --profile alex-story
-houmao-mgr project easy instance launch --profile alex-char
-houmao-mgr project easy instance launch --profile alex-review
+houmao-mgr project agents launch --profile alex-story
+houmao-mgr project agents launch --profile alex-char
+houmao-mgr project agents launch --profile alex-review
 ```
 
 The loop plan expects the master and workers to use mailbox-backed tree-loop communication. When operating the run through `houmao-agent-loop-pro`, choose `tree-loop` mode and ensure gateway mail-notifier polling is ready for live mailbox participants before sending the start charter unless your operator flow explicitly disables notifier setup.
@@ -135,7 +135,7 @@ Edit `loop-plan/start-charter.md` to set the chapter count and premise. Then sta
 For a direct CLI start without the loop skill's notifier preflight, send the charter to the master:
 
 ```bash
-houmao-mgr agents prompt --agent-name alex-story < loop-plan/start-charter.md
+houmao-mgr agents single --agent-name alex-story control prompt < loop-plan/start-charter.md
 ```
 
 The direct prompt path is useful for small local trials. For the full generated-loop lifecycle, use the pro workflow: prepare agents, prepare workspace when needed, validate, launch, start, status, and stop.

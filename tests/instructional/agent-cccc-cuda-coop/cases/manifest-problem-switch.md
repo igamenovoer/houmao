@@ -4,7 +4,7 @@ The tester selects the fused top-k MoE SwiGLU block and repeats the same twenty-
 
 ## Sub-cases
 
-- **Team introduction before timing.** The tester prompts each peer to introduce itself via CCCC to the other three. Require 12 delivered introductions and 12 delivered acknowledgments, with one of each on every directed route. Check stored event IDs against native recipient rows in `initialization/exchange.json`. Release the shared CUDA task only after all four peers are ready. Timed route counts exclude the initialization exchange.
+- **Team introduction before timing.** The tester prompts each peer to introduce itself via CCCC to the other three. Require 12 delivered introductions and 12 delivered acknowledgments, with one of each on every directed route. Check stored event IDs against native recipient rows in `initialization/routes.json`. Release the shared CUDA task only after all four peers are ready. Timed route counts exclude the initialization exchange.
 
 - **Workload selection.** The explicit override seeds four private MoE workdirs with the selected starter and driver while the manifest default stays GDN.
 - **Independent discussion.** Observe any peer-initiated chat, including direct, multi-recipient, or threaded exchanges if they occur. Audit all observed attempts, including ones that never produced a stored event.

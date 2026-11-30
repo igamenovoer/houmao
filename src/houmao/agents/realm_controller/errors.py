@@ -151,6 +151,21 @@ class GatewayProtocolError(GatewayError):
     """Raised when gateway protocol versions or payloads are incompatible."""
 
 
+GATEWAY_AVAILABILITY_GUIDANCE = {
+    "gateway_dead": "Inspect saved artifacts or relaunch the agent.",
+    "gateway_required": "Launch the target with a gateway to use this operation.",
+    "gateway_unavailable": "Verify the selected agent's manifest and gateway.",
+    "gateway_outcome_unknown": "Inspect the original operation and saved evidence before submitting another write.",
+}
+
+
+def gateway_availability_code(status: int | None, payload: object) -> str | None:
+    """Recognize only declared availability refusals on a failed gateway proxy request."""
+
+    code = payload.get("code") if isinstance(payload, dict) and status == 502 else None
+    return code if isinstance(code, str) and code in GATEWAY_AVAILABILITY_GUIDANCE else None
+
+
 class GatewayHttpError(GatewayError):
     """Raised when a gateway HTTP request fails."""
 

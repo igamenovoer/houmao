@@ -544,7 +544,9 @@ def _serve_gateway(
 
     adapters: list[_FixtureExecution] = []
 
-    def build_adapter(*, attach_contract: GatewayAttachContractV1) -> _FixtureExecution:
+    def build_adapter(
+        *, attach_contract: GatewayAttachContractV1, capabilities: object
+    ) -> _FixtureExecution:
         """Inject only the execution transport, leaving admission and dispatch live."""
 
         adapter = _FixtureExecution(attach_contract, generation)
@@ -619,11 +621,12 @@ def test_self_status_queries_use_authority_without_publication(
             state = runner.invoke(cli, ["--print-json", "agents", "self", "state"])
             assert state.exit_code == 0, state.output
             assert json.loads(state.output)["identity"]["agent_id"] == _AGENT
-            mail = runner.invoke(cli, ["--print-json", "agents", "self", "mail", "status"])
-            assert mail.exit_code == 0, mail.output
-            assert json.loads(mail.output)["execution_path"] == (
-                "gateway_backed" if attach else "manager_direct"
-            )
+            mail = runner.invoke(cli, ["--print-json", "agents", "self", "email", "status"])
+            if attach:
+                assert mail.exit_code == 0, mail.output
+                assert json.loads(mail.output)["execution_path"] == "gateway_backed"
+            else:
+                assert mail.exit_code != 0 and "gateway_dead" in mail.output
 
 
 @pytest.mark.parametrize("exercise_web_entry", [False, True], ids=["public-input", "web-entry"])
@@ -769,7 +772,7 @@ def _exercise_access(
     second_client.status()
 
     with tmux_server_scope(socket_path):
-        result = CliRunner().invoke(cli, ["--print-json", "agents", "self", "mail", "status"])
+        result = CliRunner().invoke(cli, ["--print-json", "agents", "self", "email", "status"])
     assert result.exit_code == 0, result.output
     cli_payload = json.loads(result.output)
     assert cli_payload["execution_path"] == "gateway_backed"
@@ -785,11 +788,11 @@ def _exercise_access(
             assert execution.m_prompts == []
             return
         refused = caller.post(
-            "/v1/requests", content=b"{", headers={"Content-Type": "application/json"}
+            "/v1/control/prompt", content=b"{", headers={"Content-Type": "application/json"}
         )
         assert refused.status_code == 422
         for route, event, content in (
-            ("/v1/messages", "contact-1", {"text": "Read this notice when available."}),
+            ("/v1/public/notices", "contact-1", {"text": "Read this notice when available."}),
             ("/v1/public/prompt", "contact-2", {"prompt": "Reply by approved mail if permitted."}),
         ):
             response = caller.post(route, json={"source_event_id": event, **content})
@@ -1133,13 +1136,12 @@ def _peer_gateway_call(
     result = peer.python(
         "cli",
         "--print-json",
-        "agents",
-        "single",
+        "internals",
+        "gateway",
+        "call",
         "--agent-id",
         descriptor.target.owner.agent_id,
-        "access",
-        "request",
-        "--url",
+        "--gateway-base-url",
         base_url,
         "--context-id",
         descriptor.target.owner.context_id,
@@ -1429,7 +1431,9 @@ def test_explicit_reprovisioning_bypasses_retired_discovery_and_roster(
         result = runner.invoke(cli, [*command, "--manifest", str(manifest), *initial])
         assert result.exit_code == 0, result.output
         state = access.store.snapshot()
-        assert json.loads(result.output)["admin_mode"] == state.admin_mode == mode
+        assert json.loads(result.stdout)["admin_mode"] == state.admin_mode == mode
+        if mode == "open":
+            assert "access admin-add --first" in result.stderr
         assert state.find_credential(old_key.key_id) is None
         assert access.store.load_self(generation) is None
         next_generation = "relaunch-after-initialization"

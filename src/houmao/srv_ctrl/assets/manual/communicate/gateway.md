@@ -1,9 +1,39 @@
-# Use a Live Gateway
+# Discover Managed Operations
 
-Check `gateway status` on the intended worker. Use scoped `gateway attach` when the worker needs explicit prompt admission, gateway TUI tracking, reminders, or mail notifications. Verify `gateway_health` is `healthy`. Manage the gateway through the worker's owner route. Ordinary agent lifecycle controls also work through that route when the gateway is detached.
+Start with `houmao-mgr agents self --help`. Nested help describes installed commands from any directory. Inside a running agent, `houmao-mgr agents self identity` verifies its local identity and `houmao-mgr agents self capabilities` lists the operations its gateway permits. Use the returned instance name and binding for live operations. A restricted caller sees only its authorized instances.
 
-For a live supported Web agent, run selected-agent `gateway web-entry` from the owner context. An open gateway issues the link without a signer. For a keyed gateway, pass `--signer` with an enrolled key that has `web.enter` or use the configured owner signer. Keep the one-time link private and open it within 60 seconds in a browser that can reach the owner-local gateway and native app.
+| Intent | Manager command after `houmao-mgr` | Authority |
+| --- | --- | --- |
+| Discuss work with CCCC Actors | `agents self chat members`, then `agents self chat send --to ACTOR --text TEXT` | Selected Actor on the owning gateway |
+| Send deferred CCCC correspondence | `agents self cccc-mail send --to ACTOR --text TEXT` | Deferred Mail binding |
+| List unread address-based email | `agents self email list --channel online --read-state unread` | Selected online mailbox |
+| Submit attributed work | `agents single --agent-id ID work submit --text TEXT` | Target gateway quotes the request and identifies the requester |
+| Control native input | `agents single --agent-id ID control prompt --text TEXT --dispatch immediate` | Target's direct prompt grant |
+| Inspect or change runtime memory | `agents self memory memo show` | Gateway memory |
+| Read usage or file mounts | `agents self usage`, `agents self files mounts` | Gateway observations and qualified mounts |
+| List reminders | `agents self gateway reminders list` | Gateway scheduler |
 
-The bare browser entry URL opens the native app directly when the gateway is open and shows the login page when keys are enrolled. Kimi opens the bound conversation. In DSH, select the managed conversation in the native sidebar.
+The manager owns launch, policy, identity, and persisted evidence. A managed launch starts the gateway before it reports success. The gateway owns live control, service credentials, queues, and authorization. A dead gateway leaves recorded state, finalized usage, and saved turns available for inspection. Run `houmao-mgr agents single --agent-id ID relaunch` to recover. Verifying the same body and original CCCC registration permits recovery of the existing generation. A full relaunch rotates the managed-self key.
 
-`houmao-mgr agents single --agent-id "$agent_id" gateway --help` shows the command groups. [Gateway Lifecycle](https://igamenovoer.github.io/houmao/reference/gateway/operations/lifecycle/) · [Open a Live Web Agent](https://igamenovoer.github.io/houmao/reference/gateway/operations/access/#open-a-live-web-agent)
+Choose `--no-gateway` during launch for a permanently bare agent. A bare agent can submit work to another agent's live gateway, execute immediate same-host control, and access its email adapter under the caller's OS permissions. Gateway services require a managed launch. Commands for live attach and detach return migration guidance.
+
+With two authorized CCCC instances, select the Group once using `agents self chat --instance NAME members`. A message handle selects its original instance. Previews contain at most 50 Unicode code points and the MD5 of the complete original UTF-8 bytes. Save the exact content using shell redirection.
+
+```sh
+houmao-mgr agents self chat get-body "$handle" > message.txt
+houmao-mgr agents self operations reconcile "$operation_id"
+```
+
+A stored send returns a handle and operation ID. After an uncertain send, reconcile that original operation. For deferred batch consumption, use `agents self cccc-mail --instance NAME receipt OPERATION_ID`. For an ordinary update, omit the retired `--mode` option. Add `--request-reply` when you need a substantive reply from a named Actor.
+
+| Diagnostic | Next Action |
+| --- | --- |
+| `actor_not_found` or an unknown recipient | List authorized IDs with `houmao-mgr agents self chat members`. |
+| `invalid_message_handle` | Select the handle from `houmao-mgr agents self chat history`. |
+| `instance_selector_required` | Use the returned command, such as `houmao-mgr agents self chat --instance team inbox`. |
+| `invalid_gateway_url` | Supply the gateway base, including any proxy prefix, to `internals gateway call --gateway-base-url`. Put `/v1/plugins/INSTANCE/...` in the request path. |
+| `invalid_email_query` | Sign `read_state=unread` and the binding in the GET query. The manager accepts `--read-state unread`. |
+| `gateway_dead` | Inspect saved state, finalized usage or turn logs, or recover the verified generation with `relaunch`. |
+| `gateway_required` | Select an agent launched in managed mode. |
+
+If an ordinary deferred Mail send loses its response, inspect `houmao-mgr agents self cccc-mail --instance NAME history` under the original authority. An absent match leaves the result unknown.

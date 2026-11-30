@@ -41,7 +41,12 @@ from houmao.agents.realm_controller.manifest import (
     parse_session_manifest_payload,
     write_session_manifest,
 )
-from houmao.agents.realm_controller.models import BackendKind, LaunchPlan, RoleInjectionPlan
+from houmao.agents.realm_controller.models import (
+    BackendKind,
+    GatewayMode,
+    LaunchPlan,
+    RoleInjectionPlan,
+)
 from houmao.agents.realm_controller.registry_models import (
     ManagedAgentRegistryRecordV3,
     RegistryIdentityV1,
@@ -90,6 +95,7 @@ def _publish_manifest(
     *,
     generation: str = "generation-1",
     previous_generation: str | None = None,
+    gateway_mode: GatewayMode = "managed",
     agent_id: str = "agent-id",
     session_key: str = "session-id",
     profile_root: Path | None = None,
@@ -211,6 +217,7 @@ def _publish_manifest(
             tmux_session_name="owner-session",
             agent_def_dir=tmp_path / "missing-definitions",
             registry_generation_id=generation,
+            gateway_mode=gateway_mode,
         )
     )
     write_session_manifest(path, manifest, expected_registry_generation_id=previous_generation)

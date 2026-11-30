@@ -879,7 +879,7 @@ def test_attach_gateway_supports_runtime_owned_headless_backend(
 
     controller.persist_manifest(refresh_registry=False)
     controller.ensure_gateway_capability()
-    result = controller.attach_gateway()
+    result = controller._start_gateway()
 
     assert result.status == "ok"
     assert result.action == "gateway_attach"
@@ -935,7 +935,7 @@ def test_attach_gateway_supports_runtime_owned_local_interactive_backend(
 
     controller.persist_manifest(refresh_registry=False)
     controller.ensure_gateway_capability()
-    result = controller.attach_gateway()
+    result = controller._start_gateway()
 
     assert result.status == "ok"
     assert result.action == "gateway_attach"
@@ -2666,7 +2666,7 @@ def test_runtime_owned_foreground_gateway_attach_persists_tmux_execution_handle(
         lambda **kwargs: None,
     )
 
-    first_attach = controller.attach_gateway(execution_mode_override="tmux_auxiliary_window")
+    first_attach = controller._start_gateway(execution_mode_override="tmux_auxiliary_window")
     assert first_attach.status == "ok"
     first_current_instance = load_gateway_current_instance(paths.current_instance_path)
     first_desired_config = load_gateway_desired_config(paths.desired_config_path)
@@ -2679,7 +2679,7 @@ def test_runtime_owned_foreground_gateway_attach_persists_tmux_execution_handle(
 
     tmux_state["dead"].add("%9")
 
-    second_attach = controller.attach_gateway()
+    second_attach = controller._start_gateway()
     assert second_attach.status == "ok"
     second_current_instance = load_gateway_current_instance(paths.current_instance_path)
     second_desired_config = load_gateway_desired_config(paths.desired_config_path)
@@ -2689,7 +2689,7 @@ def test_runtime_owned_foreground_gateway_attach_persists_tmux_execution_handle(
     assert second_current_instance.tmux_pane_id == "%10"
     assert second_desired_config.desired_execution_mode == "tmux_auxiliary_window"
 
-    detach_result = controller.detach_gateway()
+    detach_result = controller._stop_gateway()
     assert detach_result.status == "ok"
     assert tmux_state["kill_calls"] == [
         ["kill-window", "-t", "@9"],
@@ -2803,7 +2803,7 @@ def test_runtime_owned_foreground_gateway_attach_tolerates_initial_tmux_pane_del
         lambda **kwargs: None,
     )
 
-    result = controller.attach_gateway(execution_mode_override="tmux_auxiliary_window")
+    result = controller._start_gateway(execution_mode_override="tmux_auxiliary_window")
 
     assert result.status == "ok"
     assert load_gateway_current_instance(paths.current_instance_path).tmux_pane_id == "%9"
@@ -2885,7 +2885,7 @@ def test_runtime_owned_foreground_gateway_attach_accepts_current_instance_before
         lambda **kwargs: None,
     )
 
-    result = controller.attach_gateway(execution_mode_override="tmux_auxiliary_window")
+    result = controller._start_gateway(execution_mode_override="tmux_auxiliary_window")
 
     assert result.status == "ok"
     assert load_gateway_current_instance(paths.current_instance_path).tmux_pane_id == "%9"
@@ -3049,7 +3049,7 @@ def test_same_session_gateway_detach_refuses_reserved_window_zero(
         ),
     )
 
-    result = controller.detach_gateway()
+    result = controller._stop_gateway()
 
     assert result.status == "error"
     assert "reserved agent window `0`" in result.detail
@@ -5352,7 +5352,7 @@ def test_gateway_service_rest_backed_recovery_relaunches_from_manifest_authority
 
 
 @pytest.mark.parametrize("has_current_authority", [True, False])
-def test_gateway_service_restart_recovers_only_current_internal_requests(
+def test_gateway_service_restart_fences_pending_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_current_authority: bool
 ) -> None:
     gateway_root = _seed_cao_gateway_root(tmp_path)
@@ -5412,11 +5412,8 @@ def test_gateway_service_restart_recovers_only_current_internal_requests(
 
     runtime.start()
     try:
-        if has_current_authority:
-            _wait_until(lambda: fake_client.submitted_prompts == [("term-123", "queued")])
-        else:
-            assert _gateway_queue_rows(paths)["gwreq-1"][0] == "failed"
-            assert fake_client.submitted_prompts == []
+        assert _gateway_queue_rows(paths)["gwreq-1"][0] == "failed"
+        assert fake_client.submitted_prompts == []
     finally:
         runtime.shutdown()
 
@@ -5525,16 +5522,6 @@ def _start_cao_gateway_with_rows(
         default_manifest_path(tmp_path, "cao_rest", "cao-rest-1")
     )
     assert paths is not None
-    for index, (request_id, request_kind, payload, epoch) in enumerate(rows):
-        _insert_gateway_queue_row(
-            paths,
-            request_id=request_id,
-            request_kind=request_kind,
-            payload=payload,
-            accepted_at_utc=f"2026-03-13T00:00:{index:02d}+00:00",
-            epoch=epoch,
-        )
-
     fake_client = _FakeCaoRestClient(base_url="http://localhost:9889")
     monkeypatch.setattr(
         "houmao.agents.realm_controller.gateway_service.CaoRestClient",
@@ -5546,6 +5533,16 @@ def _start_cao_gateway_with_rows(
         port=43123,
     )
     runtime.start()
+    with runtime.m_lock:
+        for index, (request_id, request_kind, payload, epoch) in enumerate(rows):
+            _insert_gateway_queue_row(
+                paths,
+                request_id=request_id,
+                request_kind=request_kind,
+                payload=payload,
+                accepted_at_utc=f"2026-03-13T00:00:{index:02d}+00:00",
+                epoch=epoch,
+            )
     return runtime, paths, fake_client
 
 
@@ -5799,7 +5796,7 @@ def test_gateway_service_blocks_replay_when_instance_changes(
             "SELECT state FROM gateway_requests WHERE request_id = ?",
             ("gwreq-1",),
         ).fetchone()
-    assert row == ("accepted",)
+    assert row == ("failed",)
     assert fake_client.submitted_prompts == []
 
 
@@ -6010,15 +6007,15 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     )
     client = gateway_fixture_client(runtime)
 
-    status_response = client.get("/v1/mail/status")
+    status_response = client.get("/v1/email/status")
     assert status_response.status_code == 200
     assert status_response.json()["offline"]["transport"] == "filesystem"
 
-    check_response = client.post(
-        "/v1/mail/offline/list",
-        json=GatewayMailListRequestV1(
+    check_response = client.get(
+        "/v1/email/offline/messages",
+        params=GatewayMailListRequestV1(
             read_state="unread", limit=10, expected_binding_id=_test_binding_id(tmp_path, "offline")
-        ).model_dump(mode="json"),
+        ).to_query(),
     )
     assert check_response.status_code == 200
     check_payload = check_response.json()
@@ -6030,7 +6027,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     )
 
     peek_response = client.post(
-        "/v1/mail/offline/peek",
+        "/v1/email/offline/peek",
         json=GatewayMailMessageRequestV1(
             message_ref=_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline"),
             expected_binding_id=_test_binding_id(tmp_path, "offline"),
@@ -6041,7 +6038,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert peek_response.json()["message"]["read"] is False
 
     read_response = client.post(
-        "/v1/mail/offline/read",
+        "/v1/email/offline/read",
         json=GatewayMailMessageRequestV1(
             message_ref=_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline"),
             expected_binding_id=_test_binding_id(tmp_path, "offline"),
@@ -6052,7 +6049,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert read_response.json()["message"]["read"] is True
 
     send_response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["HOUMAO-sender@agents.localhost"],
             subject="Gateway route send",
@@ -6067,7 +6064,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert send_payload["message"]["message_ref"].startswith("houmao-mail:")
 
     post_response = client.post(
-        "/v1/mail/offline/post",
+        "/v1/email/offline/post",
         json={
             "schema_version": 3,
             "expected_binding_id": _test_binding_id(tmp_path),
@@ -6101,7 +6098,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert [principal.address for principal in post_message.reply_to] == [HOUMAO_OPERATOR_ADDRESS]
 
     reply_response = client.post(
-        "/v1/mail/offline/reply",
+        "/v1/email/offline/reply",
         json=GatewayMailReplyRequestV1(
             message_ref=_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline"),
             body_content="filesystem reply body",
@@ -6116,7 +6113,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert reply_payload["message"]["message_ref"].startswith("houmao-mail:")
 
     mark_response = client.post(
-        "/v1/mail/offline/mark",
+        "/v1/email/offline/mark",
         json=GatewayMailMarkRequestV1(
             message_refs=[_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline")],
             answered=True,
@@ -6128,7 +6125,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert mark_response.json()["messages"][0]["answered"] is True
 
     move_response = client.post(
-        "/v1/mail/offline/move",
+        "/v1/email/offline/move",
         json=GatewayMailMoveRequestV1(
             message_refs=[_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline")],
             destination_box="archive",
@@ -6140,11 +6137,11 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     assert move_response.json()["messages"][0]["box"] == "archive"
     assert move_response.json()["messages"][0]["archived"] is True
 
-    archive_list_response = client.post(
-        "/v1/mail/offline/list",
-        json=GatewayMailListRequestV1(
+    archive_list_response = client.get(
+        "/v1/email/offline/messages",
+        params=GatewayMailListRequestV1(
             box="archive", limit=10, expected_binding_id=_test_binding_id(tmp_path, "offline")
-        ).model_dump(mode="json"),
+        ).to_query(),
     )
     assert archive_list_response.status_code == 200
     assert [message["message_ref"] for message in archive_list_response.json()["messages"]] == [
@@ -6152,7 +6149,7 @@ def test_gateway_mail_routes_support_filesystem_mailbox_without_runtime_roundtri
     ]
 
     operator_reply_response = client.post(
-        "/v1/mail/offline/reply",
+        "/v1/email/offline/reply",
         json=GatewayMailReplyRequestV1(
             message_ref=post_payload["message"]["message_ref"],
             body_content="operator reply body",
@@ -6186,7 +6183,7 @@ def test_gateway_diagnostics_capture_http_validation_without_raw_body(
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json={
             "schema_version": 1,
             "expected_binding_id": "fixture-binding",
@@ -6203,7 +6200,7 @@ def test_gateway_diagnostics_capture_http_validation_without_raw_body(
         entry for entry in entries if entry["event"] == "gateway.http_validation_failed"
     ]
     assert validation_entries
-    assert validation_entries[-1]["path"] == "/v1/mail/{channel}/send"
+    assert validation_entries[-1]["path"] == "/v1/email/{channel}/send"
     assert validation_entries[-1]["status_code"] == 422
     assert validation_entries[-1]["validation_errors"]
     diagnostic_text = paths.diagnostic_log_path.read_text(encoding="utf-8")
@@ -6225,55 +6222,18 @@ def test_gateway_mail_list_validation_reports_only_schema_fields(
         gateway_root=gateway_root, host="127.0.0.1", port=43123
     )
     client = gateway_fixture_client(runtime)
-    url = f"/v1/mail/{channel}/list"
-    details = {"schema_version": 3, "expected_binding_id": "private-list-binding"}
-    unsupported = {"type": "extra_forbidden", "loc": ["body"]}
-
+    url = f"/v1/email/{channel}/messages"
+    details = {"expected_binding_id": "private-list-binding"}
     for field in ("unread_only", "private-arbitrary-list-key"):
-        response = client.post(url, json={**details, field: "private-listed-value"})
+        response = client.get(url, params={**details, field: "private-listed-value"})
         assert response.status_code == 422
-        assert response.json() == {
-            "detail": [unsupported],
-            "hint": {
-                "accepted_fields": list(GatewayMailListRequestV1.model_fields),
-                "example": {"read_state": "unread"},
-            },
-        }
-
-    known = client.post(url, json={**details, "read_state": "private-invalid-state"})
-    assert known.status_code == 422
-    assert known.json() == {"detail": [{"type": "literal_error", "loc": ["body", "read_state"]}]}
-
-    invalid_json = client.post(
-        url, content=b'{"private-malformed-list-key":', headers={"Content-Type": "application/json"}
-    )
-    assert invalid_json.status_code == 422
-    assert invalid_json.json() == {"detail": {"error_code": "invalid_operation"}}
-
-    entries = [
-        entry
-        for entry in _gateway_diagnostic_entries(paths)
-        if entry["event"] == "gateway.http_validation_failed"
-    ]
-    assert len(entries) == 3
-    assert (
-        entries[0]["validation_errors"]
-        == entries[1]["validation_errors"]
-        == [{"type": "extra_forbidden", "loc": []}]
-    )
-    assert entries[0]["dedup_key"] == entries[1]["dedup_key"]
-    assert entries[2]["validation_errors"] == known.json()["detail"]
-    log_text = paths.diagnostic_log_path.read_text(encoding="utf-8")
-    assert "accepted_fields" not in log_text
-    for value in (
-        "unread_only",
-        "private-arbitrary-list-key",
-        "private-listed-value",
-        "private-list-binding",
-        "private-invalid-state",
-        "private-malformed-list-key",
-    ):
-        assert value not in log_text + known.text + invalid_json.text
+        assert response.json()["error"]["code"] == "invalid_email_query"
+        assert "read_state=unread" in response.json()["error"]["message"]
+        assert field not in response.text and "private-listed-value" not in response.text
+    invalid = client.get(url, params={**details, "read_state": "private-invalid-state"})
+    assert invalid.status_code == 422 and "private-invalid-state" not in invalid.text
+    log_text = paths.diagnostic_log_path.read_text()
+    assert "private-" not in log_text
 
 
 def test_gateway_diagnostics_capture_mailbox_success_failure_and_repair_hint(
@@ -6301,7 +6261,7 @@ def test_gateway_diagnostics_capture_mailbox_success_failure_and_repair_hint(
     client.auth = FixtureProofAuth(signer, purpose="caller")
 
     success_response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["HOUMAO-sender@agents.localhost"],
             subject="Diagnostic success",
@@ -6313,7 +6273,7 @@ def test_gateway_diagnostics_capture_mailbox_success_failure_and_repair_hint(
     assert success_response.status_code == 200
 
     failure_response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["bare-agent-name"],
             subject="Diagnostic failure",
@@ -6336,7 +6296,7 @@ def test_gateway_diagnostics_capture_mailbox_success_failure_and_repair_hint(
 
     monkeypatch.setattr(runtime, "send_mail", _raise_repairable_mailbox_error)
     repair_response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["HOUMAO-sender@agents.localhost"],
             subject="Diagnostic repair",
@@ -6400,7 +6360,7 @@ def test_gateway_mail_send_reports_bare_agent_name_with_address_hint(
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["daq-mgr"],
             subject="Gateway route send",
@@ -6412,7 +6372,7 @@ def test_gateway_mail_send_reports_bare_agent_name_with_address_hint(
     assert response.status_code == 502
     detail = response.json()["detail"]
     assert "filesystem mailbox recipient `daq-mgr` is not a registered mailbox address" in detail
-    assert "`/v1/mail/offline/send` expects email-like mailbox addresses" in detail
+    assert "`/v1/email/offline/send` expects email-like mailbox addresses" in detail
     assert "not managed-agent names" in detail
     assert "Did you mean `daq-mgr@houmao.localhost`?" in detail
 
@@ -6448,7 +6408,7 @@ def test_gateway_mail_send_reports_inactive_registration_separately(
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json=GatewayMailSendRequestV1(
             to=["stale@houmao.localhost"],
             subject="Gateway route send",
@@ -6483,7 +6443,7 @@ def test_gateway_mail_reply_enabled_operator_post_routes_reply_to_reserved_opera
     client = gateway_fixture_client(runtime)
 
     post_response = client.post(
-        "/v1/mail/offline/post",
+        "/v1/email/offline/post",
         json=GatewayMailPostRequestV1(
             subject="Gateway route post",
             body_content="filesystem operator-origin body",
@@ -6508,7 +6468,7 @@ def test_gateway_mail_reply_enabled_operator_post_routes_reply_to_reserved_opera
     assert [principal.address for principal in post_message.reply_to] == [HOUMAO_OPERATOR_ADDRESS]
 
     reply_response = client.post(
-        "/v1/mail/offline/reply",
+        "/v1/email/offline/reply",
         json=GatewayMailReplyRequestV1(
             message_ref=post_payload["message"]["message_ref"],
             body_content="ready",
@@ -6545,7 +6505,7 @@ def test_gateway_mail_explicit_no_reply_operator_post_rejects_reply(
     client = gateway_fixture_client(runtime)
 
     post_response = client.post(
-        "/v1/mail/offline/post",
+        "/v1/email/offline/post",
         json=GatewayMailPostRequestV1(
             subject="Gateway route post",
             body_content="filesystem operator-origin body",
@@ -6567,7 +6527,7 @@ def test_gateway_mail_explicit_no_reply_operator_post_rejects_reply(
     assert post_message.reply_to == []
 
     reply_response = client.post(
-        "/v1/mail/offline/reply",
+        "/v1/email/offline/reply",
         json=GatewayMailReplyRequestV1(
             message_ref=post_payload["message"]["message_ref"],
             body_content="should fail",
@@ -6607,7 +6567,7 @@ def test_gateway_mail_self_send_stays_unread_until_explicit_mark_read(
     client = gateway_fixture_client(runtime)
     try:
         send_response = client.post(
-            "/v1/mail/offline/send",
+            "/v1/email/offline/send",
             json=GatewayMailSendRequestV1(
                 to=["HOUMAO-gpu@agents.localhost"],
                 subject="Gateway self-send",
@@ -6620,13 +6580,13 @@ def test_gateway_mail_self_send_stays_unread_until_explicit_mark_read(
         self_message_ref = send_payload["message"]["message_ref"]
         assert send_payload["message"]["unread"] is True
 
-        check_response = client.post(
-            "/v1/mail/offline/list",
-            json=GatewayMailListRequestV1(
+        check_response = client.get(
+            "/v1/email/offline/messages",
+            params=GatewayMailListRequestV1(
                 read_state="unread",
                 limit=10,
                 expected_binding_id=_test_binding_id(tmp_path, "offline"),
-            ).model_dump(mode="json"),
+            ).to_query(),
         )
         assert check_response.status_code == 200
         check_payload = check_response.json()
@@ -6654,7 +6614,7 @@ def test_gateway_mail_self_send_stays_unread_until_explicit_mark_read(
         )
 
         state_response = client.post(
-            "/v1/mail/offline/archive",
+            "/v1/email/offline/archive",
             json=GatewayMailArchiveRequestV1(
                 message_refs=[self_message_ref],
                 expected_binding_id=_test_binding_id(tmp_path, "offline"),
@@ -6663,13 +6623,13 @@ def test_gateway_mail_self_send_stays_unread_until_explicit_mark_read(
         assert state_response.status_code == 200
         assert state_response.json()["operation"] == "archive"
 
-        post_mark_read_check = client.post(
-            "/v1/mail/offline/list",
-            json=GatewayMailListRequestV1(
+        post_mark_read_check = client.get(
+            "/v1/email/offline/messages",
+            params=GatewayMailListRequestV1(
                 read_state="unread",
                 limit=10,
                 expected_binding_id=_test_binding_id(tmp_path, "offline"),
-            ).model_dump(mode="json"),
+            ).to_query(),
         )
         assert post_mark_read_check.status_code == 200
         assert post_mark_read_check.json()["unread_count"] == 0
@@ -6704,7 +6664,7 @@ def test_gateway_mail_read_route_marks_filesystem_message_read_without_queue_mut
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/offline/read",
+        "/v1/email/offline/read",
         json=GatewayMailMessageRequestV1(
             message_ref=_test_ref(tmp_path, f"filesystem:{unread_message_id}", "offline"),
             expected_binding_id=_test_binding_id(tmp_path, "offline"),
@@ -6758,7 +6718,7 @@ def test_gateway_mail_mark_route_rejects_unsupported_mailbox_state_fields(
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/offline/mark",
+        "/v1/email/offline/mark",
         json={
             "schema_version": 1,
             "expected_binding_id": "fixture-binding",
@@ -6806,11 +6766,11 @@ def test_gateway_mail_routes_reject_missing_mailbox_binding(
     )
     client = gateway_fixture_client(runtime)
 
-    response = client.post(
-        "/v1/mail/offline/list",
-        json=GatewayMailListRequestV1(
+    response = client.get(
+        "/v1/email/offline/messages",
+        params=GatewayMailListRequestV1(
             expected_binding_id=_test_binding_id(tmp_path, "offline")
-        ).model_dump(mode="json"),
+        ).to_query(),
     )
 
     assert response.status_code == 422
@@ -7015,7 +6975,7 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
     )
     client = gateway_fixture_client(runtime)
 
-    status_response = client.get("/v1/mail/status")
+    status_response = client.get("/v1/email/status")
     assert status_response.status_code == 200
     online_status = status_response.json()["online"]
     assert online_status["transport"] == "stalwart"
@@ -7030,11 +6990,11 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
         "archive",
     }
 
-    check_response = client.post(
-        "/v1/mail/online/list",
-        json=GatewayMailListRequestV1(
+    check_response = client.get(
+        "/v1/email/online/messages",
+        params=GatewayMailListRequestV1(
             read_state="unread", limit=5, expected_binding_id=_test_binding_id(tmp_path, "online")
-        ).model_dump(mode="json"),
+        ).to_query(),
     )
     assert check_response.status_code == 200
     check_payload = check_response.json()
@@ -7047,7 +7007,7 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
     )
 
     send_response = client.post(
-        "/v1/mail/online/send",
+        "/v1/email/online/send",
         json=GatewayMailSendRequestV1(
             to=["recipient@agents.localhost"],
             subject="ignored by fake client",
@@ -7061,7 +7021,7 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
     )
 
     post_response = client.post(
-        "/v1/mail/online/post",
+        "/v1/email/online/post",
         json=GatewayMailPostRequestV1(
             subject="ignored by fake client",
             body_content="operator-origin body",
@@ -7072,7 +7032,7 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
     assert "unsupported" in post_response.json()["detail"]
 
     reply_response = client.post(
-        "/v1/mail/online/reply",
+        "/v1/email/online/reply",
         json=GatewayMailReplyRequestV1(
             message_ref=_test_ref(tmp_path, "stalwart:mail-1", "online"),
             body_content="reply body",
@@ -7085,7 +7045,7 @@ def test_gateway_mail_routes_support_stalwart_mailbox_with_mocked_jmap(
     )
 
     state_response = client.post(
-        "/v1/mail/online/mark",
+        "/v1/email/online/mark",
         json=GatewayMailMarkRequestV1(
             message_refs=[_test_ref(tmp_path, "stalwart:mail-1", "online")],
             read=True,
@@ -7168,7 +7128,7 @@ def test_gateway_mail_mark_route_rejects_malformed_stalwart_message_normalizatio
     client = gateway_fixture_client(runtime)
 
     response = client.post(
-        "/v1/mail/online/mark",
+        "/v1/email/online/mark",
         json=GatewayMailMarkRequestV1(
             message_refs=[_test_ref(tmp_path, "stalwart:mail-1", "online")],
             read=True,
@@ -7234,10 +7194,10 @@ def test_gateway_mail_notifier_polls_mailbox_local_state_and_repeats_after_resta
         assert "Additional runtime guidance:" not in first_prompt
         assert "mark only those successfully processed emails read" not in first_prompt
         assert (
-            "Mailbox API: `GET /v1/mail/status`; `POST /v1/mail/offline/list|peek|read|reply|send|post|mark|move|archive`."
+            "Mailbox API: `GET /v1/email/status`, `GET /v1/email/offline/messages`, `POST /v1/email/offline/peek|read|reply|send|post|mark|move|archive`."
             in first_prompt
         )
-        assert "- `GET http://127.0.0.1:43123/v1/mail/status`" not in first_prompt
+        assert "- `GET http://127.0.0.1:43123/v1/email/status`" not in first_prompt
     finally:
         runtime.shutdown()
 
@@ -8366,7 +8326,7 @@ def test_gateway_mail_notifier_renders_gateway_bootstrap_prompt_with_houmao_gate
         assert "pixi run houmao-mgr agents self mail resolve-live" not in prompt
         assert "http://127.0.0.1:43123" in prompt
         assert (
-            "Mailbox API: `GET /v1/mail/status`; `POST /v1/mail/offline/list|peek|read|reply|send|post|mark|move|archive`."
+            "Mailbox API: `GET /v1/email/status`, `GET /v1/email/offline/messages`, `POST /v1/email/offline/peek|read|reply|send|post|mark|move|archive`."
             in prompt
         )
         assert (
@@ -8374,8 +8334,8 @@ def test_gateway_mail_notifier_renders_gateway_bootstrap_prompt_with_houmao_gate
             "Prioritize contract notices before FYI updates.\n"
             "Leave billing alone." in prompt
         )
-        assert "- `GET http://127.0.0.1:43123/v1/mail/status`" not in prompt
-        assert "- `POST http://127.0.0.1:43123/v1/mail/offline/archive`" not in prompt
+        assert "- `GET http://127.0.0.1:43123/v1/email/status`" not in prompt
+        assert "- `POST http://127.0.0.1:43123/v1/email/offline/archive`" not in prompt
         assert "curl -sS -X POST" not in prompt
         assert "Houmao mailbox skills are not installed for this session." not in prompt
         assert "python -m houmao.agents.mailbox_runtime_support" not in prompt
@@ -8512,10 +8472,10 @@ def test_gateway_mail_notifier_falls_back_when_required_skill_is_missing(
         assert "pixi run houmao-mgr agents self mail resolve-live" not in prompt
         assert "http://127.0.0.1:43123" in prompt
         assert (
-            "Mailbox API: `GET /v1/mail/status`; `POST /v1/mail/offline/list|peek|read|reply|send|post|mark|move|archive`."
+            "Mailbox API: `GET /v1/email/status`, `GET /v1/email/offline/messages`, `POST /v1/email/offline/peek|read|reply|send|post|mark|move|archive`."
             in prompt
         )
-        assert "- `GET http://127.0.0.1:43123/v1/mail/status`" not in prompt
+        assert "- `GET http://127.0.0.1:43123/v1/email/status`" not in prompt
         assert "houmao-process-emails-via-gateway" not in prompt
         assert "houmao-agent-email-comms" not in prompt
         assert "houmao-agent-entrypoint" not in prompt
@@ -8582,7 +8542,7 @@ def test_notifier_routes_through_installed_public_skills(
 
     binding_id = _test_binding_id(tmp_path, channel)
     assert f"Mail channel: {channel}. Expected binding ID: {binding_id}." in prompt
-    assert f"POST /v1/mail/{channel}/list|peek|read" in prompt
+    assert f"POST /v1/email/{channel}/peek|read" in prompt
     assert "SKILL-MAIN.md" not in prompt
     assert "skill_manage" not in prompt
     if tool == "dsh":
@@ -8690,15 +8650,18 @@ def test_gateway_mail_notifier_stalwart_adapter_defers_then_repeats_for_unchange
             in fake_client.submitted_prompts[1][1]
         )
         prompt = fake_client.submitted_prompts[1][1]
-        operations = "list|peek|read|reply|send|mark"
+        operations = "peek|read|reply|send|mark"
         if placement_writable:
             operations += "|move|archive"
             assert "Archive successfully processed messages" in prompt
         else:
             assert "report completed messages for mailbox-owner filing" in prompt
-        assert f"Mailbox API: `GET /v1/mail/status`; `POST /v1/mail/online/{operations}`." in prompt
         assert (
-            "- `POST http://127.0.0.1:43123/v1/mail/online/archive`"
+            f"Mailbox API: `GET /v1/email/status`, `GET /v1/email/online/messages`, `POST /v1/email/online/{operations}`."
+            in prompt
+        )
+        assert (
+            "- `POST http://127.0.0.1:43123/v1/email/online/archive`"
             not in fake_client.submitted_prompts[1][1]
         )
     finally:

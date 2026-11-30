@@ -125,7 +125,7 @@ def paths(
     return value
 
 
-def test_launch_plugin_override_requires_launch_time_attach(tmp_path: Path) -> None:
+def test_bare_launch_rejects_plugin_selection(tmp_path: Path) -> None:
     """Reject launch-only selection before reading or creating any runtime input."""
 
     with pytest.raises(SessionManifestError, match="plugin selections require"):
@@ -134,6 +134,7 @@ def test_launch_plugin_override_requires_launch_time_attach(tmp_path: Path) -> N
             brain_manifest_path=tmp_path / "missing.yaml",
             role_name=None,
             gateway_plugins=_selection(),
+            gateway_auto_attach=False,
         )
     assert list(tmp_path.iterdir()) == []
 
@@ -154,13 +155,13 @@ def test_attach_omission_preserves_and_explicit_empty_clears(
         return 43123
 
     monkeypatch.setattr(runtime, "_start_gateway_process", launch)
-    assert controller.attach_gateway().status == "ok"
+    assert controller._start_gateway().status == "ok"
     assert observed == [_selection()]
     empty = GatewayPluginConfiguration(plugins={})
-    assert controller.attach_gateway(plugin_config=empty).status == "ok"
+    assert controller._start_gateway(plugin_config=empty).status == "ok"
     assert observed == [_selection(), empty]
     assert load_gateway_desired_config(paths.desired_config_path).desired_plugins == empty
-    assert controller.attach_gateway(plugin_config=_selection("new-account")).status == "ok"
+    assert controller._start_gateway(plugin_config=_selection("new-account")).status == "ok"
     assert observed[-1] == _selection("new-account")
 
 
@@ -192,7 +193,7 @@ def test_live_equivalent_plugin_selection_reuses_gateway(
         lambda *args, **_: pytest.fail("equivalent live gateway restarted"),
     )
     before = paths.desired_config_path.read_bytes()
-    result = controller.attach_gateway(plugin_config=selection)
+    result = controller._start_gateway(plugin_config=selection)
     assert result.status == "ok"
     assert (result.gateway_host, result.gateway_port) == ("127.0.0.1", 43123)
     assert paths.desired_config_path.read_bytes() == before
@@ -229,7 +230,7 @@ def test_live_changed_selection_conflicts_without_mutation(
         lambda *args, **_: pytest.fail("live publication cleared"),
     )
     before = paths.desired_config_path.read_bytes()
-    result = controller.attach_gateway(plugin_config=selection)
+    result = controller._start_gateway(plugin_config=selection)
     assert result.status == "error"
     assert "Detach and attach" in result.detail
     assert paths.desired_config_path.read_bytes() == before
@@ -265,7 +266,7 @@ def test_live_unverifiable_selection_preserves_publication(
         lambda *args, **_: pytest.fail("live publication cleared"),
     )
     before = paths.desired_config_path.read_bytes()
-    result = controller.attach_gateway(plugin_config=_selection("other"))
+    result = controller._start_gateway(plugin_config=_selection("other"))
     assert result.status == "error"
     assert "Cannot verify" in result.detail
     assert paths.desired_config_path.read_bytes() == before
@@ -300,8 +301,8 @@ def test_live_deployment_conflict_preserves_selection_and_listener(
         runtime, "_start_gateway_process", lambda **_: pytest.fail("live process replaced")
     )
     before = paths.desired_config_path.read_bytes()
-    assert controller.attach_gateway(access_config=retained).gateway_port == 43123
-    changed = controller.attach_gateway(
+    assert controller._start_gateway(access_config=retained).gateway_port == 43123
+    changed = controller._start_gateway(
         access_config=retained.model_copy(update={"public_input_enabled": True})
     )
     assert changed.status == "error"
@@ -380,73 +381,22 @@ def test_gateway_capability_refresh_preserves_plugin_selection(tmp_path: Path) -
     assert load_gateway_desired_config(paths.desired_config_path).desired_plugins == _selection()
 
 
-def test_maintained_cli_passes_the_public_typed_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Scoped manager configuration is equivalent to the Python attach boundary."""
-
-    document = tmp_path / "plugins.yaml"
-    document.write_text(
-        "schema_version: 1\ngateway:\n  plugins:\n    events:\n      implementation: external-example\n      config: {account: example}\n",
-        encoding="utf-8",
+def test_retired_attach_rejects_selections_before_target_or_file_access(tmp_path: Path) -> None:
+    """Deployment selection belongs to the project/profile launch parser."""
+    for options in (
+        ["--plugins-config", str(tmp_path / "absent")],
+        ["--plugin-config-override", "team={}"],
+    ):
+        result = CliRunner().invoke(
+            cli, ["agents", "single", "--agent-id", "owner-alpha", "gateway", "attach", *options]
+        )
+        assert result.exit_code != 0 and "launch" in result.output
+    help_result = CliRunner().invoke(cli, ["project", "agents", "launch", "--help"])
+    assert help_result.exit_code == 0
+    assert (
+        "--plugins-config" in help_result.output
+        and "--plugin-config-override" in help_result.output
     )
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target", lambda **_: "target"
-    )
-
-    def attach(target: object, **kwargs: object) -> dict[str, str]:
-        """Capture exactly the selection crossing the maintained CLI boundary."""
-
-        captured.update(kwargs)
-        return {"status": "ok"}
-
-    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.gateway.attach_gateway", attach)
-    result = CliRunner().invoke(
-        cli,
-        [
-            "agents",
-            "single",
-            "--agent-id",
-            "owner-alpha",
-            "gateway",
-            "attach",
-            "--plugins-config",
-            str(document),
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert captured["plugin_config"] == _selection()
-
-
-def test_maintained_cli_rejects_invalid_selection_before_target_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Invalid owner configuration causes no runtime discovery or persistence."""
-
-    document = tmp_path / "invalid.yaml"
-    document.write_text(
-        "schema_version: 1\ngateway:\n  plugins: {}\n  plugins: {}\n", encoding="utf-8"
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
-        lambda **_: pytest.fail("target resolution ran"),
-    )
-    result = CliRunner().invoke(
-        cli,
-        [
-            "agents",
-            "single",
-            "--agent-id",
-            "owner-alpha",
-            "gateway",
-            "attach",
-            "--plugins-config",
-            str(document),
-        ],
-    )
-    assert result.exit_code == 1
-    assert "Duplicate plugin configuration key" in result.output
 
 
 def test_launch_overrides_merge_selected_instances_and_validate_models(
@@ -496,42 +446,6 @@ def test_launch_overrides_merge_selected_instances_and_validate_models(
         apply_plugin_config_overrides(selected, {"missing": {}})
     with pytest.raises(PluginConfigurationError, match="failed validation"):
         apply_plugin_config_overrides(selected, {"team": {"timing": "invalid"}})
-
-
-def test_maintained_cli_parses_repeatable_plugin_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Send strict override objects through the maintained attach command."""
-
-    captured: dict[str, object] = {}
-
-    def attach(_target: object, **kwargs: object) -> dict[str, str]:
-        """Capture the exact override structure crossing the attach boundary."""
-
-        captured.update(kwargs)
-        return {"status": "ok"}
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target", lambda **_: "target"
-    )
-    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.gateway.attach_gateway", attach)
-    result = CliRunner().invoke(
-        cli,
-        [
-            "agents",
-            "single",
-            "--agent-id",
-            "owner-alpha",
-            "gateway",
-            "attach",
-            "--plugin-config-override",
-            'team={"delivery":{"transport":"push"}}',
-            "--plugin-config-override",
-            'team={"delivery":{"push_policy":"asap"}}',
-        ],
-    )
-    assert result.exit_code == 0, result.output
-    assert captured["plugin_config_overrides"] == {
-        "team": {"delivery": {"transport": "push", "push_policy": "asap"}}
-    }
 
 
 @pytest.mark.parametrize("generation", ["new-generation", None])

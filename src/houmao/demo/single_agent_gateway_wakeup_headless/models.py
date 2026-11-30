@@ -195,7 +195,7 @@ class DemoPaths:
     agent_show_path: Path
     agent_state_path: Path
     mailbox_register_path: Path
-    gateway_attach_path: Path
+    gateway_status_path: Path
     notifier_enable_path: Path
     ready_wait_path: Path
     inspect_path: Path
@@ -234,7 +234,7 @@ class DemoPaths:
             agent_show_path=control_dir / "agent_show.json",
             agent_state_path=control_dir / "agent_state.json",
             mailbox_register_path=control_dir / "mailbox_register.json",
-            gateway_attach_path=control_dir / "gateway_attach.json",
+            gateway_status_path=control_dir / "gateway_status.json",
             notifier_enable_path=control_dir / "notifier_enable.json",
             ready_wait_path=control_dir / "ready_wait.json",
             inspect_path=control_dir / "inspect.json",

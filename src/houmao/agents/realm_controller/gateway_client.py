@@ -8,20 +8,31 @@ from houmao.mailbox.online_models import (
     OnlineBindingStatus,
 )
 
+import codecs
+import http.client
 import json
 import os
 import re
 import ssl
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import md5
+from tempfile import TemporaryFile
 from pathlib import Path
-from typing import Callable, Mapping, TypeVar, cast
+from typing import BinaryIO, Callable, Mapping, TypeVar, cast
 from urllib import error, parse, request
 
 from pydantic import BaseModel, ValidationError
 
 from houmao.ag_ui.models import AgUiEventPublishRequest, AgUiEventPublishResponse
-from houmao.agents.realm_controller.errors import GatewayHttpError, SessionManifestError
+from houmao.agents.realm_controller.errors import (
+    GATEWAY_AVAILABILITY_GUIDANCE,
+    GatewayHttpError,
+    gateway_availability_code,
+    SessionManifestError,
+)
 from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
 from houmao.agents.realm_controller.usage_models import UsagePage
 from houmao.agents.realm_controller.native_refresh_models import (
@@ -35,6 +46,7 @@ from houmao.mailbox.models import MailChannel
 from houmao.agents.realm_controller.gateway_models import (
     GatewayAcceptedRequestV1,
     GatewayControlInputRequestV1,
+    GatewayInterruptControlRequestV1,
     GatewayControlInputResultV1,
     GatewayHeadlessControlStateV1,
     GatewayHeadlessNextPromptSessionRequestV1,
@@ -86,6 +98,7 @@ from houmao.server.models import (
     HoumaoTerminalSnapshotHistoryResponse,
     HoumaoTerminalStateResponse,
 )
+from houmao.gateway.capabilities import CapabilityPage
 from houmao.gateway.plugins import GatewayPluginStatusResponse, PluginStatus
 from houmao.gateway._access_sshsig import PrivateKey
 from houmao.gateway.access import (
@@ -130,7 +143,7 @@ _UNSIGNED_ROUTES = {
     "/health",
     "/v1/endpoint",
     "/v1/auth/challenge",
-    "/v1/messages",
+    "/v1/public/notices",
     "/v1/public/prompt",
 }
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -463,6 +476,47 @@ class GatewayClient:
             raise ValueError("Plugin operations must use the gateway plugin namespace.")
         return self._request_json(method, path, body=body)
 
+    @contextmanager
+    def plugin_text_body(self, path: str, *, handle: str) -> Iterator[tuple[BinaryIO, str]]:
+        """Verify the declared representation and all bytes before offering any output."""
+
+        if not path.startswith("/v1/plugins/"):
+            raise ValueError("Select a plugin text-body operation.")
+        url = self._build_url(path)
+        message = self._prepare_request("GET", path, None, {"Accept": "text/plain"})
+        digest = md5(usedforsecurity=False)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        with TemporaryFile(mode="w+b") as staged:
+            try:
+                with self.m_opener.open(message, timeout=self.m_timeout_seconds) as response:
+                    checksum = response.headers.get("X-Houmao-Body-MD5", "")
+                    size = int(response.headers.get("Content-Length", "-1"))
+                    if (
+                        response.headers.get_content_type() != "text/plain"
+                        or response.headers.get_content_charset() != "utf-8"
+                        or response.headers.get("X-Houmao-Message-Handle") != handle
+                        or size < 0
+                        or re.fullmatch(r"[0-9a-f]{32}", checksum) is None
+                    ):
+                        raise ValueError
+                    while chunk := response.read(65536):
+                        decoder.decode(chunk)
+                        staged.write(chunk)
+                        digest.update(chunk)
+                        if staged.tell() > size:
+                            raise ValueError
+                    decoder.decode(b"", final=True)
+                    if staged.tell() != size or digest.hexdigest() != checksum:
+                        raise ValueError
+            except error.HTTPError as exc:
+                raise self._http_refusal("GET", url, exc) from None
+            except (OSError, ValueError, EOFError, http.client.HTTPException):
+                raise GatewayHttpError(
+                    method="GET", url=url, detail="Incomplete text body."
+                ) from None
+            staged.seek(0)
+            yield cast(BinaryIO, staged), digest.hexdigest()
+
     def request_json(
         self, method: str, path: str, *, body: GatewayJsonObject | None = None
     ) -> GatewayJsonValue:
@@ -632,6 +686,27 @@ class GatewayClient:
 
         encoded = parse.quote(instance_id, safe="")
         return self._request_model("GET", f"/v1/plugins/{encoded}/_status", PluginStatus)
+
+    def capabilities(
+        self,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+        operation_id: str | None = None,
+        instance: str | None = None,
+    ) -> CapabilityPage:
+        """Read a bounded capability page under this client's selected authority."""
+
+        query = {"limit": str(limit)}
+        if cursor is not None:
+            query["cursor"] = cursor
+        if operation_id is not None:
+            query["operation_id"] = operation_id
+        if instance is not None:
+            query["instance"] = instance
+        return self._request_model(
+            "GET", "/v1/capabilities?" + parse.urlencode(query), CapabilityPage
+        )
 
     def get_usage(self, *, after: str | None = None, limit: int = 100) -> UsagePage:
         """Read a bounded finalized usage page without changing agent execution.
@@ -813,9 +888,9 @@ class GatewayClient:
         )
 
     def mail_status(self) -> GatewayMailStatusV1:
-        """Call `GET /v1/mail/status`."""
+        """Call `GET /v1/email/status`."""
 
-        return self._request_model("GET", "/v1/mail/status", GatewayMailStatusV1)
+        return self._request_model("GET", "/v1/email/status", GatewayMailStatusV1)
 
     def list_mail(
         self, payload: GatewayMailListRequestV1, *, channel: MailChannel
@@ -823,10 +898,9 @@ class GatewayClient:
         """Call `POST /v1/mail/list`."""
 
         return self._request_model(
-            "POST",
-            f"/v1/mail/{channel}/list",
+            "GET",
+            f"/v1/email/{channel}/messages?{payload.to_query()}",
             GatewayMailListResponseV1,
-            body=payload.model_dump(mode="json"),
         )
 
     def peek_mail(
@@ -836,7 +910,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/peek",
+            f"/v1/email/{channel}/peek",
             GatewayMailMessageResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -848,7 +922,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/read",
+            f"/v1/email/{channel}/read",
             GatewayMailMessageResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -860,7 +934,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/send",
+            f"/v1/email/{channel}/send",
             GatewayMailActionResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -872,7 +946,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/post",
+            f"/v1/email/{channel}/post",
             GatewayMailActionResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -884,7 +958,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/reply",
+            f"/v1/email/{channel}/reply",
             GatewayMailActionResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -896,7 +970,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/mark",
+            f"/v1/email/{channel}/mark",
             GatewayMailLifecycleResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -908,7 +982,7 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/move",
+            f"/v1/email/{channel}/move",
             GatewayMailLifecycleResponseV1,
             body=payload.model_dump(mode="json"),
         )
@@ -920,17 +994,35 @@ class GatewayClient:
 
         return self._request_model(
             "POST",
-            f"/v1/mail/{channel}/archive",
+            f"/v1/email/{channel}/archive",
             GatewayMailLifecycleResponseV1,
             body=payload.model_dump(mode="json"),
         )
 
     def create_request(self, payload: GatewayRequestCreateV1) -> GatewayAcceptedRequestV1:
-        """Call `POST /v1/requests`."""
+        """Translate an internal queue record to its typed public resource."""
+
+        body = payload.payload.model_dump(mode="json", exclude_none=True)
+        if payload.kind == "submit_work_request":
+            path = "/v1/work-requests"
+        elif payload.kind == "submit_prompt":
+            path = "/v1/control/prompt"
+            body["dispatch"] = "queued"
+            if "turn_id" in body:
+                raise ValueError("Use the turn ID allocated by control prompt.")
+        else:
+            path = "/v1/control/interrupt"
+            body = {"dispatch": "immediate"}
+        return self._request_model("POST", path, GatewayAcceptedRequestV1, body=body)
+
+    def control_interrupt(
+        self, payload: GatewayInterruptControlRequestV1
+    ) -> GatewayAcceptedRequestV1:
+        """Interrupt through the selected gateway dispatch policy."""
 
         return self._request_model(
             "POST",
-            "/v1/requests",
+            "/v1/control/interrupt",
             GatewayAcceptedRequestV1,
             body=payload.model_dump(mode="json"),
         )
@@ -974,6 +1066,18 @@ class GatewayClient:
             "DELETE",
             f"/v1/reminders/{reminder_id}",
             GatewayReminderDeleteResultV1,
+        )
+
+    def queue_prompt(self, payload: GatewayPromptControlRequestV1) -> GatewayAcceptedRequestV1:
+        """Return the queue receipt for an explicitly queued control request."""
+
+        if payload.dispatch != "queued":
+            raise ValueError("Queue admission requires queued dispatch.")
+        return self._request_model(
+            "POST",
+            "/v1/control/prompt",
+            GatewayAcceptedRequestV1,
+            body=payload.model_dump(mode="json"),
         )
 
     def control_prompt(
@@ -1383,6 +1487,18 @@ class GatewayClient:
         ):
             detail = "Gateway proof was refused."
             error_code = _file_access_error_code(exc.code, payload)
+        elif (
+            exc.code == 502
+            and "/houmao/agents/" in parse.urlsplit(url).path
+            and len(payload) <= _MAX_ERROR_BYTES
+        ):
+            try:
+                error_code = gateway_availability_code(exc.code, json.loads(payload))
+            except (UnicodeError, ValueError, RecursionError):
+                pass
+            detail = GATEWAY_AVAILABILITY_GUIDANCE.get(
+                error_code or "", "The selected gateway proxy is unavailable."
+            )
         elif len(payload) > _MAX_ERROR_BYTES:
             detail = "Gateway error response exceeds its limit."
         else:

@@ -93,7 +93,7 @@ scripts/demo/single-agent-mail-prompt-injection/run_demo.sh auto \
 ```
 
 The `auto` flow currently exercises bootstrap, body composition, and
-verification. Live agent launch, gateway attach, notifier configuration,
+verification. Managed agent launch, notifier configuration,
 and mail post are documented in [Manual driving](#manual-driving)
 below. The follow-on Python-module variant of this demo will close
 that automation gap.
@@ -201,7 +201,7 @@ Tracked in the OpenSpec change
 `single-agent-mail-prompt-injection-demo`:
 
 - A full Python-module driver mirroring `single-agent-mail-wakeup`
-  (autonomous bootstrap, gateway attach, notifier configuration, mail
+  (autonomous managed launch, notifier configuration, mail
   post, verification) so the entire demo can run via one
   `auto --tool ... --mode ...` invocation without manual driving.
 - A second `codex` lane.

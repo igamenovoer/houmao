@@ -2,7 +2,7 @@
 
 ## Workflow
 
-1. **Select the target agent and verify caller authority**: owner-local policy commands (`--retained`) and detached passive-listener updates (`--passive-url`) work with the gateway detached; live gateway calls use verified local records or explicit `--url`, `--context-id`, `--generation`, `--presence`, and `--ca-bundle` coordinates.
+1. **Select the target agent and verify caller authority**: owner-local policy commands (`--retained`) and detached passive-listener updates (`--passive-url`) work with the gateway detached; live gateway calls use verified local records or explicit `--gateway-base-url`, `--context-id`, `--generation`, `--presence`, and `--ca-bundle` coordinates.
 2. **Inspect before or after changes** using `access list` (shows current `admin_mode` roster posture, `default-group`, principals, key fingerprints, grants, and roles) or `access explain PRINCIPAL RESOURCE ACTION [--key-id KEY_ID]`.
 3. **Apply only the requested mutation**: principal/key enrollment, `grant`/`revoke`, `role-put` (explicit permissions or `--template --resource`), `role-assign`/`role-revoke`, `default-group set`, `default-fallback set`, or `self-key {rotate|revoke}`. Authenticate any peer public key through a trusted channel before enrolling.
 4. **Report policy revision and immediate-admission stderr feedback**: `grant` and `revoke` emit stderr guidance explaining whether open-roster admission or another rule still governs at that policy revision, and distinguish retained policy changes from live-only operation checks.
@@ -27,7 +27,7 @@ policy=(houmao-mgr --print-json agents single --agent-id "$TARGET_AGENT_ID" acce
 | Define a role from a built-in resource template | `role-put ROLE_ID --template TEMPLATE --resource RESOURCE [--action ACTION]` |
 | Assign or remove a role / direct grant (`--expires-at` optional) | `role-assign PRINCIPAL ROLE_ID`, `role-revoke PRINCIPAL ROLE_ID`, `revoke PRINCIPAL RESOURCE ACTION` |
 | Rotate or revoke a peer key | Enroll authenticated replacement key on the principal first, then `credential-revoke OLD_KEY_ID` (revoking the sole admin key reopens the roster; see [Admin Roster](admin-roster.md)). |
-| Rotate or revoke the target's `managed-self` key | `self-key {rotate\|revoke} [--retained \| --url ... --context-id ... --generation ... --presence ...] [--signer ADMIN_KEY] [--expected-revision N]` |
+| Rotate or revoke the target's `managed-self` key | `self-key {rotate\|revoke} [--retained \| --gateway-base-url ... --context-id ... --generation ... --presence ...] [--signer ADMIN_KEY] [--expected-revision N]` |
 
 ## Built-In Group Ladder, `default-group`, and Role Templates
 

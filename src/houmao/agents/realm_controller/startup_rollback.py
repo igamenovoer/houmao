@@ -163,7 +163,7 @@ def current_runtime_startup() -> RuntimeStartup | None:
     return startup if startup is not None and not startup.m_committed else None
 
 
-def stop_owned_startup_child(process: subprocess.Popen[bytes]) -> None:
+def stop_owned_startup_child(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
     """Terminate and reap the child of this launch using its original handle."""
 
     if process.poll() is not None:

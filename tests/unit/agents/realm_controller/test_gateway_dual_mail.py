@@ -99,14 +99,17 @@ def test_empty_summary_and_explicit_channel_binding_admission(
 ) -> None:
     runtime = _runtime(tmp_path, monkeypatch, dual=False, enabled=False)
     client = gateway_fixture_client(runtime)
-    response = client.get("/v1/mail/status")
+    response = client.get("/v1/email/status")
     assert response.status_code == 200
     assert response.json()["offline"] is None
     assert response.json()["online"] is None
     assert response.json()["canonical_mail_identity"] is None
     assert client.post("/v1/mail/list", json={}).status_code == 404
-    assert client.post("/v1/mail/offline/list", json={}).status_code == 422
-    assert client.post("/v1/mail/guess/list", json={"expected_binding_id": "x"}).status_code == 422
+    assert client.get("/v1/email/offline/messages", params={}).status_code == 422
+    assert (
+        client.get("/v1/email/guess/messages", params={"expected_binding_id": "x"}).status_code
+        == 422
+    )
 
 
 def test_online_outage_preserves_canonical_identity_and_offline_operations(
@@ -119,16 +122,16 @@ def test_online_outage_preserves_canonical_identity_and_offline_operations(
     assert isinstance(binding, StalwartMailboxResolvedConfig)
     assert binding.credential_file is not None
     binding.credential_file.unlink()
-    summary = client.get("/v1/mail/status").json()
+    summary = client.get("/v1/email/status").json()
     assert summary["canonical_mail_identity"]["channel"] == "online"
     assert summary["online"]["available"] is False
     assert summary["offline"]["available"] is True
     assert "post" in summary["offline"]["supported_operations"]
     assert "post" not in summary["online"]["supported_operations"]
     assert (
-        client.post(
-            "/v1/mail/offline/list",
-            json={
+        client.get(
+            "/v1/email/offline/messages",
+            params={
                 "expected_binding_id": summary["offline"]["binding_id"],
             },
         ).status_code
@@ -144,7 +147,7 @@ def test_fresh_send_conflict_has_no_backend_side_effects(
     client = gateway_fixture_client(runtime)
     before = list((tmp_path / "mailbox" / "messages").rglob("*.md"))
     response = client.post(
-        "/v1/mail/offline/send",
+        "/v1/email/offline/send",
         json={
             "expected_binding_id": "obsolete-registration",
             "to": ["HOUMAO-gpu@agents.localhost"],
@@ -286,7 +289,7 @@ def test_queued_mail_reminder_refuses_stale_inbox_before_native_handoff(
     body.update(
         {"message_refs": [reference]} if action == "archive" else {"message_ref": reference}
     )
-    changed = client.post(f"/v1/mail/offline/{action}", json=body)
+    changed = client.post(f"/v1/email/offline/{action}", json=body)
     assert changed.status_code == 200, changed.text
     submitted: list[object] = []
     monkeypatch.setattr(runtime, "_submit_prompt_via_adapter", lambda **kw: submitted.append(kw))
@@ -379,9 +382,9 @@ def test_mail_network_io_does_not_hold_terminal_control_lock(
             return super().query_metadata_page(**kwargs)
 
     install_notifier_client(monkeypatch, FakeJmap)
-    response = gateway_fixture_client(runtime).post(
-        "/v1/mail/online/list",
-        json={
+    response = gateway_fixture_client(runtime).get(
+        "/v1/email/online/messages",
+        params={
             "expected_binding_id": _test_binding_id(tmp_path, "online"),
         },
     )

@@ -22,7 +22,7 @@ Use this action when you need to identify the correct managed agent first or dis
 2. Recover the target selector from the current prompt first and recent chat context second when it was stated explicitly.
 3. If the target selector is still missing, ask the user in Markdown before proceeding.
 4. If the request is generic read-only inspection rather than messaging preparation, hand it off to `houmao-shared-routines->houmao-agent-inspect`.
-5. For recipient contact, use `agents single --agent-name <name> mail resolve-live` and read the address for the explicit mail channel. Published contact is sufficient for ordinary mail; delivery checks recipient registration independently.
+5. For recipient contact, use `agents single --agent-name <name> email resolve-live` and read the address for the explicit mail channel. Published contact is sufficient for ordinary mail; delivery checks recipient registration independently.
 6. Use `agents single --agent-name <name> state` if the request needs current operational posture.
 7. Use `agents single --agent-name <name> gateway status` if the request needs verified gateway status.
 8. When the caller is already operating through the pair-managed HTTP API instead of the CLI, use the managed-agent routes summarized in `references/managed-agent-http.md`.
@@ -37,7 +37,7 @@ Use:
 ```text
 <chosen houmao-mgr launcher> agents single --agent-name <name> state
 <chosen houmao-mgr launcher> agents single --agent-name <name> gateway status
-<chosen houmao-mgr launcher> agents single --agent-name <name> mail resolve-live
+<chosen houmao-mgr launcher> agents single --agent-name <name> email resolve-live
 ```
 
 Select the target by `--agent-id` or `--agent-name` on `agents single`. `--port` for `state` or `mail resolve-live` and `--pair-port` for `gateway status` select a transport endpoint for the already selected agent.

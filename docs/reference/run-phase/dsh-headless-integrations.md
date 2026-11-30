@@ -4,7 +4,7 @@ The manager and passive server select `dsh_headless` for a DSH agent in `headles
 
 ## Gateway Control
 
-An idle managed DSH envelope remains gateway-capable between turns. A native CLI worker runs for each explicitly submitted turn and exits after native settlement. Gateway attachment and inspection reconstruct existing control without creating another native conversation or replaying an earlier prompt.
+A managed DSH gateway remains live between turns. Native CLI workers run for an explicitly submitted turn and exit after native settlement. Inspection reads the existing conversation and its saved evidence.
 
 Use `GET /v1/status`, `POST /v1/control/prompt`, and `GET /v1/control/headless/state` for semantic control and inspection. Headless prompt control accepts `ready_only`; `if_no_pending` and `always` remain unsupported. Exact continuation uses the saved native session. An explicit new conversation creates a new native binding while retaining previous usage history.
 
@@ -18,11 +18,11 @@ The maintained passive server accepts tool `dsh` at `POST /houmao/agents/headles
 
 | Operation | Route |
 | --- | --- |
-| Submit one turn | `POST /houmao/agents/{agent_ref}/turns` |
+| Submit one turn | `POST /houmao/agents/{agent_ref}/gateway/control/prompt` |
 | Inspect a turn | `GET /houmao/agents/{agent_ref}/turns/{turn_id}` |
 | Read canonical events | `GET /houmao/agents/{agent_ref}/turns/{turn_id}/events` |
 | Read raw provider JSON events | `GET /houmao/agents/{agent_ref}/turns/{turn_id}/artifacts/stdout` |
-| Interrupt active work | `POST /houmao/agents/{agent_ref}/interrupt` |
+| Interrupt active work | `POST /houmao/agents/{agent_ref}/gateway/control/interrupt` |
 | Stop the managed envelope | `POST /houmao/agents/{agent_ref}/stop` |
 | Read finalized usage | `GET /houmao/agents/{agent_ref}/usage` |
 

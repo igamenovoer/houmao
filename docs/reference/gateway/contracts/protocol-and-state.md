@@ -1,14 +1,14 @@
 # Gateway Protocol And State Contracts
 
-This page explains the current v1 gateway contracts: how attachability is published, what the live HTTP surface looks like, and which files under `gateway/` are durable versus ephemeral.
+This page describes the permanent gateway mode, live HTTP operations, and files under `gateway/` that remain available after a listener exits.
 
 For the broader runtime-root and session-root filesystem map around this subtree, use [Agents And Runtime](../../system-files/agents-and-runtime.md).
 
 For `backend=dsh_web`, typed `native_surface` metadata identifies the token-free browser origin and native session. Supervisor tmux fields remain separate process/log handles. `GET /v1/control/web/state` and `/v1/control/web/history` expose native control, turn, inbox, interaction, model, sequence, and freshness facts. The passive managed detail union has `transport=web` with this same structured state. Terminal parser, capture, tracking, raw-key, and timing surfaces return unsupported semantics. See the [Web integration contract](../../run-phase/dsh-web-integrations.md) for admission acknowledgement, metadata-only operation observation, and no-replay recovery.
 
-For `mode=service`, `GET /v1/status` and `GET /v1/control/service/state` expose service incarnation, connection readiness, native session, and active request evidence. `GET /v1/control/service/requests/{request_id}` returns the selected request's canonical events and native outcome. The gateway applies its administrator access policy to the two service routes. A service attach response keeps the owner's private socket and native stdio credentials private.
+For `mode=service`, `GET /v1/status` and `GET /v1/control/service/state` expose service incarnation, connection readiness, native session, and active request evidence. `GET /v1/control/service/requests/{request_id}` returns the selected request's canonical events and native outcome. The gateway applies its administrator access policy to the two service routes. Service discovery exposes only the public managed state. The owner retains the private socket and native stdio credentials.
 
-`POST /v1/control/prompt` reserves the service's current request slot and returns `outcome=queued` with its operation ID. Use that ID to read native handoff and completion. The live connection accepts prompts on its current or exact bound session. Use the owner relaunch operation to select a different conversation. Detaching or restarting a gateway preserves the service and its request evidence.
+`POST /v1/control/prompt` reserves the service's current request slot and returns `outcome=queued` with its operation ID. Use that ID to read native handoff and completion. The live connection accepts prompts on its current or exact bound session. Use the owner relaunch operation to select a different conversation. After a gateway failure, use persisted evidence to inspect the request and explicit relaunch to recover service.
 
 Kimi ACP uses the model bound at service launch and rejects per-prompt model overrides. Its request events and usage come from the exact native Kimi turn. ACP replay and context-occupancy notifications stay outside that request's evidence.
 
@@ -26,32 +26,11 @@ The plugin SDK treats a verified queue receipt as immediate handoff. A CCCC rece
 
 Mail reminder dispatch revalidates the Inbox and original binding before native submission. The request record carries the native disposition and admission ID after handoff. The notifier uses that evidence to suppress overlapping reminders and resumes periodic checks after settlement. Native acceptance leaves mailbox read flags and placement to their normal operations.
 
-## Mental Model
+## Permanent Gateway Mode and Runtime Identity
 
-The gateway contract has two layers.
+The runtime manifest at `<session-root>/manifest.json` records the session's immutable `gateway_mode`. Managed launch waits for its gateway before reporting success. A managed agent with a dead listener permits persisted inspection until owner recovery. An explicit `--no-gateway` launch creates a bare agent that can use immediate local control, one-off email, and outbound peer access.
 
-- Stable attachability tells the runtime how a session could gain a gateway.
-- Live gateway bindings describe one currently running gateway instance.
-
-Those layers are kept separate so a session can stay gateway-capable even when no sidecar is running.
-
-## Stable Attachability
-
-Stable attachability is published through the manifest-first contract:
-
-- tmux discovery env:
-  - `HOUMAO_MANIFEST_PATH`
-  - `HOUMAO_AGENT_ID`
-- runtime-owned manifest authority:
-  - `<session-root>/manifest.json`
-- derived outward-facing gateway bookkeeping:
-  - `<session-root>/gateway/gateway_manifest.json`
-- internal bootstrap artifacts may also exist:
-  - `<session-root>/gateway/attach.json`
-
-The supported external contract for attach, resume, and relaunch is `manifest.json` together with tmux-local discovery and shared-registry fallback. `gateway_manifest.json` remains derived publication only.
-
-`attach.json` may still exist as internal bootstrap state for gateway startup, offline status materialization, and metadata transfer. It is not the supported public attach authority.
+Use `HOUMAO_MANIFEST_PATH` or the verified agent's registry identity to find its manifest. The runtime derives `gateway/gateway_manifest.json` for discovery and `gateway/attach.json` for internal bootstrap. Live gateway bindings identify one current listener.
 
 Representative legacy/internal bootstrap payload for an old `cao_rest` session:
 
@@ -102,20 +81,20 @@ Representative legacy/internal `houmao_server_rest` bootstrap payload:
 
 Current v1 scope:
 
-- Runtime-owned tmux-backed sessions publish gateway capability.
+- Managed sessions publish gateway coordinates after the listener is ready.
 - Gateway-owned live TUI tracking routes currently support attached runtime-owned `local_interactive` sessions. For `local_interactive`, the gateway derives tracked identity from durable internal bootstrap metadata plus manifest-backed authority and uses the runtime session id as the public `terminal_id` compatibility value because no backend-provided terminal alias exists on that path.
 - Native headless internal bootstrap metadata may also carry `managed_api_base_url` and `managed_agent_ref` together when the live gateway should route requests back through `houmao-passive-server` for a passive-server-managed headless agent instead of resuming that headless session locally.
 - `attach.json` may keep `manifest_path` for gateway internals, but the runtime-owned session manifest remains the supported persisted mailbox-capability contract for gateway mailbox routes and mail notifier support.
-- `gateway_manifest.json` is derived publication only. It may expose desired listener data and `gateway_pid`, but attach and control behavior must trust `manifest.json` plus tmux or registry discovery instead of treating `gateway_manifest.json` as primary authority.
+- `gateway_manifest.json` is derived publication only. It may expose desired listener data and `gateway_pid`, but recovery and control must trust `manifest.json` plus tmux or registry discovery instead of treating `gateway_manifest.json` as primary authority.
 
-Current-session attach rules:
+Current-session discovery uses the following identity checks.
 
 - tmux-published `HOUMAO_MANIFEST_PATH` is the preferred current-session manifest locator
 - when `HOUMAO_MANIFEST_PATH` is missing or stale, `HOUMAO_AGENT_ID` plus the shared registry must resolve exactly one fresh `runtime.manifest_path`
 - the resolved manifest must belong to the current tmux session
 - the resolved manifest must describe a maintained tmux-backed managed session
-- manifest-declared authority and shared-registry identity are authoritative for current-session attach
-- stable artifacts may publish before passive-server discovery catches up, so current-session attach readiness can be later than capability publication
+- manifest-declared authority and shared-registry identity identify the verified current session
+- stable artifacts may publish before passive-server discovery catches up, so verify the current listener before using live operations
 
 ## Live Gateway Bindings
 
@@ -133,7 +112,7 @@ Important rules:
 - The runtime validates these bindings structurally before trusting them.
 - `GET /health` is the authoritative liveness check for the live gateway.
 - A dead gateway can leave stale env behind temporarily; validation plus health probing is what cleans that up.
-- These env vars are a runtime publication surface, not the preferred attached-mail discovery contract for agent turns. For shared-mailbox work, the supported runtime-owned resolver is `pixi run houmao-mgr agents self mail resolve-live` or `pixi run houmao-mgr agents single --agent-name <name> mail resolve-live`.
+- These env vars are a runtime publication surface, not the preferred attached-mail discovery contract for agent turns. For shared-mailbox work, the supported runtime-owned resolver is `pixi run houmao-mgr agents self email resolve-live` or `pixi run houmao-mgr agents single --agent-name <name> email resolve-live`.
 
 ## Gateway Client Proxy Policy
 
@@ -155,7 +134,7 @@ Current HTTP routes
 - `POST /v1/auth/challenge`
 - `POST /v1/admin/keys`
 - `DELETE /v1/admin/keys/{key_id}`
-- `POST /v1/messages`
+- `POST /v1/public/notices`
 - `POST /v1/public/prompt`
 - `POST /v1/web/entry-ticket`
 - `GET /v1/web/enter`
@@ -177,22 +156,22 @@ Current HTTP routes
 - `POST /v1/control/tui/note-prompt`
 - `POST /v1/control/send-keys`
 - `GET /v1/control/headless/state`
-- `POST /v1/requests`
+- `POST /v1/control/prompt`
 - `POST /v1/reminders`
 - `GET /v1/reminders`
 - `GET /v1/reminders/{reminder_id}`
 - `PUT /v1/reminders/{reminder_id}`
 - `DELETE /v1/reminders/{reminder_id}`
-- `GET /v1/mail/status`
-- `POST /v1/mail/{channel}/list`
-- `POST /v1/mail/{channel}/peek`
-- `POST /v1/mail/{channel}/read`
-- `POST /v1/mail/{channel}/send`
-- `POST /v1/mail/{channel}/post`
-- `POST /v1/mail/{channel}/reply`
-- `POST /v1/mail/{channel}/mark`
-- `POST /v1/mail/{channel}/move`
-- `POST /v1/mail/{channel}/archive`
+- `GET /v1/email/status`
+- `GET /v1/email/{channel}/messages`
+- `POST /v1/email/{channel}/peek`
+- `POST /v1/email/{channel}/read`
+- `POST /v1/email/{channel}/send`
+- `POST /v1/email/{channel}/post`
+- `POST /v1/email/{channel}/reply`
+- `POST /v1/email/{channel}/mark`
+- `POST /v1/email/{channel}/move`
+- `POST /v1/email/{channel}/archive`
 - `GET /v1/mail-notifier/{channel}`
 - `PUT /v1/mail-notifier/{channel}`
 - `DELETE /v1/mail-notifier/{channel}`
@@ -435,97 +414,16 @@ Managed ordinary work observes refresh admission, while health, status, interrup
 
 The direct `/v1/control/file-edits/` routes expose qualified logical mounts, private editable drafts, immutable candidates, and push receipts. Each operation checks the selected owner generation, listener, and exact mount permission. Push requires an expected base and a retained operation ID. The receipt reports publication and native activation separately. [Versioned File Edit HTTP Contract](file-edits.md)
 
-### `POST /v1/requests`
+### Typed Input and Queue Admission
 
-#### Request Lifecycle
+| Operation | Signed input | Receipt |
+| --- | --- | --- |
+| `POST /v1/work-requests` | `{"text":"Review this draft"}` | Accepted request ID. The gateway quotes the text with proof-derived attribution. |
+| `POST /v1/control/prompt` | `{"prompt":"Review the draft","dispatch":"immediate"}` | Backend-specific native pending, handoff or busy status. Use `queued` for durable admission where supported. |
+| `POST /v1/control/interrupt` | `{"dispatch":"immediate"}` | Native interruption or queued acceptance, according to dispatch policy. |
+| `POST /v1/public/notices` | Bounded public notice under the selected deployment policy | Public origin notice receipt. |
 
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant GW as Gateway<br/>Service
-    participant Q as SQLite<br/>Queue
-    participant W as Worker<br/>Loop
-    participant BE as Backend<br/>Session
-
-    C->>GW: POST /v1/requests
-    GW->>GW: admission check
-    GW->>Q: INSERT state=accepted
-    GW-->>C: 202 Accepted<br/>(request_id, queue_depth)
-
-    W->>Q: take next effective accepted
-    opt adjacent pending control intents
-        W->>Q: mark superseded records<br/>state=coalesced
-    end
-    Q-->>W: request record
-    W->>Q: UPDATE state=running
-    W->>BE: submit_prompt() or interrupt()
-    BE-->>W: result
-    W->>Q: UPDATE state=completed
-```
-
-Current public request kinds:
-
-- `submit_work_request`
-- `submit_prompt`
-- `interrupt`
-
-Work requests require `agent.request.submit` on `agent` and accept only a nonempty `text` field of up to 65,536 UTF-8 bytes. At handoff, the gateway identifies the verified caller or labels an unsigned caller anonymous. It quotes the text under the target's existing instructions and checks readiness and authority again before sending it to the current conversation with the configured model. Queue acceptance confirms that the gateway recorded the request. Native handoff and task completion have separate evidence.
-
-```json
-{"schema_version": 1, "kind": "submit_work_request", "payload": {"text": "Review PR 42"}}
-```
-
-Verbatim `submit_prompt` and `POST /v1/control/prompt` require `agent.prompt.direct`. Native slash commands also require `agent.command.invoke`. Commands that reset the conversation require `native.session.select`. The gateway rejects ambiguous spellings and commands outside the maintained controls for the selected surface with `unsupported_command`. The same input effects apply to reminders at registration and delivery.
-
-The reminder timer path does not add a new public request kind. Reminders are registered and inspected only through `/v1/reminders`, and due reminders execute as gateway-owned in-memory behavior instead of becoming another public `POST /v1/requests` kind.
-
-The notifier reminder path also does not add a new public request kind. The gateway may enqueue an internal `mail_notifier_prompt` record in `queue.sqlite`, but callers still control notifier behavior only through the dedicated `/v1/mail-notifier/{channel}` routes.
-
-`POST /v1/requests` stays the semantic queued prompt surface. For headless targets, both this route and `POST /v1/control/prompt` also accept an optional request-scoped `execution.model` object with normalized `name` plus optional `reasoning.level` as a tool/model-specific preset index. Higher unused numbers saturate to the highest maintained Houmao preset for the resolved ladder, and `0` means explicit off only when that ladder supports it. For immediate "send now or refuse now" prompt control, use `POST /v1/control/prompt`. For raw terminal mutation that must preserve exact `<[key-name]>` send-keys behavior without creating managed prompt history, use `POST /v1/control/send-keys` instead.
-
-Before promoting accepted work to `running`, the worker coalesces adjacent control intents for the same managed-agent epoch. Eligible intents are interrupts and exact, qualified `/compact`, `/clear`, and `/new` commands. Wrapped work requests, ordinary prompts, internal `mail_notifier_prompt` rows, and epoch changes separate control-intent runs. Duplicate interrupts collapse to one interrupt. Duplicate or superseded context commands collapse to one final action, with `/new` above `/clear` above `/compact`. If a block contains both an interrupt and a context action, the worker executes the interrupt first. Superseded rows retain terminal `coalesced` state and result metadata and generate a `coalesced` gateway event.
-
-Representative prompt submission:
-
-```json
-{
-  "schema_version": 1,
-  "kind": "submit_prompt",
-  "payload": {
-    "prompt": "hello",
-    "execution": {
-      "model": {
-        "name": "claude-3-7-sonnet",
-        "reasoning": {
-          "level": 7
-        }
-      }
-    }
-  }
-}
-```
-
-Representative accepted response:
-
-```json
-{
-  "request_id": "gwreq-20260313-000000Z-deadbeef",
-  "request_kind": "submit_prompt",
-  "state": "accepted",
-  "accepted_at_utc": "2026-03-13T00:00:00+00:00",
-  "queue_depth": 1,
-  "managed_agent_instance_epoch": 1
-}
-```
-
-Observable current error semantics:
-
-- malformed request payloads return HTTP `422` from FastAPI validation,
-- TUI-backed prompt targets reject `execution.model` with HTTP `422` instead of silently ignoring it,
-- reconciliation-blocked admission returns HTTP `409`,
-- unavailable managed-agent admission returns HTTP `503`.
-
-The broader design leaves room for more policy-driven rejection states, but the current implementation should be documented as it exists today.
+Direct control requires the native prompt or interrupt permission. Additional checks apply to slash commands, model overrides, and session selection. Queued entries retain their authorized scope and the gateway checks it before native dispatch. A gateway restart fences old pending entries.
 
 ### `/v1/reminders`
 
@@ -760,7 +658,7 @@ For attached runtime-owned `local_interactive` sessions outside passive-server, 
 
 This route records explicit-input evidence on the gateway-owned tracker for the attached session and returns the updated `HoumaoTerminalStateResponse`.
 
-It accepts the same payload shape as prompt submission (`GatewayRequestPayloadSubmitPromptV1`), but only the `prompt` value is consumed by the tracker. Successful `submit_prompt` execution through `POST /v1/requests` already records this prompt note automatically, so callers only need this route when they must preserve explicit-input provenance without routing the prompt through the gateway request queue. A prompt note can arm explicit-input turn provenance, but it does not change `surface.pending_input`; only a later provider-surface observation can do that.
+It accepts the same payload shape as prompt submission (`GatewayRequestPayloadSubmitPromptV1`), but only the `prompt` value is consumed by the tracker. Successful `submit_prompt` execution through `POST /v1/control/prompt` already records this prompt note automatically, so callers only need this route when they must preserve explicit-input provenance without routing the prompt through the gateway request queue. A prompt note can arm explicit-input turn provenance, but it does not change `surface.pending_input`; only a later provider-surface observation can do that.
 
 ### `POST /v1/control/send-keys`
 
@@ -790,7 +688,7 @@ Current behavior:
 - the route accepts the same exact `<[key-name]>` grammar as runtime `send-keys`, including optional whole-string literal escaping with `escape_special_keys=true`
 - the route does not enqueue a `submit_prompt` request in `queue.sqlite`
 - the route does not create gateway-owned prompt-tracking notes by itself
-- semantic prompt submission remains separate on `POST /v1/control/prompt` for immediate control or `POST /v1/requests` for queued execution, while `POST /v1/control/send-keys` remains the operator/debug raw-control path
+- semantic prompt submission remains separate on `POST /v1/control/prompt` for immediate control or `POST /v1/control/prompt` for queued execution, while `POST /v1/control/send-keys` remains the operator/debug raw-control path
 - REST-backed and server-managed headless gateway targets currently reject this route with HTTP `422` because they do not preserve exact tmux key semantics on that path
 
 ### `GET /v1/control/headless/state`
@@ -814,9 +712,9 @@ The headless control-state payload includes `chat_session` with:
 }
 ```
 
-That override is live gateway state only. It is not persisted across restart, it is ignored by queued `/v1/requests` prompt execution, and it remains pending when later direct prompts explicitly request `new`, `current`, `tool_last_or_new`, or `exact`.
+That override is live gateway state only. It is not persisted across restart, it is ignored by queued prompt execution, and it remains pending when later direct prompts explicitly request `new`, `current`, `tool_last_or_new`, or `exact`.
 
-### `GET /v1/mail/status`
+### `GET /v1/email/status`
 
 This route summarizes both independent optional mail channels from one runtime snapshot. Configured online mail supplies canonical identity first, even while provider health is degraded. Offline membership and internal agent identity remain unchanged. Either channel can be null; both absent channels are valid.
 
@@ -878,25 +776,14 @@ Representative response:
 }
 ```
 
-### `POST /v1/mail/{channel}/list`
+### `GET /v1/email/{channel}/messages`
 
 Select `offline` or `online` explicitly in `{channel}`. This shared listing path works through local filesystem, remote registry, or online provider access. It returns finite metadata pages with no bodies. The default limit is 50 and the maximum is 200; null/unbounded limits and the removed `include_body` field fail validation. Use `peek` or `read` for selected content.
 
-For an admitted request, HTTP 422 reports declared field paths such as `["body", "read_state"]`. An unsupported body key reports `["body"]` and a `hint` with `accepted_fields` and an `example` using `{"read_state": "unread"}`. The response omits submitted keys that the schema does not recognize and all submitted values.
+The binding and filters belong to the signed GET query. An unsupported filter or body returns HTTP 422 with a safe correction. The request below lists unread messages for one binding.
 
-Representative request:
-
-```json
-{
-  "schema_version": 3,
-  "expected_binding_id": "registration-demo",
-  "box": "inbox",
-  "read_state": "unread",
-  "answered_state": "any",
-  "archived": false,
-  "limit": 10,
-  "cursor": null
-}
+```http
+GET /v1/email/offline/messages?expected_binding_id=registration-demo&box=inbox&read_state=unread&limit=10
 ```
 
 Representative response:
@@ -952,7 +839,7 @@ Shared mailbox reference rules:
 - `thread_ref` is optional and opaque for callers.
 - Callers must not derive behavior from transport-specific prefixes embedded in those refs.
 
-### `POST /v1/mail/{channel}/peek`
+### `POST /v1/email/{channel}/peek`
 
 This route returns one selected shared mailbox message without changing read state.
 
@@ -966,7 +853,7 @@ Representative request:
 }
 ```
 
-### `POST /v1/mail/{channel}/read`
+### `POST /v1/email/{channel}/read`
 
 This route returns one selected shared mailbox message and marks it read for the current mailbox principal.
 
@@ -980,9 +867,9 @@ Representative request:
 }
 ```
 
-### `POST /v1/mail/{channel}/send`
+### `POST /v1/email/{channel}/send`
 
-This route sends a new shared mailbox message without consuming the terminal-mutation slot used by `POST /v1/requests`.
+This route sends a new shared mailbox message without consuming the terminal-mutation slot used by `POST /v1/control/prompt`.
 
 Representative request:
 
@@ -1007,7 +894,7 @@ Representative request:
 }
 ```
 
-### `POST /v1/mail/{channel}/post`
+### `POST /v1/email/{channel}/post`
 
 This route posts an operator-origin note into the attached session's mailbox. In v1, operator-origin `post` is supported for filesystem mailbox bindings and rejected for Stalwart-backed bindings.
 
@@ -1028,7 +915,7 @@ Representative request:
 }
 ```
 
-### `POST /v1/mail/{channel}/reply`
+### `POST /v1/email/{channel}/reply`
 
 This route replies to an existing shared mailbox message using the opaque `message_ref` returned by `list`, `peek`, or `read`.
 
@@ -1046,7 +933,7 @@ Representative request:
 
 #### Optional notification-prompt fields
 
-`/v1/mail/{channel}/send`, `/v1/mail/{channel}/post`, and `/v1/mail/{channel}/reply` accept two optional canonical-envelope fields:
+`/v1/email/{channel}/send`, `/v1/email/{channel}/post`, and `/v1/email/{channel}/reply` accept two optional canonical-envelope fields:
 
 - `notify_block` — typed sub-model `{"text": str, "placement": "append" | "prepend"}` carrying short sender-marked notification text (≤ 512 characters) plus placement metadata. `placement` defaults to `"append"`. When `notify_block` is omitted, the gateway scans `body_content` for the first ` ```houmao-notify ` fenced code block and extracts it into `notify_block.text` at composition time with `placement="append"`. An explicit `notify_block` value bypasses body-fence extraction.
 - The protocol-side **auto-mirror invariant** synthesizes a `houmao-notify` fenced block in `body_markdown` at the requested placement when the body does not already contain one, so the receiver always finds the same text in the message body even though the channel reaches the wake-up prompt earlier.
@@ -1054,7 +941,7 @@ Representative request:
 
 Both fields are optional and default to absent. Stalwart-bound sends reject these fields with HTTP `422` until JMAP-side projection ships in a follow-on change. See [`docs/reference/mailbox/contracts/canonical-model.md`](../../mailbox/contracts/canonical-model.md#notification-prompt-block) for the canonical envelope semantics.
 
-### `POST /v1/mail/{channel}/mark`
+### `POST /v1/email/{channel}/mark`
 
 This route applies explicit mailbox lifecycle flags to selected messages.
 
@@ -1072,7 +959,7 @@ Representative request:
 }
 ```
 
-### `POST /v1/mail/{channel}/move`
+### `POST /v1/email/{channel}/move`
 
 This route moves selected messages to another mailbox box.
 
@@ -1087,7 +974,7 @@ This route moves selected messages to another mailbox box.
 }
 ```
 
-### `POST /v1/mail/{channel}/archive`
+### `POST /v1/email/{channel}/archive`
 
 This route is the standard shortcut for archiving selected processed messages.
 
@@ -1105,11 +992,11 @@ Shared lifecycle rules:
 
 - Channel, expected binding ID, and opaque owner-scoped message references jointly determine the target. A mismatched owner/channel/binding returns a conflict before backend effects; callers must not re-resolve and resend to a replacement.
 - `read` marks one selected message read by returning the full message envelope, while `mark`, `move`, and `archive` return lifecycle responses containing the affected message envelopes.
-- Like the other shared mailbox routes, lifecycle routes do not consume the terminal-mutation slot behind `POST /v1/requests`.
+- Like the other shared mailbox routes, lifecycle routes do not consume the terminal-mutation slot behind `POST /v1/control/prompt`.
 
 Shared mailbox route availability rules:
 
-- `/v1/mail/*` is available only when the live gateway listener is bound to `127.0.0.1`.
+- `/v1/email/*` is available only when the live gateway listener is bound to `127.0.0.1`.
 - A gateway listener bound to `0.0.0.0` rejects shared mailbox routes with HTTP `503`.
 - Summary status reports absent channels without failing. A lifecycle operation selecting an absent or unusable manifest-backed channel fails explicitly.
 - A binding conflict or wrong-scope reference returns HTTP `409`; unknown channels and malformed bodies fail validation.
@@ -1171,7 +1058,7 @@ Support contract rules:
 - Each reminder includes the eligible `message_ref`, optional `thread_ref`, sender context, subject, and creation timestamp for every selected message in that snapshot.
 - If eligible inbox mail remains unchanged after an earlier reminder, later prompt-ready polls may enqueue another reminder because reminder eligibility depends on current mailbox truth plus live prompt readiness rather than on reminder history.
 - Recoverable degraded chat context does not by itself cause a busy skip and does not force a clean-context notifier prompt. If the target is otherwise prompt-ready and queue admission passes, the notifier uses normal current-context prompt work unless `context_error_policy=clear_context` matches a recognized tool-owned compaction diagnostic.
-- The canonical envelope's `notify_block` and `notify_auth` fields are accepted on `/v1/mail/{channel}/send|post|reply`, persisted with the stored message, and rendered into the gateway notifier wake-up prompt at the requested `placement` subject to the configured trust posture (see [Mail-notifier trust posture](#mail-notifier-trust-posture)).
+- The canonical envelope's `notify_block` and `notify_auth` fields are accepted on `/v1/email/{channel}/send|post|reply`, persisted with the stored message, and rendered into the gateway notifier wake-up prompt at the requested `placement` subject to the configured trust posture (see [Mail-notifier trust posture](#mail-notifier-trust-posture)).
 
 Detailed inspection note:
 
@@ -1235,7 +1122,7 @@ Current rules:
 - `execution_mode = "detached_process"` must omit tmux execution-handle fields
 - `execution_mode = "tmux_auxiliary_window"` must include `tmux_window_id`, `tmux_window_index`, and `tmux_pane_id`
 - same-session mode must never record `tmux_window_index = "0"`
-- for same-session auxiliary-window mode, the recorded tmux handle is the authoritative live gateway surface for attach, detach, cleanup, and auxiliary-window recreation
+- for same-session auxiliary-window mode, the recorded tmux handle is the authoritative live gateway surface for startup, recovery and cleanup
 - non-zero tmux windows remain non-contractual by convention; callers should rely on the recorded current-instance handle rather than window naming heuristics
 - once the session root is known, `run/current-instance.json` is also the authoritative local live-gateway record used by runtime-owned cross-session endpoint discovery
 
@@ -1298,7 +1185,7 @@ Diagnostic logs are bounded by `max_bytes` and `backup_count`. They are useful p
 
 ## Current Implementation Notes
 
-- `state.json` exists even before the first live attach.
+- `state.json` exists even before the first live gateway starts.
 - Offline status must omit live `gateway_host` and `gateway_port`.
 - The gateway client connects to `127.0.0.1` even when the published host is `0.0.0.0`, because `0.0.0.0` is a bind address, not a connect address.
 - The session manifest remains stable authority and must not persist live gateway host or port.

@@ -522,7 +522,7 @@ def build_report_snapshot(
         if launch.get("prompt_mode") != "unattended":
             failures.append("specialist launch prompt mode is not unattended")
     if inspect_snapshot["instance"] is None:
-        failures.append("project easy instance payload is missing")
+        failures.append("project agent record is missing")
     if headless_runtime.get("detail_transport") != "headless":
         failures.append("managed-agent detail did not report headless transport")
     if headless_runtime.get("last_turn_result") != "success":

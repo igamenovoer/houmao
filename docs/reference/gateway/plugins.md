@@ -42,15 +42,15 @@ gateway:
   shutdown_timeout_seconds: 5.0
 ```
 
-Enable the complete set when attaching the owner's gateway:
+Choose the complete set at managed launch.
 
 ```bash
-houmao-mgr agents single --agent-id AGENT_ID gateway attach --plugins-config /absolute/path/plugins.yaml
+houmao-mgr project agents launch --profile "$profile" --plugins-config /absolute/path/plugins.yaml
 ```
 
 Instance IDs match `[a-z][a-z0-9-]{0,62}`. Here, `team-chat` is an operator-selected instance ID; `example-notifications` is the installed implementation's entry-point name. Multiple instances can select one implementation with different accounts. Entry-point discovery inspects metadata, then imports only selected implementations. Ambiguous selected names, unsupported SDK versions, invalid settings, or import failures fail the affected instance with sanitized status.
 
-The file is a complete replacement selection, rather than a patch. Omitting `--plugins-config` reuses the persisted selection. An explicit empty `plugins: {}` clears it on the next gateway start. Attaching with an identical effective selection can reuse a live gateway. A changed selection requires detaching and reattaching the gateway; the managed agent body can keep running. Code upgrades also require a gateway restart. The host does not replace live plugins in place.
+The file is a complete replacement selection, rather than a patch. Omitting `--plugins-config` reuses the persisted selection. An explicit empty `plugins: {}` clears it on the next gateway start. Apply a changed plugin selection at a new managed launch. Code upgrades also require a gateway restart. The host does not replace live plugins in place.
 
 ## Implement the Public Contract
 
@@ -186,3 +186,11 @@ The repository's [gateway plugin qualification tools](../../../scripts/qualifica
 The example's [recorded installed wheel qualification](https://github.com/igamenovoer/houmao/blob/main/examples/gateway-plugin/qualification.md) includes sanitized artifact hashes, environment facts, gateway loss/recovery, cursor continuity, possible duplication after a discarded reply, and completed cleanup.
 
 The example is a small notification integration, not an implementation of CCCC. Private upstream state, credentials, and participant administration do not become gateway-owned stores.
+
+## Contribute Managed Commands
+
+An optional wheel publishes a `houmao.managed_commands` entry point named for its gateway implementation. The entry point exports a version-one `CommandContribution`. Import the public `ManagedCommand`, `CommandInput`, and `CommandContribution` models from `houmao.gateway.plugins`. Keep the contribution module independent of credential readers, provider clients, and live registration. The manager reads it to build nested offline help. An operation can declare static `corrections` keyed by public option, wire field, or error code. A write can declare its `uncertain_command` and `uncertain_action` to direct the caller to the original read-only evidence.
+
+Each operation declares its ID, command segments, target, placement, HTTP method, instance-relative path, typed parameters, effects, return class, availability, and recovery guidance. Use `plugin_route_action(primary, *additional)` on the matching FastAPI handler. The host checks path parameters, body inputs, and the full set of declared permissions before mounting the instance. The host rejects conflicts within a namespace. A second installed instance receives its own route prefix and binding. Declare a typed `result_model` when results need a bounded projection on the client.
+
+Use `houmao-mgr agents self --help` to explore the installed inventory. The verified agent's `agents self capabilities` command signs `GET /v1/capabilities` and returns the target generation, authorized commands and instance bindings. Each row includes the route, placement, return class, and observed readiness. Supply `--limit` and `--cursor` to page under the same authority. A use-time permission check applies even after successful discovery. [Managed Operation Reference](../cli/houmao-mgr.md)

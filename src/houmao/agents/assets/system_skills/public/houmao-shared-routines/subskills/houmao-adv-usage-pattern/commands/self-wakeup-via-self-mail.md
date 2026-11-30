@@ -89,7 +89,7 @@ Use a stable marker such as `[self-wakeup]`, `[self-reminder]`, or another clear
 ## Skill Boundary
 
 - Use `houmao-shared-routines->houmao-agent-email-comms` for mailbox `status`, `list`, `peek`, `read`, `send`, `reply`, and `archive`.
-- Use `houmao-shared-routines->houmao-agent-gateway` for gateway attach or discovery, gateway mail-notifier control, and optional direct reminders. Let that skill choose attach posture; for tmux-backed managed sessions its lifecycle guidance is foreground-first and treats background gateway execution as explicit user intent.
+- Use `houmao-shared-routines->houmao-agent-gateway` for gateway discovery, gateway mail-notifier control, and optional direct reminders.
 - Use `houmao-shared-routines->houmao-process-emails-via-gateway` when the notifier round actually arrives and you need the round-oriented open-mail workflow.
 
 ## Durability Boundary

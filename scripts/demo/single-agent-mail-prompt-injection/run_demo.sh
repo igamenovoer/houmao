@@ -178,7 +178,7 @@ EOF
   pixi run houmao-mgr project mailbox init >>"$LOGS_DIR/run.log" 2>&1
 
   # Skipping full agent launch in this minimal demo runner. The remaining
-  # steps (specialist creation, instance launch, gateway attach, notifier
+  # steps (specialist creation, managed launch, notifier
   # configuration, mail post) are exercised individually below for the
   # operator running the demo manually. The runner is intentionally a
   # CLI-orchestrator stub; see README.md "Manual driving" for the
@@ -299,7 +299,6 @@ cmd_stop() {
     return 0
   fi
   echo "[stop] manual: pixi run houmao-mgr agents stop --agent-name <agent>"
-  echo "[stop] manual: pixi run houmao-mgr agents gateway detach --agent-name <agent>"
   echo "[stop] outputs/ left in place for inspection."
 }
 

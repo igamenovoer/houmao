@@ -30,7 +30,7 @@ _PRESENCE = "verified-listener"
 _URL = "https://gateway.example.org/writer"
 _SELECT = ["--print-json", "agents", "single", "--agent-id", _OWNER.agent_id, "access"]
 _REMOTE = [
-    "--url",
+    "--gateway-base-url",
     _URL,
     "--context-id",
     _OWNER.context_id,
@@ -521,6 +521,8 @@ def test_peer_key_selection_export_and_request(
         calls.append("source")
         return owner_access
 
+    reject_call = False
+
     def fake_client(**kwargs: Any) -> SimpleNamespace:
         """Capture unsigned target verification before loading the independent signer."""
 
@@ -538,20 +540,38 @@ def test_peer_key_selection_export_and_request(
             """Capture the exact operation handed to the proof-aware client."""
 
             calls.append((method, path, body))
+            if reject_call:
+                raise GatewayHttpError(
+                    method=method, url=_URL + path, status_code=403, detail="denied"
+                )
             return {"status": "available"}
 
         return SimpleNamespace(request_json=operation)
 
     monkeypatch.setattr(commands, "GatewayClient", fake_client)
     monkeypatch.setattr(commands, "resolve_owner_gateway_access", source_access)
-    result = _command("request", *_REMOTE, "--source-agent-id", "other-peer", "GET", "/v1/status")
-    assert result == {"status": "available"}
+    call = ["--print-json", "internals", "gateway", "call", "--agent-id", _OWNER.agent_id]
+    args = [*_REMOTE, "--source-agent-id", "other-peer", "GET", "/v1/status"]
+    invoked = CliRunner().invoke(cli, [*call, *args])
+    assert invoked.exit_code == 0, invoked.output
+    assert json.loads(invoked.stdout) == {"status": "available"}
     assert calls == ["verify", "source", ("GET", "/v1/status", None)]
 
+    pasted = args.copy()
+    pasted[1] += "/v1/plugins/fixture/chat"
+    invalid = CliRunner().invoke(cli, [*call, *pasted])
+    assert invalid.exit_code != 0
+    assert "invalid_gateway_url" in invalid.stderr and "--instance" in invalid.stderr
+    assert pasted[1] not in invalid.stderr
+    assert calls == ["verify", "source", ("GET", "/v1/status", None)]
+
+    reject_call = True
+    before = len(calls)
+    denied = CliRunner().invoke(cli, [*call, *args])
+    assert denied.exit_code != 0 and "403" in denied.stderr
+    assert calls[before:] == ["verify", "source", ("GET", "/v1/status", None)]
     descriptor = descriptor.model_copy(update={"presence_id": "other-listener"})
-    refused = CliRunner().invoke(
-        cli, [*_SELECT, "request", *_REMOTE, "--source-agent-id", "other-peer", "GET", "/v1/status"]
-    )
+    refused = CliRunner().invoke(cli, [*call, *args])
     assert refused.exit_code == 1
     assert "verify the selected gateway" in refused.output
     assert calls[-1] == "verify"
@@ -599,6 +619,7 @@ def test_peer_request_excludes_controls_with_dedicated_proof(tmp_path: Path) -> 
             base_url=_URL, owner=_OWNER, purpose="caller", private_key_path=str(signer)
         )
     )
+    assert client._build_url("/v1/status") == _URL + "/v1/status"
     for route in ("/v1/admin/keys", "/v1/%61dmin/keys", "/v1/web/entry-ticket", "/v1/endpoint"):
         with pytest.raises(ValueError, match="protected gateway JSON operation"):
             client.request_json("POST", route)

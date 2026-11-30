@@ -183,12 +183,14 @@ class Client:
                 service.m_snapshot["covered_watermark"] = decision["watermark"]
             return decision
         if operation == "chat.inbox.list":
-            messages = service.m_inbox[: arguments["limit"]]
+            start = int(arguments.get("cursor", "0"))
+            messages = service.m_inbox[start : start + arguments["limit"]]
+            more = start + len(messages) < len(service.m_inbox)
             return {
                 "messages": [self._header(item) for item in messages],
                 "unread_count": len(service.m_inbox),
-                "cursor": None,
-                "has_more": False,
+                "cursor": str(start + len(messages)) if more else None,
+                "has_more": more,
             }
         if operation == "chat.inbox.details":
             candidates = [*service.m_inbox, *service.m_history["messages"]]
@@ -210,7 +212,26 @@ class Client:
         if operation == "chat.history":
             if stored := service.m_stored_events.get(arguments.get("event_id")):
                 return {"messages": [stored], "has_more": False}
-            return service.m_history
+            rows = [
+                *reversed(list(service.m_stored_events.values())),
+                *service.m_history["messages"],
+            ]
+            if arguments.get("event_id"):
+                rows = [row for row in rows if row["id"] == arguments["event_id"]]
+            if before := arguments.get("before_event_id"):
+                positions = [i for i, row in enumerate(rows) if row["id"] == before]
+                if not positions:
+                    from houmao_cccc.client import ProviderError
+
+                    raise ProviderError("event_not_found", 404)
+                rows = rows[positions[0] + 1 :]
+            count = arguments.get("limit", 50)
+            result = {"messages": rows[:count], "has_more": len(rows) > count}
+            if len(json.dumps(result).encode()) > arguments.get("max_bytes", 1048576):
+                from houmao_cccc.client import ProviderError
+
+                raise ProviderError("content_limit", 422)
+            return result
         if operation == "members":
             return {
                 "members": [
@@ -231,7 +252,28 @@ class Client:
             key = (operation, arguments["operation_id"])
             if previous := service.m_chat_operations.get(key):
                 return {"stored": True, "event": previous, "deliveries": [], "duplicate": True}
-            outgoing = event("outgoing")
+            outgoing = event(
+                "outgoing"
+                if not service.m_stored_events
+                else "outgoing-" + str(len(service.m_stored_events))
+            )
+            outgoing["data"]["client_id"] = (
+                "external:gen1:" + operation + ":" + arguments["operation_id"]
+            )
+            outgoing["data"]["refs"] = [
+                {
+                    "source": "external_receiver",
+                    "operation_id": arguments["operation_id"],
+                    "fingerprint": sha256(
+                        json.dumps(
+                            arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                        ).encode()
+                    ).hexdigest(),
+                }
+            ]
+            outgoing["data"]["to"] = arguments.get("to", ["a2"])
+            outgoing["data"]["message_mode"] = arguments.get("mode", "send")
+
             outgoing["by"] = "a1"
             outgoing["data"]["text"] = arguments["text"]
             if operation == "chat.reply":
@@ -511,7 +553,6 @@ def test_send_schema_rejects_unsupported_authority(implementation: Any, override
     with pytest.raises(ValidationError):
         implementation.SendRequest.model_validate(
             {
-                "connection_token": "current",
                 "operation_id": "op1",
                 "to": ["peer"],
                 "text": "Synthetic",
@@ -541,10 +582,10 @@ def test_status_members_and_capabilities_are_safe(
             assert "mail.read" not in capabilities.json()["operations"]
             assert capabilities.json()["mail"]["available"] is False
             assert capabilities.json()["mail"]["qualified"] is False
-            members = await h.http.get("/v1/plugins/team/members")
+            members = await h.http.get("/v1/plugins/team/chat/members")
             assert members.status_code == 200
             assert "SECRET" not in members.text and "env" not in members.text
-            assert members.json()["connection_token"] == h.plugin.m_connection_token
+            assert set(members.json()) == {"members"}
             discovery = await h.http.get("/v1/plugins/team/discovery")
             assert discovery.status_code == 200
             assert discovery.json() == {
@@ -570,7 +611,7 @@ def test_members_asserts_the_selected_group_without_switching_provider_scope(
         """Check both successful calls and the requests rejected before provider access."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            route = "/v1/plugins/team/members"
+            route = "/v1/plugins/team/chat/members"
             plain = await h.http.get(route)
             matching = await h.http.get(route, params={"expected_group_id": "g1"})
             assert plain.status_code == matching.status_code == 200
@@ -608,40 +649,36 @@ def test_delivery_receipts_select_the_same_events_by_handle_or_reference(
             inbox = await h.http.get("/v1/plugins/team/chat/inbox")
             incoming_handle = inbox.json()["messages"][0]["handle"]
             h.service.m_history = {"messages": [event("event1")], "has_more": False}
-            selected = await h.http.get("/v1/plugins/team/chat/history?event_id=event1")
+            selected = await h.http.get("/v1/plugins/team/chat/history")
             historical = selected.json()["messages"][0]
             sent = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": h.plugin.m_connection_token,
                     "operation_id": "send1",
                     "to": ["a2"],
                     "text": "Synthetic",
                 },
             )
             replied = await h.http.post(
-                "/v1/plugins/team/chat/reply",
-                json={"handle": incoming_handle, "operation_id": "reply1", "text": "Synthetic"},
+                f"/v1/plugins/team/chat/messages/{incoming_handle}/replies",
+                json={"operation_id": "reply1", "text": "Synthetic"},
             )
             assert selected.status_code == sent.status_code == replied.status_code == 200
             assert incoming_handle != historical["handle"]
-            route = "/v1/plugins/team/chat/deliveries"
-            for handle, target in (
-                (incoming_handle, historical),
-                (historical["handle"], historical),
-                (sent.json()["event"]["handle"], sent.json()["event"]),
-                (replied.json()["event"]["handle"], replied.json()["event"]),
+            for handle in (
+                incoming_handle,
+                historical["handle"],
+                sent.json()["handle"],
+                replied.json()["handle"],
             ):
-                by_handle = await h.http.get(route, params={"handle": handle, "limit": 1})
-                by_ref = await h.http.get(
-                    route, params={"event_ref": target["event_ref"], "limit": 1}
+                response = await h.http.get(
+                    f"/v1/plugins/team/chat/messages/{handle}/progress", params={"limit": 1}
                 )
-                assert by_handle.status_code == by_ref.status_code == 200
-                assert by_handle.json() == by_ref.json()
-                assert by_handle.json()["event_id"] == target["event_id"]
-            assert [args for op, args in h.service.m_calls if op == "chat.deliveries"] == [
-                {"event_id": target, "limit": 1} for target in ["event1"] * 4 + ["outgoing"] * 4
-            ]
+                assert response.status_code == 200 and response.json()["handle"] == handle
+                assert "event" not in response.json() and "Synthetic" not in response.text
+            assert [
+                args["event_id"] for op, args in h.service.m_calls if op == "chat.deliveries"
+            ] == ["event1", "event1", "outgoing", "outgoing-1"]
 
     asyncio.run(exercise())
 
@@ -655,26 +692,14 @@ def test_delivery_receipts_reject_invalid_or_foreign_targets_before_provider_rea
         """Check the gateway route directly, including duplicate HTTP parameters."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            route = "/v1/plugins/team/chat/deliveries"
-            reference = h.plugin._references().encode("event", {"event_id": "event1"})
             handle = h.plugin._mint_handle("event1")
-            for params in (
-                [],
-                [("handle", "")],
-                [("event_ref", "")],
-                [("handle", "h" * 129)],
-                [("event_ref", "r" * 8193)],
-                [("handle", handle), ("event_ref", reference)],
-                [("handle", handle), ("handle", handle)],
-                [("event_ref", reference), ("event_ref", reference)],
-            ):
-                invalid = await h.http.get(route, params=params)
-                assert invalid.status_code == 422
-                assert invalid.json()["detail"]["error_code"] == "invalid_delivery_target"
-            native = await h.http.get(route, params={"event_id": "event1"})
-            assert native.status_code == 422
-            assert native.json()["detail"]["error_code"] == "unsupported_query"
-
+            route = f"/v1/plugins/team/chat/messages/{handle}/progress"
+            for query in ("handle", "event_id", "event_ref"):
+                invalid = await h.http.get(route, params={query: "extra"})
+                assert (
+                    invalid.status_code == 422
+                    and invalid.json()["detail"]["error_code"] == "unsupported_query"
+                )
             foreign_context = SimpleNamespace(
                 **{
                     **vars(h.context),
@@ -692,15 +717,14 @@ def test_delivery_receipts_reject_invalid_or_foreign_targets_before_provider_rea
             monkeypatch.setattr(implementation, "_HANDLE_TTL_SECONDS", 0.0)
             expired_handle = h.plugin._mint_handle("event1")
             for stale in (foreign_handle, expired_handle):
-                result = await h.http.get(route, params={"handle": stale})
+                result = await h.http.get(f"/v1/plugins/team/chat/messages/{stale}/progress")
                 assert result.status_code == 409
                 assert result.json()["detail"]["error_code"] == "message_handle_stale"
                 assert "authorized CCCC chat history" in result.json()["detail"]["guidance"]
             for invalid_ref in (foreign_ref, "mistyped"):
                 result = await h.http.get(route, params={"event_ref": invalid_ref})
                 assert result.status_code == 422
-                assert result.json()["detail"]["error_code"] == "reference_scope_error"
-                assert "authorized CCCC chat history" in result.json()["detail"]["guidance"]
+                assert result.json()["detail"]["error_code"] == "unsupported_query"
             assert all(op != "chat.deliveries" for op, _ in h.service.m_calls)
 
     asyncio.run(exercise())
@@ -716,9 +740,8 @@ def test_send_and_reply_preserve_actor_and_native_references(
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
             sent = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": h.plugin.m_connection_token,
                     "operation_id": "send1",
                     "to": ["a2"],
                     "text": "Synthetic",
@@ -726,12 +749,15 @@ def test_send_and_reply_preserve_actor_and_native_references(
             )
             assert sent.status_code == 200
             result = sent.json()
-            assert result["stored"] is True and result["event"]["event_id"] == "outgoing"
+            assert result["status"] == "stored" and set(result) == {
+                "status",
+                "handle",
+                "operation_id",
+            }
             replied = await h.http.post(
-                "/v1/plugins/team/chat/reply",
+                f"/v1/plugins/team/chat/messages/{result['handle']}/replies",
                 json={
                     "operation_id": "reply1",
-                    "handle": result["event"]["handle"],
                     "text": "Reply",
                 },
             )
@@ -759,12 +785,12 @@ def test_message_trace_verifies_only_with_its_own_permission(
             old = await h.http.get(f"/v1/plugins/team/messages/{historical}/trace")
             assert old.json()["state"] == "historical_evidence_unavailable"
             reply = await h.http.post(
-                "/v1/plugins/team/chat/reply",
-                json={"handle": historical, "operation_id": "reply-op", "text": "Private note"},
+                f"/v1/plugins/team/chat/messages/{historical}/replies",
+                json={"operation_id": "reply-op", "text": "Private note"},
             )
             assert reply.status_code == 200
-            assert "signature" not in reply.json()["event"]
-            child = reply.json()["event"]["handle"]
+            assert set(reply.json()) == {"status", "handle", "operation_id"}
+            child = reply.json()["handle"]
             route = f"/v1/plugins/team/messages/{child}/trace"
             denied = await h.http.get(route, headers={"x-test-chat-only": "1"})
             assert denied.status_code == 403 and "signature" not in denied.text
@@ -779,7 +805,7 @@ def test_message_trace_verifies_only_with_its_own_permission(
             assert metadata["caller"]["basis"] == "open"
             assert metadata["operation"] == "reply" and metadata["operation_id"] == "reply-op"
             assert metadata["parent_event_id"] == "old-event"
-            assert metadata["event_id"] == reply.json()["event"]["id"]
+            assert metadata["event_id"] == h.plugin._handle_event_id(child)
             assert metadata["actor_generation"] == "gen1"
             assert metadata["content_sha256"] == sha256(b"Private note").hexdigest()
             key = evidence["verification_key"]
@@ -805,12 +831,11 @@ def test_failed_trace_finalization_reconciles_without_resending(
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
             payload = {
-                "connection_token": h.plugin.m_connection_token,
                 "operation_id": "send-recovery",
                 "to": ["a2"],
                 "text": "Synthetic trace recovery",
             }
-            route = "/v1/plugins/team/chat/send"
+            route = "/v1/plugins/team/chat/messages"
             trace_type = type(h.plugin._trace_store())
             with monkeypatch.context() as broken:
                 broken.setattr(
@@ -824,14 +849,16 @@ def test_failed_trace_finalization_reconciles_without_resending(
                 handle = h.plugin._mint_handle("outgoing")
                 pending = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
                 assert pending.json()["records"] == [{"state": "pending", "operation": "send"}]
-            recovered = await h.http.post(route, json=payload)
+            recovered = await h.http.get(
+                "/v1/plugins/team/chat/operations/" + payload["operation_id"]
+            )
             assert recovered.status_code == 200
-            assert recovered.json()["duplicate"] is True
+            assert recovered.json()["status"] == "stored"
             operations = [operation for operation, _ in h.service.m_calls]
             assert operations.count("chat.send") == 1
-            assert "chat.history" in operations
-            assert "chat.deliveries" in operations
-            handle = recovered.json()["event"]["handle"]
+            assert "binding" in operations
+            assert "chat.deliveries" not in operations
+            handle = recovered.json()["handle"]
             evidence = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
             assert [row["state"] for row in evidence.json()["records"]] == ["verified"]
 
@@ -886,9 +913,8 @@ def test_trace_signing_must_be_available_before_a_chat_operation(
             path.mkdir()
             path.chmod(0o755)
             result = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": h.plugin.m_connection_token,
                     "operation_id": "send-fails-closed",
                     "to": ["a2"],
                     "text": "Synthetic failure",
@@ -912,19 +938,20 @@ def test_trace_recovers_a_lost_provider_result_via_native_idempotency(
         async with harness(implementation, monkeypatch, tmp_path) as h:
             h.service.m_lose_chat_response = True
             payload = {
-                "connection_token": h.plugin.m_connection_token,
                 "operation_id": "send-reconcile",
                 "to": ["a2"],
                 "text": "Synthetic lost response recovery",
             }
-            route = "/v1/plugins/team/chat/send"
+            route = "/v1/plugins/team/chat/messages"
             failed = await h.http.post(route, json=payload)
             assert failed.status_code == 503 and len(h.service.m_chat_operations) == 1
             assert failed.json()["detail"]["dispatch_outcome"] == "unknown"
-            recovered = await h.http.post(route, json=payload)
-            assert recovered.status_code == 200 and recovered.json()["duplicate"] is True
+            recovered = await h.http.get(
+                "/v1/plugins/team/chat/operations/" + payload["operation_id"]
+            )
+            assert recovered.status_code == 200 and recovered.json()["status"] == "stored"
             assert len(h.service.m_chat_operations) == 1
-            handle = recovered.json()["event"]["handle"]
+            handle = recovered.json()["handle"]
             evidence = await h.http.get(f"/v1/plugins/team/messages/{handle}/trace")
             assert [row["state"] for row in evidence.json()["records"]] == ["verified"]
 
@@ -940,25 +967,18 @@ def test_stale_binding_and_foreign_reference_fail_before_provider(
         """Submit invalid operation targeting while observing provider mutations."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            stale = await h.http.post(
-                "/v1/plugins/team/chat/send",
-                json={
-                    "connection_token": "another",
-                    "operation_id": "send1",
-                    "to": ["a2"],
-                    "text": "Synthetic",
-                },
+            monkeypatch.setattr(h.plugin, "m_connection_token", None)
+            refused = await h.http.post(
+                "/v1/plugins/team/chat/messages",
+                json={"operation_id": "stale", "text": "never sent", "to": ["a2"]},
             )
+            assert refused.status_code == 409
             foreign = await h.http.post(
-                "/v1/plugins/team/chat/reply",
-                json={
-                    "operation_id": "reply1",
-                    "handle": "msg_other.foreign",
-                    "text": "Synthetic",
-                },
+                "/v1/plugins/team/chat/messages/msg_team.nonexistent/replies",
+                json={"operation_id": "foreign", "text": "never sent"},
             )
-            assert stale.status_code == 409 and foreign.status_code == 409
-            assert not any(op in {"chat.send", "chat.reply"} for op, _ in h.service.m_calls)
+            assert foreign.status_code == 409
+            assert all(kind not in {"chat.send", "chat.reply"} for kind, _ in h.service.m_calls)
 
     asyncio.run(exercise())
 
@@ -972,16 +992,18 @@ def test_expired_handle_requires_exact_history_selection(
         async with harness(implementation, monkeypatch, tmp_path) as h:
             monkeypatch.setattr(implementation, "_HANDLE_TTL_SECONDS", 0.0)
             expired = h.plugin._mint_handle("event1")
-            stale = await h.http.get(f"/v1/plugins/team/messages/{expired}")
+            stale = await h.http.get(f"/v1/plugins/team/chat/messages/{expired}")
             assert stale.status_code == 409
             assert stale.json()["detail"]["error_code"] == "message_handle_stale"
             assert not any(op == "chat.history" for op, _ in h.service.m_calls)
             monkeypatch.setattr(implementation, "_HANDLE_TTL_SECONDS", 60.0)
             h.service.m_history = {"messages": [event("event1")], "has_more": False}
-            selected = await h.http.get("/v1/plugins/team/chat/history?event_id=event1")
+            selected = await h.http.get("/v1/plugins/team/chat/history")
             refreshed = selected.json()["messages"][0]["handle"]
             assert selected.status_code == 200 and refreshed != expired
-            assert (await h.http.get(f"/v1/plugins/team/messages/{refreshed}")).status_code == 200
+            assert (
+                await h.http.get(f"/v1/plugins/team/chat/messages/{refreshed}")
+            ).status_code == 200
 
     asyncio.run(exercise())
 
@@ -1048,10 +1070,10 @@ def test_count_notice_leaves_original_chat_available(
             assert notice.presentation.model_dump() == {"unread_count": 2}
             h.context.events.dispatch.assert_awaited_once()
             inbox = (await h.http.get("/v1/plugins/team/chat/inbox")).json()
-            assert inbox["unread_count"] == 2
+            assert len(inbox["messages"]) == 2
             handle = inbox["messages"][0]["handle"]
-            detail = (await h.http.get(f"/v1/plugins/team/messages/{handle}")).json()
-            assert detail["text"] == "/compact" and "receipt" not in detail
+            detail = await h.http.get(f"/v1/plugins/team/chat/messages/{handle}/body")
+            assert detail.text == "/compact"
 
     asyncio.run(exercise())
 
@@ -1187,7 +1209,7 @@ def test_transport_switch_waits_for_active_handoff_and_fences_handles(
             assert [
                 args["transport"] for op, args in h.service.m_calls if op == "lease.acquire"
             ] == ["pull", "push"]
-            old = await h.http.get(f"/v1/plugins/team/messages/{old_handle}")
+            old = await h.http.get(f"/v1/plugins/team/chat/messages/{old_handle}")
             assert (
                 old.status_code == 409
                 and old.json()["detail"]["error_code"] == "message_handle_stale"
@@ -1248,10 +1270,13 @@ def test_history_pages_are_scoped_and_non_consuming(
         """Exercise history continuations through actual HTTP query validation."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            h.service.m_history = {"messages": [event("e2"), event("e1")], "has_more": True}
+            h.service.m_history = {
+                "messages": [event("e3"), event("e2"), event("e1")],
+                "has_more": False,
+            }
             first = await h.http.get("/v1/plugins/team/chat/history?limit=2")
             assert first.status_code == 200
-            cursor = first.json()["cursor"]
+            cursor = first.json()["next_cursor"]
             second = await h.http.get(
                 "/v1/plugins/team/chat/history", params={"limit": 2, "cursor": cursor}
             )
@@ -1259,9 +1284,9 @@ def test_history_pages_are_scoped_and_non_consuming(
             changed = await h.http.get(
                 "/v1/plugins/team/chat/history", params={"limit": 3, "cursor": cursor}
             )
-            assert changed.status_code == 422
+            assert changed.status_code == 409
             calls = [args for op, args in h.service.m_calls if op == "chat.history"]
-            assert calls[1]["before_event_id"] == "e1"
+            assert calls[2]["before_event_id"] == "e2"
             assert all(not op.startswith("mail.") for op, _ in h.service.m_calls)
             h.context.events.dispatch.assert_not_awaited()
 
@@ -1301,9 +1326,8 @@ def test_disconnect_retires_pending_send_with_uncertain_outcome(
             h.service.m_block_send = asyncio.Event()
             pending = asyncio.create_task(
                 h.http.post(
-                    "/v1/plugins/team/chat/send",
+                    "/v1/plugins/team/chat/messages",
                     json={
-                        "connection_token": h.plugin.m_connection_token,
                         "operation_id": "send1",
                         "to": ["a2"],
                         "text": "Synthetic",
@@ -1433,9 +1457,8 @@ def test_started_send_timeout_is_not_repeated(
                 "provider_unavailable", 503, True, outcome="unknown"
             )
             result = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": h.plugin.m_connection_token,
                     "operation_id": "send1",
                     "to": ["a2"],
                     "text": "Synthetic",
@@ -1475,14 +1498,10 @@ def test_rotation_preserves_reference_scope_and_retires_old_client(
                 "event_id": "before-rotation"
             }
             assert h.context.credentials.read.call_count == 2
-            route = "/v1/plugins/team/chat/deliveries"
-            stale = await h.http.get(route, params={"handle": old_handle})
+            stale = await h.http.get(f"/v1/plugins/team/chat/messages/{old_handle}/progress")
             assert stale.status_code == 409
             assert stale.json()["detail"]["error_code"] == "message_handle_stale"
             assert all(op != "chat.deliveries" for op, _ in h.service.m_calls)
-            valid = await h.http.get(route, params={"event_ref": old_ref})
-            assert valid.status_code == 200
-            assert valid.json()["event_id"] == "before-rotation"
 
     asyncio.run(exercise())
 
@@ -1502,9 +1521,9 @@ def test_history_byte_limit_and_invalid_anchor_are_explicit(
             h.service.m_history = {"messages": [large], "has_more": False}
             oversized = await h.http.get("/v1/plugins/team/chat/history?limit=1")
             assert oversized.status_code == 422
-            assert oversized.json()["detail"]["error_code"] == "history_response_too_large"
+            assert oversized.json()["detail"]["error_code"] == "history_event_unenumerable"
             cursor = h.plugin._references().encode(
-                "history", {"before_event_id": "gone", "limit": 1}
+                "message-page", {"position": "gone", "kind": "history", "bytes": 1024, "limit": 1}
             )
             h.service.m_failures["chat.history"] = implementation.ProviderError(
                 "event_not_found", 404, False
@@ -1533,9 +1552,8 @@ def test_malformed_mutation_result_preserves_uncertainty_and_operation_id(
                 h.plugin, "_call", AsyncMock(return_value={"stored": True, "event": {"data": {}}})
             )
             result = await h.http.post(
-                "/v1/plugins/team/chat/send",
+                "/v1/plugins/team/chat/messages",
                 json={
-                    "connection_token": h.plugin.m_connection_token,
                     "operation_id": "send1",
                     "to": ["a2"],
                     "text": "Synthetic",
@@ -1619,7 +1637,7 @@ def test_real_host_keeps_core_health_and_protects_receipts(
         (project / ".git").mkdir(parents=True)
         gateway = tmp_path / "gateway"
         gateway.mkdir(mode=0o700)
-        package = importlib.import_module("houmao_cccc")
+        package = importlib.import_module("houmao_cccc.definition")
         loaded = LoadedPluginDefinition(
             definition=package.definition, distribution="houmao-cccc", distribution_version="0.1.0"
         )
@@ -1694,25 +1712,23 @@ def test_real_host_keeps_core_health_and_protects_receipts(
                     assert (await http.get("/v1/plugins/team/binding")).status_code == 503
                 if condition == "connected":
                     service.m_history = {"messages": [event("event1")], "has_more": False}
-                    history = await http.get("/v1/plugins/team/chat/history?event_id=event1")
+                    history = await http.get("/v1/plugins/team/chat/history")
                     handle = history.json()["messages"][0]["handle"]
-                    route = "/v1/plugins/team/chat/deliveries"
+                    route = f"/v1/plugins/team/chat/messages/{handle}/progress"
                     allow_receipts = False
-                    denied = await http.get(route, params={"handle": handle})
+                    denied = await http.get(route)
                     assert denied.status_code == 403
                     trace_route = f"/v1/plugins/team/messages/{handle}/trace"
                     assert (await http.get(trace_route)).status_code == 403
                     assert all(op != "chat.deliveries" for op, _ in service.m_calls)
                     allow_receipts = True
-                    receipt = await http.get(route, params={"handle": handle})
-                    assert receipt.status_code == 200 and receipt.json()["event_id"] == "event1"
+                    receipt = await http.get(route)
+                    assert receipt.status_code == 200 and receipt.json()["handle"] == handle
                     assert (await http.get("/v1/plugins/team/chat/inbox")).status_code == 200
                     assert (await http.get(trace_route)).json()["state"] == (
                         "historical_evidence_unavailable"
                     )
-                    denied_ack = await http.post(
-                        "/v1/plugins/team/chat/ack", json={"handle": handle}
-                    )
+                    denied_ack = await http.put(f"/v1/plugins/team/chat/messages/{handle}/read")
                     assert denied_ack.status_code == 403
                     assert all(op != "chat.inbox.ack" for op, _ in service.m_calls)
                 assert "synthetic-grant" not in status.text
@@ -1726,5 +1742,187 @@ def test_real_host_keeps_core_health_and_protects_receipts(
             assert stopped.connection == "disconnected"
             assert stopped.error_code is None
             assert stopped.workers == []
+
+    asyncio.run(exercise())
+
+
+def test_write_fence_precedes_provider_and_reconcile_never_replays(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Inspect unknown and forbidden operations, then release one original native mutation."""
+
+    async def exercise() -> None:
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            h.service.m_block_send = asyncio.Event()
+            message = {"operation_id": "pending-write", "text": "exact text", "to": ["a2"]}
+            root = "/v1/plugins/team/chat"
+            task = asyncio.create_task(h.http.post(root + "/messages", json=message))
+            await asyncio.wait_for(h.service.m_send_started.wait(), 2)
+            try:
+                again = await h.http.post(root + "/messages", json=message)
+                assert (
+                    again.status_code == 409
+                    and again.json()["detail"]["dispatch_outcome"] == "unknown"
+                )
+                conflict = await h.http.post(
+                    root + "/messages", json={**message, "text": "different"}
+                )
+                assert (
+                    conflict.status_code == 409
+                    and conflict.json()["detail"]["error_code"] == "operation_conflict"
+                )
+                unknown = await h.http.get(root + "/operations/pending-write")
+                assert (
+                    unknown.json()["status"] == "unknown"
+                    and unknown.json()["coverage"] == "complete"
+                )
+                assert (
+                    len(h.service.m_stored_events) == 0
+                    and sum(op == "chat.send" for op, _ in h.service.m_calls) == 1
+                )
+                h.service.m_binding["actor_generation"] = "replacement"
+                assert (await h.http.get(root + "/operations/pending-write")).status_code == 409
+                h.service.m_binding["actor_generation"] = "gen1"
+                from houmao.gateway.plugins import PluginCaller
+
+                foreign = PluginCaller(
+                    "credential", "direct", "other", "credential", "enrollment", None
+                )
+                with monkeypatch.context() as restricted:
+                    restricted.setattr(
+                        implementation, "plugin_request_caller", lambda *args, **kwargs: foreign
+                    )
+                    assert (await h.http.get(root + "/operations/pending-write")).status_code == 403
+                    assert (await h.http.post(root + "/messages", json=message)).status_code == 403
+            finally:
+                h.service.m_block_send.set()
+                first = await task
+            assert first.json()["status"] == "stored"
+            stored = await h.http.get(root + "/operations/pending-write")
+            assert stored.json()["status"] == "stored" and len(h.service.m_stored_events) == 1
+            second = await h.http.post(
+                root + "/messages", json={**message, "operation_id": "intentional-second"}
+            )
+            assert (
+                second.json()["handle"] != first.json()["handle"]
+                and len(h.service.m_stored_events) == 2
+            )
+
+    asyncio.run(exercise())
+
+
+def test_retired_routes_refuse_without_provider_calls(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Retire ordinary URLs before parsing private inputs or opening the provider."""
+
+    replacements = [
+        ("GET", "/members", "chat members"),
+        ("POST", "/chat/send", "chat send"),
+        ("POST", "/chat/reply", "chat reply"),
+        ("POST", "/chat/ack", "chat mark-read"),
+        ("POST", "/chat/processed", "chat mark-processed"),
+        ("GET", "/chat/deliveries", "chat progress"),
+        ("GET", "/messages/private-marker", "chat get-body"),
+        ("POST", "/mail/read", "cccc-mail consume"),
+    ]
+
+    async def exercise() -> None:
+        """Exercise the mounted FastAPI router with malformed and private request values."""
+        async with harness(implementation, monkeypatch, tmp_path, start=False) as h:
+            denied = AsyncMock(side_effect=AssertionError("retired route called provider"))
+            monkeypatch.setattr(h.plugin, "_call", denied)
+            for method, route, replacement in replacements:
+                result = await h.http.request(
+                    method,
+                    "/v1/plugins/team" + route + "?extra=private-marker",
+                    content=b"invalid private-marker",
+                    headers={"Content-Type": "application/json"},
+                )
+                assert result.status_code == 410 and "private-marker" not in result.text
+                detail = result.json()["detail"]
+                assert detail["dispatch_outcome"] == "not_sent"
+                assert detail["help_command"] == "houmao-mgr agents self " + replacement + " --help"
+            denied.assert_not_awaited()
+
+    asyncio.run(exercise())
+
+
+def test_preview_fill_saturation_and_history_fill_limit(implementation, monkeypatch, tmp_path):
+    """A busy fill refuses before provider I/O and sparse history returns a continuation."""
+
+    async def exercise() -> None:
+        """Hold all private fill slots and then page through 40 filtered deferred events."""
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            first = event("original")
+            first["data"]["text"] = "original"
+            items = [event("mail-" + str(i)) for i in range(40)]
+            for item in items:
+                item["data"]["message_mode"] = "mail"
+            h.service.m_history = {"messages": [*items, first], "has_more": False}
+            h.service.m_calls.clear()
+            listing = await h.http.get("/v1/plugins/team/chat/history?limit=1")
+            assert listing.status_code == 200
+            document = listing.json()
+            assert document["messages"] == [] and document["next_cursor"]
+            assert sum(op == "chat.history" for op, _ in h.service.m_calls) == 33
+            second = await h.http.get(
+                "/v1/plugins/team/chat/history",
+                params={"limit": 1, "cursor": document["next_cursor"]},
+            )
+            (row,) = second.json()["messages"]
+            assert row["preview"] == "original" and not second.json()["next_cursor"]
+            projection = h.plugin.m_inbox.m_projection
+            slots = projection.m_fills
+            for _ in range(4):
+                await slots.acquire()
+            try:
+                before = len(h.service.m_calls)
+                refused = await h.http.get("/v1/plugins/team/chat/messages/" + row["handle"])
+                assert refused.status_code == 503 and "preview_busy" in refused.text
+                assert all(op == "lease.renew" for op, _ in h.service.m_calls[before:])
+            finally:
+                for _ in range(4):
+                    slots.release()
+
+    asyncio.run(exercise())
+
+
+def test_progress_http_schema_excludes_nested_content(implementation, monkeypatch, tmp_path):
+    """Strip producer extras even inside an otherwise valid private per-recipient observation."""
+    marker = "private-after-character-50"
+
+    async def exercise() -> None:
+        """Inject unexpected content immediately before the HTTP projection boundary."""
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            sent = await h.http.post(
+                "/v1/plugins/team/chat/messages",
+                json={"operation_id": "sent1", "to": ["a2"], "text": "a" * 50 + marker},
+            )
+            assert sent.status_code == 200 and marker not in sent.text
+            handle = sent.json()["handle"]
+            path = "/v1/plugins/team/chat/messages/" + handle + "/progress"
+            plain = await h.http.get(path)
+            assert plain.status_code == 200
+            original = implementation.delivery_projection
+
+            async def contaminated(*args, **kwargs):
+                """Add undeclared content at multiple nesting levels of a progress response."""
+                result = await original(*args, **kwargs)
+                progress = result["progress"]
+                progress["counts"]["text"] = marker
+                progress["coverage"]["provider_response"] = {"text": marker}
+                for row in progress["recipients"]:
+                    row["native"]["text"] = marker
+                    row["inbox"]["unexpected"] = {"body": marker}
+                return result
+
+            monkeypatch.setattr(implementation, "delivery_projection", contaminated)
+            clean = await h.http.get(path)
+            assert (
+                clean.status_code == 200
+                and marker not in clean.text
+                and clean.json() == plain.json()
+            )
 
     asyncio.run(exercise())

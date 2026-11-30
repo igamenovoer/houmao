@@ -7,6 +7,7 @@ houmao-cccc wheels. Model credentials and native output remain in private runs.
 from __future__ import annotations
 
 import argparse
+from hashlib import md5
 import importlib.metadata
 import json
 import os
@@ -85,9 +86,9 @@ def _kimi_notice(run_path: Path, *, marker: str, event_id: str, handle: str) -> 
         and all(
             command in text
             for command in (
-                "chat inbox",
-                "chat details --handle HANDLE",
-                "chat reply --handle HANDLE",
+                "inbox",
+                "get-body HANDLE",
+                "reply HANDLE",
             )
         ),
         "The native count notice exposed message data or omitted its guide",
@@ -98,8 +99,8 @@ def _kimi_notice(run_path: Path, *, marker: str, event_id: str, handle: str) -> 
 def _exchange(
     mode: str,
     cli: Path,
-    gateways: list[str],
-    bindings: list[dict[str, Any]],
+    clients: list[Any],
+    native_history: Any,
     run_paths: list[Path],
     marker: str,
     timeout: float,
@@ -108,103 +109,47 @@ def _exchange(
     """Ask real agents to retrieve, acknowledge, and reply to an addressed message."""
 
     prefix = "/v1/plugins/cccc"
-    before: dict[str, Any] | None = None
-    if mode == "mail":
-        response = httpx.get(gateways[1] + prefix + "/mail/cursor", trust_env=False, timeout=20)
-        _require(response.status_code == 200, "Qualified Mail cursor is unavailable")
-        before = response.json()
-        authority = ["--binding-id", bindings[0]["binding_id"]]
-    else:
-        _require(
-            all(
-                httpx.get(url + prefix + "/capabilities", trust_env=False, timeout=20)
-                .json()
-                .get("chat_inbox")
-                is True
-                for url in gateways
-            ),
-            "Qualified managed chat inbox is unavailable",
-        )
-        authority = []
+    family = "cccc-mail" if mode == "mail" else "chat"
+    application = [str(cli), "--print-json", "agents", "self", family, "--instance", "cccc"]
+    before = (
+        clients[1].request_plugin_json("GET", prefix + "/mail/cursor") if mode == "mail" else None
+    )
     command = [
-        str(cli),
-        *(["--gateway-url", gateways[0]] if mode == "mail" else []),
-        mode,
+        *application,
         "send",
-        *authority,
-        "--operation-id",
-        marker,
         "--to",
         "receiver",
         "--text",
         f"Please reply with exactly this marker: {marker}.",
     ]
     if mode == "chat":
-        command.extend(["--mode", "request_reply"])
+        command.append("--request-reply")
     prompt_run(
         run_paths[0],
         prompt="Run this command using a shell tool, then finish your turn immediately. "
         "Do not poll or wait for the peer.\n" + shlex.join(command),
         timeout=timeout,
     )
-    read_operation = "read-" + marker
     if mode == "mail":
         assert before is not None
-        peek_response = httpx.get(
-            gateways[1] + prefix + "/mail/peek", params={"limit": 1}, trust_env=False, timeout=20
-        )
-        _require(peek_response.status_code == 200, "Deferred Mail inspection failed")
-        peek = peek_response.json()
+        peek = clients[1].request_plugin_json("GET", prefix + "/mail/peek?limit=1")
         _require(
-            peek.get("consumed") is False and len(peek.get("messages", [])) == 1,
-            "Mail did not remain pending before the explicit agent read",
-        )
-        _require(
-            peek["cursor"]["event_id"] == before["cursor"]["event_id"],
-            "Mail was consumed before the explicit real-agent read",
+            peek["consumed"] is False
+            and len(peek["messages"]) == 1
+            and peek["cursor_ref"] == before["cursor_ref"],
+            "Deferred inspection changed the original cursor",
         )
         _wait(
-            lambda: (
-                httpx.get(gateways[1] + "/v1/control/headless/state", trust_env=False, timeout=20)
-                .json()
-                .get("can_accept_prompt_now")
-                is True
-            ),
+            lambda: clients[1].status().active_execution != "running",
             timeout,
-            "Real recipient did not become ready for explicit Mail work",
+            "Real recipient did not become ready for Mail",
         )
-        read_command = [
-            str(cli),
-            "--gateway-url",
-            gateways[1],
-            "mail",
-            "read",
-            "--binding-id",
-            bindings[1]["binding_id"],
-            "--operation-id",
-            read_operation,
-            "--expected-cursor",
-            before["cursor_ref"],
-            "--limit",
-            "1",
-            "--max-bytes",
-            "262144",
-        ]
-        reply_prefix = [
-            str(cli),
-            "--gateway-url",
-            gateways[1],
-            "mail",
-            "reply",
-            "--binding-id",
-            bindings[1]["binding_id"],
-            "--operation-id",
-            "reply-" + marker,
-        ]
+        read_command = [*application, "consume", "--limit", "1", "--max-bytes", "262144"]
+        reply_prefix = [*application, "reply"]
         prompt_run(
             run_paths[1],
             prompt="Explicitly read your next deferred CCCC Mail batch by executing "
-            "the following CLI command with a shell tool. Inspect the complete result, then author "
+            "the following CLI command with a shell tool. Save its JSON in cccc-consume.json in your starting workspace, inspect the result, then author "
             "a Mail reply using the returned messages[0].event_ref and the reply command prefix "
             "below. Add --event-ref with that returned handle and --text containing exactly the "
             f"marker {marker}. Do not use chat reply or read another batch.\nREAD: "
@@ -217,15 +162,7 @@ def _exchange(
     def observed_reply() -> dict[str, Any] | None:
         """Read native history without manufacturing either real agent's event."""
 
-        response = httpx.get(
-            gateways[0] + prefix + "/chat/history",
-            params={"limit": 100},
-            trust_env=False,
-            timeout=20,
-        )
-        if response.status_code != 200:
-            return None
-        messages = response.json().get("messages", [])
+        messages = native_history()["messages"]
         sent = next(
             (
                 e
@@ -262,7 +199,9 @@ def _exchange(
         opened = json.loads((workdir / "cccc-detail.json").read_text())
         acknowledgment = json.loads((workdir / "cccc-ack.json").read_text())
         event_id = observed["sent"]["id"]
-        selected = next((row for row in inbox["messages"] if row.get("event_id") == event_id), {})
+        text = observed["sent"]["data"]["text"]
+        checksum = md5(text.encode(), usedforsecurity=False).hexdigest()
+        selected = next((row for row in inbox["messages"] if row.get("body_md5") == checksum), {})
         _require(
             selected.get("sender") == "sender"
             and selected.get("mode") == "request_reply"
@@ -270,23 +209,26 @@ def _exchange(
             and "text" not in selected
             and isinstance(selected.get("handle"), str)
             and selected.get("handle") == opened.get("handle")
-            and opened.get("event_id") == event_id
-            and opened.get("text") == observed["sent"]["data"]["text"]
-            and opened.get("complete") is True
+            and selected.get("preview") == text[:50]
+            and opened.get("body") == text
+            and opened.get("body_md5") == checksum
             and observed["reply"]["data"].get("message_mode") == "send",
             "Real-agent inbox and detail results do not identify the original event",
         )
         _require(
-            acknowledgment.get("event_id") == event_id
-            and acknowledgment.get("acknowledged") is True,
+            acknowledgment.get("handle") == selected["handle"]
+            and acknowledgment.get("status") == "read",
             "Real-agent acknowledgment did not target the exact message",
         )
-        receipts = httpx.get(
-            gateways[0] + prefix + "/chat/deliveries",
-            params={"event_ref": observed["sent"]["event_ref"]},
-            trust_env=False,
-            timeout=20,
-        ).json()
+        history = clients[0].request_plugin_json("GET", prefix + "/chat/history?limit=100")
+        own = next(
+            row["handle"]
+            for row in history["messages"]
+            if row["sender"] == "sender" and row["body_md5"] == checksum
+        )
+        receipts = clients[0].request_plugin_json(
+            "GET", prefix + "/chat/messages/" + own + "/progress"
+        )
         addressed = [r for r in receipts["deliveries"] if r.get("actor_id") == "receiver"]
         notice = next(
             (
@@ -319,11 +261,12 @@ def _exchange(
             )
     else:
         assert before is not None
-        receipt_response = httpx.get(
-            gateways[1] + prefix + "/mail/reads/" + read_operation, trust_env=False, timeout=20
-        )
-        _require(receipt_response.status_code == 200, "Real-agent read receipt is unavailable")
-        receipt = receipt_response.json().get("receipt", {})
+        read_operation = json.loads((run_paths[1] / "workdir/cccc-consume.json").read_text())[
+            "operation_id"
+        ]
+        receipt = clients[1].request_plugin_json("GET", prefix + "/mail/reads/" + read_operation)[
+            "receipt"
+        ]
         _require(
             receipt.get("outcome") == "consumed"
             and receipt.get("event_ids") == [observed["sent"]["id"]],
@@ -350,7 +293,7 @@ def _exchange(
 
 
 def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
-    """Launch real bodies, attach installed plugins, and verify an authored reply."""
+    """Launch real bodies with installed plugins, and verify an authored reply."""
 
     import houmao
     import houmao_cccc
@@ -368,11 +311,11 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, str(source / "scripts/agents/test-fixtures"))
     from fixturelib.auth import write_json
     from fixturelib.config import resolve_config
-    from fixturelib.launch import launch_run, prompt_run, run_environment, stop_run
-    from fixturelib.prepare import load_run, manager_root_call, prepare_run
+    from fixturelib.launch import launch_run, manager_gateway, prompt_run, stop_run
+    from fixturelib.prepare import load_run, prepare_run
 
-    cli = prefix / "bin/houmao-cccc"
-    _require(cli.is_file(), "Installed CCCC CLI is missing")
+    cli = prefix / "bin/houmao-mgr"
+    _require(cli.is_file(), "Installed manager is missing")
     config = resolve_config(
         case=arguments.case,
         client=arguments.client,
@@ -387,8 +330,8 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
         "list, read, and reply guide using your verified managed CLI. Save the actual CLI inbox "
         "output to cccc-inbox.json. Use the selected request_reply header's handle to open "
         "the message and save the actual detail output to cccc-detail.json. Acknowledge its "
-        "final-page receipt and save the actual acknowledgment output to cccc-ack.json. "
-        "Reply with the requested marker using the same handle and a fresh operation ID. "
+        "handle using mark-read and save its receipt to cccc-ack.json. "
+        "Reply with the requested marker using the same handle. "
         "All three output files belong in your starting workspace. Do not look for provider "
         "credentials or use CCCC administrator/MCP interfaces. "
         "A content-free CCCC Mail notice does not ask you to read Mail yet. Acknowledge "
@@ -397,8 +340,8 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
     )
     marker = "cccc-real-" + uuid.uuid4().hex
     run_paths: list[Path] = []
-    gateways: list[str] = []
-    bindings: list[dict[str, Any]] = []
+    clients: list[Any] = []
+    sender_grant: dict[str, Any] | None = None
     reports: list[dict[str, Any]] = []
     group_id: str | None = None
     report: dict[str, Any] = {
@@ -428,9 +371,7 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
                 )
                 run_path = Path(prepared["run_dir"])
                 run_paths.append(run_path)
-                launch_run(run_path)
-                run = load_run(run_path)
-                owner = run["identity"]["agent_id"]
+                owner = "cccc-smoke-" + uuid.uuid4().hex
                 _result(
                     provider.post(
                         f"/api/v1/groups/{group_id}/actors",
@@ -443,6 +384,8 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
                         json={"group_id": group_id, "actor_id": actor_id},
                     )
                 )
+                if actor_id == "sender":
+                    sender_grant = grant
                 credential = run_path / "cccc-actor.json"
                 write_json(
                     credential,
@@ -477,29 +420,21 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
                         },
                     },
                 )
-                scope = ["agents", "single", "--agent-id", owner, "gateway"]
-                env = run_environment(run)
-                manager_root_call([*scope, "detach"], env=env)
-                attached = manager_root_call(
-                    [*scope, "attach", "--background", "--plugins-config", str(selection)], env=env
-                )
-                run["identity"].update(
-                    gateway_host=attached["gateway_host"], gateway_port=attached["gateway_port"]
-                )
-                write_json(run_path / "run.json", run)
-                base = f"http://{attached['gateway_host']}:{attached['gateway_port']}"
-                gateways.append(base)
+                launch_run(run_path, agent_id=owner, plugins_config=selection)
+                run = load_run(run_path)
+                client = manager_gateway(run)
+                clients.append(client)
 
-                def connected() -> dict[str, Any] | None:
-                    """Inspect maintained plugin state without provider mutation."""
+                def connected() -> bool:
+                    """Wait for the launched receiver to acquire its current registration."""
+                    return (
+                        client.request_plugin_json("GET", "/v1/plugins/cccc/binding").get(
+                            "connection"
+                        )
+                        == "connected"
+                    )
 
-                    response = httpx.get(base + "/v1/plugins/cccc/binding", trust_env=False)
-                    if response.status_code != 200:
-                        return None
-                    binding = response.json()
-                    return binding if binding.get("connection") == "connected" else None
-
-                bindings.append(_wait(connected, 60, "Real-agent receiver did not connect"))
+                _wait(connected, 60, "Real-agent receiver did not connect")
                 reports.append(
                     {
                         "agent_id": owner,
@@ -508,12 +443,25 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
             _require(reports[0]["agent_id"] != reports[1]["agent_id"], "Owners must be distinct")
+            assert sender_grant is not None
+
+            def native_history() -> dict[str, Any]:
+                """Observe the original grant's native history and parent event IDs."""
+                assert sender_grant is not None
+                return _result(
+                    provider.post(
+                        "/api/v1/external-receiver/v2/rpc",
+                        headers={"Authorization": "Bearer " + sender_grant["token"]},
+                        json={"operation": "chat.history", "arguments": {"limit": 100}},
+                    )
+                )
+
             report.update(
                 _exchange(
                     arguments.mode,
                     cli,
-                    gateways,
-                    bindings,
+                    clients,
+                    native_history,
                     run_paths,
                     marker,
                     arguments.timeout,

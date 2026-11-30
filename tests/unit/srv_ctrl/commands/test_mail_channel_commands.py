@@ -36,7 +36,7 @@ from houmao.srv_ctrl.commands.agents.mail import mail_group
 from houmao.srv_ctrl.commands.main import cli
 
 
-def _mail_target(root: Path) -> managed_agents.ManagedAgentTarget:
+def _mail_target(root: Path, *, bare: bool = False) -> managed_agents.ManagedAgentTarget:
     """Persist an offline binding while keeping a deliberately stale controller copy."""
 
     binding = FilesystemMailboxResolvedConfig(
@@ -66,6 +66,7 @@ def _mail_target(root: Path) -> managed_agents.ManagedAgentTarget:
     path = root / "manifest.json"
     payload = build_session_manifest_payload(
         SessionManifestRequest(
+            gateway_mode="bare" if bare else "managed",
             launch_plan=plan,
             role_name="worker",
             brain_manifest_path=root / "brain.yaml",
@@ -118,7 +119,7 @@ def test_scoped_cli_preserves_explicit_channel_and_round_binding(
         [
             "agents",
             *scope,
-            "mail",
+            "email",
             "list",
             "--channel",
             "online",
@@ -135,7 +136,7 @@ def test_fresh_send_rejects_replaced_binding_before_backend_io(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    target = _mail_target(tmp_path)
+    target = _mail_target(tmp_path, bare=True)
     controller = target.controller
     assert controller is not None
     old_slot = controller.launch_plan.mailboxes.offline
@@ -179,7 +180,7 @@ def test_fresh_send_rejects_replaced_binding_before_backend_io(
 
 
 def test_empty_other_channel_never_falls_back_to_offline(tmp_path: Path) -> None:
-    target = _mail_target(tmp_path)
+    target = _mail_target(tmp_path, bare=True)
     with pytest.raises(click.ClickException, match="no configured online"):
         managed_agents._resolve_mail_expected_binding(target, "online", None)
 
@@ -329,7 +330,10 @@ def test_gateway_mail_write_prints_one_scoped_receipt(
             assert request.message_ref == "parent-ref"
         return response
 
-    gateway = SimpleNamespace(**{f"{operation}_mail": dispatch})
+    gateway = SimpleNamespace(
+        mail_status=lambda: SimpleNamespace(offline=SimpleNamespace(binding_id="registration-a")),
+        **{f"{operation}_mail": dispatch},
+    )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.mail.resolve_managed_agent_mail_target",
         lambda **kwargs: target,
@@ -348,7 +352,7 @@ def test_gateway_mail_write_prints_one_scoped_receipt(
             f"--print-{style}",
             "agents",
             *scope,
-            "mail",
+            "email",
             operation,
             "--channel",
             "offline",
@@ -450,7 +454,7 @@ def test_offline_mixed_recipient_batch_fails_before_staging_or_delivery(tmp_path
 def test_wrong_channel_reference_is_a_cli_error_before_backend_io(tmp_path: Path) -> None:
     from houmao.mailbox.scope import MailScope
 
-    target = _mail_target(tmp_path)
+    target = _mail_target(tmp_path, bare=True)
     foreign = MailScope("owner-a", "online", "account-a").encode("stalwart:shared-id")
     with pytest.raises(click.ClickException, match="another owner, channel, or binding"):
         managed_agents.mail_reply(
@@ -597,7 +601,7 @@ def test_cli_forwards_finite_metadata_page_and_exact_cursor(
             "single",
             "--agent-id",
             "owner-a",
-            "mail",
+            "email",
             "list",
             "--channel",
             "online",
@@ -628,7 +632,7 @@ def test_cli_rejects_list_body_flag_with_explicit_content_guidance(
             "single",
             "--agent-id",
             "owner-a",
-            "mail",
+            "email",
             "list",
             "--channel",
             "online",

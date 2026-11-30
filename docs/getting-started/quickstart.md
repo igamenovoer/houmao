@@ -151,7 +151,7 @@ houmao-mgr project agents launch \
 Prompt, inspect, and stop a running managed agent:
 
 ```bash
-houmao-mgr agents single --agent-name reviewer-1 prompt \
+houmao-mgr agents single --agent-name reviewer-1 control prompt \
   --prompt "Review the current working tree and list release-blocking risks."
 
 houmao-mgr agents single --agent-name reviewer-1 state
@@ -162,7 +162,7 @@ Use the gateway when you need explicit gateway lifecycle, queued requests, TUI s
 
 ```bash
 houmao-mgr agents single --agent-name reviewer-1 gateway status
-houmao-mgr agents single --agent-name reviewer-1 gateway prompt \
+houmao-mgr agents single --agent-name reviewer-1 control prompt \
   --prompt "Summarize your latest finding in one paragraph."
 ```
 

@@ -18,10 +18,15 @@ _BRIDGE = "houmao.agents.realm_controller.backends.headless_bridge"
 def _bridge_control_path(arguments: list[str]) -> Path | None:
     """Resolve a bridge's explicitly selected synthetic Codex home."""
 
-    if "respawn-pane" not in arguments or _BRIDGE not in arguments[-1]:
+    if "respawn-pane" not in arguments:
+        return None
+    respawn = arguments[arguments.index("respawn-pane") + 1 :]
+    if ";" in respawn:
+        respawn = respawn[: respawn.index(";")]
+    if not respawn or _BRIDGE not in respawn[-1]:
         return None
     try:
-        shell = shlex.split(arguments[-1])
+        shell = shlex.split(respawn[-1])
         if len(shell) != 3 or shell[:2] != ["bash", "-lc"]:
             return None
         tokens = shlex.split(shell[2])

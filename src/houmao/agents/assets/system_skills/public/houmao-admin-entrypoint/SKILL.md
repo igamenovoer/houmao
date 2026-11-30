@@ -50,7 +50,7 @@ Entrypoint route calls use `houmao-admin-entrypoint->agent-inspect()`; delegated
 | `specialist-mgr` | `houmao-shared-routines->houmao-agent-definition` | Forward compatibility requests for `specialists`, `profiles`, `create-agent-fast-forward` (`ready-profile`), `launch-agent`, or `stop-agent` to canonical `houmao-agent-definition`. |
 | `operator-messaging` | `houmao-shared-routines->houmao-operator-messaging` | Clarify in chat and dispatch attributed `request` tasks, direct `prompt` turns, or mailbox packets across managed agents. |
 | `agent-email-comms` | `houmao-shared-routines->houmao-agent-email-comms` | Resolve live bindings and inspect, send, post, reply, mark, move, or archive ordinary `offline` or Stalwart `online` mail. |
-| `adv-usage-pattern` | `houmao-shared-routines->houmao-adv-usage-pattern` | Compose self-notification, notifier mail-loop, pairwise edge-loop, relay-loop, or `houmao-cccc` push/pull coordination patterns. |
+| `adv-usage-pattern` | `houmao-shared-routines->houmao-adv-usage-pattern` | Compose self-notification, notifier mail-loop, pairwise edge-loop, relay-loop, or managed CCCC chat coordination. |
 | `utils-workspace-mgr` | `houmao-shared-routines->houmao-utils-workspace-mgr` | Plan, create, validate, or summarize multi-agent Git worktrees and `--executor` or DSH Web workdir layouts. |
 | `ext-graphing` | `houmao-shared-routines->houmao-ext-graphing` | Author, validate, repair, and render Plotly (`plotly2d` v3) or Vega-Lite (`v1`) graphics for AG-UI delivery. |
 | `mailbox-mgr` | `houmao-shared-routines->houmao-mailbox-mgr` | Administer offline filesystem or project mailbox roots, accounts, structural messages, exports, and late `mailbox offline` or Stalwart `mailbox online` bindings. |

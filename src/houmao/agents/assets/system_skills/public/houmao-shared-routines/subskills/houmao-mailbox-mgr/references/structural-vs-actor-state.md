@@ -27,7 +27,7 @@ Those commands inspect canonical mailbox metadata plus address-scoped structural
 
 ## Actor-Scoped Mailbox Participation
 
-Use `houmao-shared-routines->houmao-agent-email-comms` and the maintained `houmao-mgr agents self mail ...` or `houmao-mgr agents single ... mail ...` surfaces when the task is about:
+Use `houmao-shared-routines->houmao-agent-email-comms` and the maintained `houmao-mgr agents self email ...` or `houmao-mgr agents single ... email ...` surfaces when the task is about:
 
 - unread, read, answered, archived, and box state
 - replying, sending, or checking mail as one managed agent

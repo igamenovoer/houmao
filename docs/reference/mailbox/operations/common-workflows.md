@@ -7,8 +7,8 @@ This guide covers mail rounds after the agent and selected mailbox channel are c
 Select another agent by its stable ID, or use `agents self` from its owning session:
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail resolve-live
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail status
+pixi run houmao-mgr agents single --agent-id "$agent_id" email resolve-live
+pixi run houmao-mgr agents single --agent-id "$agent_id" email status
 ```
 
 Resolve-live reports both revisioned slots and an optional exact `gateway.base_url`. Choose `offline` or `online` explicitly and retain that channel's `binding_id` for the round. Canonical mail identity is an external identity preference; it never chooses a transport.
@@ -18,17 +18,17 @@ All lifecycle commands require `--channel`. Supplying `--expected-binding-id` pi
 ## Inspect Eligible Work
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail list \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email list \
   --channel offline --expected-binding-id "$binding_id" --box inbox --limit 10
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail peek \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email peek \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail read \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email read \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
 ```
 
 Obtain `message_ref` from a list result or a verified write receipt and keep it opaque. `peek` preserves read state. `read` marks the message read. Optional list filters include `--read-state`, `--answered-state`, `--archived/--not-archived`, and `--since`.
 
-For gateway access, use `GET /v1/mail/status` followed by `POST /v1/mail/{channel}/list|peek|read`. A list request body is:
+For gateway access, use `GET /v1/email/status` followed by `GET /v1/email/{channel}/messages|peek|read`. A list request body is:
 
 ```json
 {
@@ -46,29 +46,29 @@ List returns finite metadata pages. Retrieve bodies explicitly with `peek` or `r
 Register offline recipients in the same selected registry before delivery. Online recipients use the online provider's address space:
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail send \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email send \
   --channel offline --expected-binding-id "$binding_id" \
   --to orchestrator@houmao.localhost --subject "Review request" \
   --body-file body.md --attach notes.txt
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail reply \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email reply \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref" \
   --body-content "Review completed."
 ```
 
 Choose exactly one body source, `--body-file` or `--body-content`. Repeat `--to`, `--cc`, or `--attach` as needed. Replies preserve their original binding and ancestry. A successful reply marks the parent read and answered without archiving it.
 
-Local filesystem `mail post --channel offline` creates an operator-origin note. The reserved sender is `HOUMAO-operator@houmao.localhost`, and reply-enabled posts use `reply_policy=operator_mailbox` by default. `--reply-policy none` disables replies to that note. `post` requires authoritative execution; unsupported backends fail explicitly.
+Local filesystem `email post --channel offline` creates an operator-origin note. The reserved sender is `HOUMAO-operator@houmao.localhost`, and reply-enabled posts use `reply_policy=operator_mailbox` by default. `--reply-policy none` disables replies to that note. `post` requires authoritative execution; unsupported backends fail explicitly.
 
 Confirm each write from its first receipt. For `send` and `reply`, peek through the writing agent's original channel and binding. For a `post`, select the recipient used for the write. Set the reference and binding variables from the corresponding receipt.
 
 ```bash
-pixi run houmao-mgr --print-json agents single --agent-id "$agent_id" mail peek \
+pixi run houmao-mgr --print-json agents single --agent-id "$agent_id" email peek \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$written_ref"
-pixi run houmao-mgr --print-json agents single --agent-id "$recipient_id" mail peek \
+pixi run houmao-mgr --print-json agents single --agent-id "$recipient_id" email peek \
   --channel offline --expected-binding-id "$recipient_binding_id" --message-ref "$post_ref"
 ```
 
-For submission-only or uncertain results without a verified reference, inspect the original agent binding's sent box for a send or reply. For a post, inspect the selected target's inbox and archive as authorized. If the lookup is inconclusive, report the outcome as unresolved. [Mail Receipt Fields and Statuses](../../cli/agents-mail.md#confirm-and-inspect-a-mail-write)
+For uncertain results without a verified reference, inspect the original agent binding's sent box for a send or reply. For a post, inspect the selected target's inbox and archive as authorized. If the lookup is inconclusive, report the outcome as unresolved. [Mail Receipt Fields and Statuses](../../cli/agents-mail.md#confirm-and-inspect-a-mail-write)
 
 Remote offline attachment handling uploads bounded content into registry-owned storage. Recipients download authorized content; neither host needs the other's filesystem path. Trusted local path references remain local-only.
 
@@ -77,13 +77,13 @@ Remote offline attachment handling uploads bounded content into registry-owned s
 Archive successfully processed work after any required reply succeeds:
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail archive \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email archive \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
 ```
 
 Read and answered flags describe progress. They do not move a message out of the eligible inbox or substitute for archive completion. Periodic reminders for unchanged eligible work continue according to the selected notifier mode. `unread_only` additionally limits eligibility to unread mail; `any_inbox` keeps reminding about read inbox work.
 
-A verified result has `authoritative: true`. A local TUI fallback remains submission-only and must be checked through manager or backend state. Do not interpret an optional transcript preview as confirmed delivery.
+A verified result reports `authoritative: true` with its original binding, opaque reference, and delivery evidence.
 
 ## Configure Channel Reminders
 

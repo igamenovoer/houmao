@@ -16,7 +16,11 @@ from houmao.agents.managed_launch_force import (
     MANAGED_LAUNCH_FORCE_MODE_VALUES,
 )
 from houmao.agents.realm_controller.agent_identity import normalize_user_managed_agent_name
-from houmao.agents.realm_controller.errors import SessionManifestError
+from houmao.agents.realm_controller.errors import (
+    GATEWAY_AVAILABILITY_GUIDANCE,
+    SessionManifestError,
+    gateway_availability_code,
+)
 from houmao.cao.rest_client import CaoApiError
 from houmao.server.models import HoumaoManagedAgentIdentity
 from houmao.server.pair_client import (
@@ -354,6 +358,11 @@ def pair_request(
     try:
         return call(*args, **kwargs)
     except CaoApiError as exc:
+        code = gateway_availability_code(exc.status_code, exc.payload)
+        if code is not None:
+            raise click.ClickException(f"{code}: {GATEWAY_AVAILABILITY_GUIDANCE[code]}") from None
+        if exc.status_code == 502:
+            raise click.ClickException("The selected gateway proxy is unavailable.") from None
         raise click.ClickException(exc.detail) from exc
 
 

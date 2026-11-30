@@ -48,6 +48,8 @@ import uuid
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import http_exception_handler
+from houmao.gateway.plugins.commands import command_error
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -146,6 +148,17 @@ from houmao.agents.realm_controller.gateway_web_entry import (
     register_web_entry_routes,
     require_web_entry_origin,
 )
+from houmao.gateway.agent_commands import core_commands
+from houmao.gateway.capabilities import (
+    Capability,
+    CapabilityPage,
+    plugin_readiness,
+    Readiness,
+    capability_page,
+    command_capability,
+    visible_to,
+)
+from houmao.gateway.operations import CORE_OPERATIONS, mailbox_resource
 from houmao.gateway._dashboard import render_dashboard
 from houmao.ag_ui.authorization import supports_ag_ui_permission
 from houmao.gateway.access import (
@@ -257,6 +270,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayChatSessionSelectorV1,
     GatewayConnectivityState,
     GatewayControlInputRequestV1,
+    GatewayInterruptControlRequestV1,
     GatewayControlInputResultV1,
     GatewayCurrentInstanceV1,
     GatewayDiagnosticLoggingConfigV1,
@@ -742,10 +756,13 @@ def _optional_env_string(variable_name: str) -> str | None:
     return stripped or None
 
 
-def _render_mail_notifier_mailbox_api_summary(operations: Sequence[str]) -> str:
+def _render_mail_notifier_mailbox_api_summary(
+    channel: MailChannel, operations: Sequence[str]
+) -> str:
     """Return one compact mailbox endpoint summary for notifier prompts."""
 
-    return f"Mailbox API: `GET /v1/mail/status`; `POST /v1/mail/{'|'.join(operations)}`."
+    writes = "|".join(op for op in operations if op != "list")
+    return f"Mailbox API: `GET /v1/email/status`, `GET /v1/email/{channel}/messages`, `POST /v1/email/{channel}/{writes}`."
 
 
 def _render_notify_block_entry(*, sender_address: str, text: str) -> str:
@@ -2554,6 +2571,7 @@ class GatewayServiceRuntime:
         self.m_file_edit_thread: threading.Thread | None = None
         self.m_deployment: GatewayDeployment | None = None
         self.m_presence_id: str = uuid.uuid4().hex
+        self.m_capability_secret: bytes = os.urandom(32)
         self.m_public_attempts: list[float] = []
         self.m_public_admission_lock: threading.Lock = threading.Lock()
         self.m_tui_tracking_timings: GatewayTuiTrackingTimingConfigV1 = (
@@ -2675,6 +2693,8 @@ class GatewayServiceRuntime:
             if manifest_path is None:
                 raise GatewayAccessError(503, "policy_unavailable")
             access = gateway_access_for_manifest(manifest_path)
+            if access.gateway_mode == "bare":
+                raise GatewayError("Bare sessions cannot start a gateway.")
             deployment = load_gateway_deployment(manifest_path)
             selected = deployment or GatewayDeployment()
             if self.m_host != selected.bind_host or (
@@ -3113,7 +3133,7 @@ class GatewayServiceRuntime:
                 request=binding,
                 token=relay,
                 policy=policy,
-                permissions=lambda: operation.permissions(body),
+                permissions=lambda: operation.permissions(body, query=binding.query),
             )
         if operation.transport_public:
             policy.verify_public_request(
@@ -3135,9 +3155,9 @@ class GatewayServiceRuntime:
             return None
         permission = operation.permission
         return policy.admit(
-            (permission,)
+            (permission, *operation.additional_permissions)
             if permission is not None and operation.selector is None
-            else lambda: operation.permissions(body),
+            else lambda: operation.permissions(body, query=binding.query),
             issuer=issuer,
             request=binding,
             challenge_id=proof.get(CHALLENGE_HEADER),
@@ -3841,6 +3861,146 @@ class GatewayServiceRuntime:
                 # Connection loss cannot establish settlement or readiness.
                 continue
 
+    def capabilities(
+        self,
+        grant: GatewayGrant,
+        *,
+        limit: int,
+        cursor: str | None,
+        operation_id: str | None = None,
+        instance: str | None = None,
+    ) -> CapabilityPage:
+        """Filter static descriptions under the current grant without calling a plugin or dispatching."""
+
+        policy = self._require_access_policy()
+        self.fence_access(grant)
+        core = [
+            op
+            for op in core_commands()
+            if not instance
+            and (operation_id is None or op.operation_id == operation_id)
+            and op.method
+            and op.path
+        ]
+        selectors = {
+            CORE_OPERATIONS[op.method, op.path].selector for op in core if op.method and op.path
+        }
+        rows: list[Capability] = []
+        mail_resources = []
+        for channel in ("offline", "online"):
+            if not selectors.intersection({"email-list", "mail"}):
+                break
+            try:
+                mailbox = self._load_mailbox_config(channel=channel)
+                mail_resources.append(mailbox_resource(channel, mailbox.binding_id))
+            except (ValueError, OSError, GatewayError):
+                pass
+        file_resources = []
+        if "files-resolved" in selectors:
+            try:
+                file_resources = [
+                    "files:" + mount.storage.mount_id
+                    for mount in self._resolve_qualified_file_mounts()
+                ]
+            except (OSError, ValueError, GatewayError, GatewayAccessError):
+                pass
+        # Use the status already published by the gateway. Discovery must not poll
+        # a native body, run a worker, or take an admission reservation.
+        from houmao.agents.realm_controller.gateway_storage import load_gateway_status
+
+        try:
+            observed = load_gateway_status(self.m_paths.state_path)
+        except (OSError, ValueError, SessionManifestError, GatewayError):
+            observed = None
+        for op in core:
+            if (
+                instance
+                or (operation_id and op.operation_id != operation_id)
+                or not op.method
+                or not op.path
+            ):
+                continue
+            selected = CORE_OPERATIONS[op.method, op.path]
+            if selected.selector in {"email-list", "mail"}:
+                resources = mail_resources
+            elif selected.selector == "files-resolved":
+                resources = file_resources
+            elif selected.permission is not None:
+                resources = [selected.permission.resource]
+            else:
+                continue
+            if any(
+                visible_to(
+                    grant,
+                    [Permission(resource=r, action=action) for action in op.effects],
+                    policy.authorize,
+                )
+                for r in resources
+            ):
+                readiness: Readiness = "ready"
+                reason = None
+                if op.operation_id == "control.prompt":
+                    if observed is None:
+                        readiness, reason = "unknown", "status_unavailable"
+                    elif observed.active_execution == "running":
+                        readiness, reason = "busy", "native_execution_running"
+                if op.operation_id == "gateway.send-keys":
+                    if observed is None or observed.capabilities is None:
+                        readiness, reason = "unknown", "status_unavailable"
+                    elif "send_keys" not in observed.capabilities.operations:
+                        readiness, reason = "unsupported", "native_raw_input_unavailable"
+                rows.append(command_capability(op, readiness=readiness, reason=reason))
+        host = self.m_plugin_host
+        if host is not None:
+            for status in host.status():
+                if instance and instance != status.instance_id:
+                    continue
+                resource = host.instance_resource(status.instance_id)
+                if resource is None:
+                    continue
+                readiness, reason = plugin_readiness(status)
+                if (
+                    readiness == "unsupported"
+                    and operation_id in {None, "plugin.status"}
+                    and visible_to(
+                        grant,
+                        (Permission(resource=resource, action="plugin.status.read"),),
+                        policy.authorize,
+                    )
+                ):
+                    rows.append(
+                        Capability(
+                            operation_id="plugin.status",
+                            command="houmao-mgr agents self capabilities",
+                            method="GET",
+                            path=f"/v1/plugins/{status.instance_id}/_status",
+                            placement="gateway_runtime",
+                            return_class="metadata",
+                            readiness=readiness,
+                            reason=reason,
+                            instance=status.instance_id,
+                            binding_id=status.binding_id,
+                        )
+                    )
+                for op in host.m_managed_commands.get(status.instance_id, ()):
+                    if operation_id and op.operation_id != operation_id:
+                        continue
+                    if visible_to(
+                        grant,
+                        [Permission(resource=resource, action=act) for act in op.effects],
+                        policy.authorize,
+                    ):
+                        rows.append(command_capability(op, instance=status))
+        self.fence_access(grant)
+        return capability_page(
+            rows,
+            grant=grant,
+            secret=self.m_capability_secret,
+            limit=limit,
+            cursor=cursor,
+            filters=(operation_id, instance),
+        )
+
     def get_usage(self, *, after: str | None = None, limit: int = 100) -> UsagePage:
         """Read finalized accounting independently of the terminal-mutation lock."""
 
@@ -4534,6 +4694,14 @@ class GatewayServiceRuntime:
 
             accepted_at_utc = now_utc_iso()
             payload_json = request_payload.payload.model_dump(mode="json")
+            turn_id = None
+            if (
+                manifest is not None
+                and manifest.mode == "headless"
+                and request_payload.kind == "submit_prompt"
+            ):
+                turn_id = payload_json.get("turn_id") or request_id
+                payload_json["turn_id"] = turn_id
             owner_generation = manifest.registry_generation_id if manifest is not None else None
             admission_metadata = {
                 "owner_generation": owner_generation,
@@ -4588,12 +4756,49 @@ class GatewayServiceRuntime:
             status = self._refresh_status_snapshot(active_execution=self._active_execution_state())
             return GatewayAcceptedRequestV1(
                 request_id=request_id,
+                turn_id=turn_id,
                 request_kind=request_payload.kind,
                 state="accepted",
                 accepted_at_utc=accepted_at_utc,
                 queue_depth=status.queue_depth,
                 managed_agent_instance_epoch=self.m_current_epoch,
             )
+
+    def control_interrupt(
+        self, payload: GatewayInterruptControlRequestV1, *, authority: GatewayGrant
+    ) -> GatewayAcceptedRequestV1:
+        """Select native interruption or durable queue admission before dispatch."""
+
+        request = GatewayRequestCreateV1(
+            kind="interrupt", payload=GatewayRequestPayloadInterruptV1()
+        )
+        backend = self.m_attach_contract.backend
+        native = backend in MANAGED_WEB_BACKENDS or isinstance(
+            self.m_adapter,
+            (_LocalHeadlessGatewayAdapter, _ManagedServiceGatewayAdapter, _HermesTuiGatewayAdapter),
+        )
+        if payload.dispatch == "queued" and native:
+            raise HTTPException(422, detail="This backend supports immediate native interruption.")
+        if payload.dispatch == "queued" or native:
+            return self.create_request(
+                request, expected_generation=authority.target.incarnation, authority=authority
+            )
+        manifest = self._require_owner_control(
+            "interrupt", expected_generation=authority.target.incarnation
+        )
+        request_id = generate_gateway_request_id()
+        self.fence_access(authority, operation_id=request_id)
+        with self._owner_effect(manifest):
+            self.m_adapter.interrupt()
+        return GatewayAcceptedRequestV1(
+            request_id=request_id,
+            request_kind="interrupt",
+            state="completed",
+            accepted_at_utc=now_utc_iso(),
+            queue_depth=self.status().queue_depth,
+            managed_agent_instance_epoch=self.m_current_epoch,
+            native_admission="handed_off",
+        )
 
     def _create_owned_interrupt(
         self,
@@ -7269,6 +7474,9 @@ class GatewayServiceRuntime:
         return GatewayPromptControlResultV1(
             admission_policy=admission_policy,
             sent=claim is None,
+            turn_id=turn_id
+            if self.m_attach_contract.backend in MANAGED_HEADLESS_BACKENDS
+            else None,
             operation_id=turn_id if claim is not None else None,
             outcome="queued" if claim is not None else None,
             detail="Prompt reserved for native handoff."
@@ -8801,7 +9009,9 @@ class GatewayServiceRuntime:
             "{{NOTIFIER_MODE}}": mode,
             "{{MODE_GUIDANCE}}": mode_guidance,
             "{{GATEWAY_BASE_URL}}": base_url,
-            "{{MAILBOX_API_SUMMARY}}": _render_mail_notifier_mailbox_api_summary(operations),
+            "{{MAILBOX_API_SUMMARY}}": _render_mail_notifier_mailbox_api_summary(
+                channel, operations
+            ),
             "{{MAIL_COMPLETION_GUIDANCE}}": completion,
             "{{APPENDIX_BLOCK}}": _render_mail_notifier_appendix_block(appendix_text),
             "{{NOTIFY_BLOCKS_PREPEND}}": prepend_text,
@@ -8809,10 +9019,7 @@ class GatewayServiceRuntime:
         }
         for placeholder, replacement in replacements.items():
             rendered = rendered.replace(placeholder, replacement)
-        scope_context = f"Mail channel: {channel}. Expected binding ID: {mailbox.binding_id}. Gateway: {base_url}.\nEvery lifecycle JSON request must include expected_binding_id={mailbox.binding_id!r}.\n"
-        rendered = rendered.replace("/v1/mail/", f"/v1/mail/{channel}/").replace(
-            f"/v1/mail/{channel}/status", "/v1/mail/status"
-        )
+        scope_context = f"Mail channel: {channel}. Expected binding ID: {mailbox.binding_id}. Gateway: {base_url}.\nInclude expected_binding_id in the signed messages query or lifecycle JSON body.\n"
         return scope_context + rendered.rstrip(), block_entries
 
     def _enqueue_internal_prompt(
@@ -10276,14 +10483,13 @@ class GatewayServiceRuntime:
                     """,
                     (now_utc_iso(), "Immediate run caller disconnected before native dispatch."),
                 )
-            if self.m_attach_contract.backend in MANAGED_WEB_BACKENDS:
-                connection.execute(
-                    "UPDATE gateway_requests SET state='failed',finished_at_utc=?,error_detail=? WHERE state='accepted'",
-                    (
-                        now_utc_iso(),
-                        "Web gateway requests cannot be resumed from a delivery queue; input was not replayed.",
-                    ),
-                )
+            connection.execute(
+                "UPDATE gateway_requests SET state='failed',finished_at_utc=?,error_detail=? WHERE state='accepted'",
+                (
+                    now_utc_iso(),
+                    "The owning gateway stopped before dispatch. Input was not replayed.",
+                ),
+            )
             connection.execute(
                 """
                 UPDATE gateway_requests
@@ -11121,7 +11327,8 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             return
         method = request.scope["method"]
         if operation.path in {
-            "/v1/requests",
+            "/v1/work-requests",
+            "/v1/control/interrupt",
             "/v1/control/prompt",
             "/v1/control/send-keys",
             "/v1/admin/keys",
@@ -11229,7 +11436,8 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
                 )
             if is_terminal_entry_path(request.scope["path"]):
                 return JSONResponse(
-                    status_code=500, content={"detail": "Terminal entry is unavailable. Start again."}
+                    status_code=500,
+                    content={"detail": "Terminal entry is unavailable. Start again."},
                 )
             raise
         duration_ms = int((time.monotonic() - start_monotonic) * 1000)
@@ -11245,6 +11453,60 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
         )
         return response
 
+    @app.exception_handler(HTTPException)
+    async def _managed_http_error(request: Request, exc: HTTPException) -> Response:
+        """Project ordinary managed errors before any provider payload reaches the caller."""
+
+        host = getattr(runtime, "m_plugin_host", None)
+        op = host.managed_command(request) if host is not None else None
+        if op is None:
+            return await http_exception_handler(request, exc)
+        fields: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
+        code = fields.get("error_code")
+        allowed = {
+            "binding_conflict",
+            "invalid_message_handle",
+            "message_handle_stale",
+            "stale_connection_token",
+            "event_not_found",
+            "invalid_args",
+            "invalid_recipient",
+            "unknown_actor",
+            "actor_not_found",
+            "unsupported_recipient",
+            "concrete_recipients_required",
+            "permission_denied",
+            "operation_forbidden",
+            "operation_conflict",
+            "operation_pending",
+            "content_limit",
+            "preview_fill_incomplete",
+            "preview_busy",
+            "history_event_unenumerable",
+            "cursor_stale",
+            "cursor_conflict",
+            "receiver_unavailable",
+            "provider_unavailable",
+            "registration_changed",
+            "invalid_provider_response",
+            "operation_unknown",
+            "inbox_cursor_conflict",
+            "reference_scope_error",
+            "message_not_addressed",
+        }
+        result = command_error(
+            op,
+            code if isinstance(code, str) and code in allowed else "operation_unavailable",
+            operation_id=fields.get("operation_id")
+            if isinstance(fields.get("operation_id"), str)
+            else None,
+            unknown=fields.get("dispatch_outcome") == "unknown",
+            instance=request.url.path.split("/")[3],
+        )
+        if type(fields.get("minimum_bytes")) is int:
+            result["minimum_bytes"] = fields["minimum_bytes"]
+        return JSONResponse(status_code=exc.status_code, content={"error": result})
+
     @app.exception_handler(RequestValidationError)
     async def _diagnostic_validation_exception_handler(
         request: Request,
@@ -11253,7 +11515,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
         """Record request validation failures without raw request bodies."""
 
         path = _diagnostic_operation(request)
-        mail_list = request.method == "POST" and path == "/v1/mail/{channel}/list"
+        mail_list = request.method == "GET" and path == "/v1/email/{channel}/messages"
         validation_errors = _diagnostic_validation_errors(exc.errors(), mail_list=mail_list)
         runtime.emit_diagnostic(
             level="warning",
@@ -11272,6 +11534,29 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             ),
         )
         content: dict[str, object] = {"detail": validation_errors}
+        host = getattr(runtime, "m_plugin_host", None)
+        managed = host.managed_command(request) if host is not None else None
+        if managed is not None:
+            known = {"mode", "group", "connection_token", "token"} | {
+                p.wire_name or p.name for p in managed.parameters
+            }
+            for error in exc.errors():
+                location = error.get("loc", ())
+                if not location or location[-1] not in known:
+                    continue
+                parameter = str(location[-1])
+                code = (
+                    "unsupported_option"
+                    if error.get("type") == "extra_forbidden"
+                    else "invalid_parameter"
+                )
+                return JSONResponse(
+                    status_code=422,
+                    content={"error": command_error(managed, code, parameter=parameter)},
+                )
+            return JSONResponse(
+                status_code=422, content={"error": command_error(managed, "invalid_args")}
+            )
         if path.startswith("/v1/plugins/"):
             from houmao.gateway.plugins.recovery import recovery_fields
 
@@ -11416,7 +11701,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             payload.enabled,
         )
 
-    @app.post("/v1/messages", response_model=_PublicHandoff)
+    @app.post("/v1/public/notices", response_model=_PublicHandoff)
     def _public_message(payload: _PublicMessage) -> _PublicHandoff:
         """Confirm one public notification handoff."""
 
@@ -11427,6 +11712,24 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
         """Confirm one ordinary turn handoff for public content."""
 
         return runtime.dispatch_public_input(payload)
+
+    @app.get("/v1/capabilities", response_model=CapabilityPage)
+    def _capabilities(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: str | None = Query(default=None, min_length=1, max_length=128),
+        operation_id: str | None = Query(default=None, min_length=1, max_length=128),
+        instance: str | None = Query(default=None, min_length=1, max_length=64),
+    ) -> CapabilityPage:
+        """List commands permitted for this target, caller and gateway incarnation."""
+
+        return runtime.capabilities(
+            _verified_gateway_grant(request),
+            limit=limit,
+            cursor=cursor,
+            operation_id=operation_id,
+            instance=instance,
+        )
 
     @app.get("/v1/status", response_model=GatewayStatusV1)
     def _status() -> GatewayStatusV1:
@@ -11661,13 +11964,33 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             )
         return runtime.send_control_input(request_payload, expected_generation=None)
 
-    @app.post("/v1/control/prompt", response_model=GatewayPromptControlResultV1)
+    @app.post(
+        "/v1/control/prompt", response_model=GatewayPromptControlResultV1 | GatewayAcceptedRequestV1
+    )
     def _control_prompt(
         request_payload: GatewayPromptControlRequestV1,
         request: Request,
-    ) -> GatewayPromptControlResultV1:
+    ) -> GatewayPromptControlResultV1 | GatewayAcceptedRequestV1:
         """Deliver one readiness-gated prompt through the dedicated direct-control surface."""
 
+        if request_payload.dispatch == "queued":
+            if request_payload.admission_policy != "ready_only":
+                raise HTTPException(
+                    422, detail="Queued control accepts the ready_only admission policy."
+                )
+            if runtime.m_attach_contract.backend in MANAGED_WEB_BACKENDS:
+                raise HTTPException(422, detail="Web control supports immediate native admission.")
+            return _create_request(
+                GatewayRequestCreateV1(
+                    kind="submit_prompt",
+                    payload=GatewayRequestPayloadSubmitPromptV1(
+                        prompt=request_payload.prompt,
+                        chat_session=request_payload.chat_session,
+                        execution=request_payload.execution,
+                    ),
+                ),
+                request,
+            )
         grant = getattr(request.state, "gateway_grant", None)
         if isinstance(grant, GatewayGrant):
             return runtime.control_prompt(
@@ -11692,7 +12015,24 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
 
         return runtime.set_headless_next_prompt_session(request_payload)
 
-    @app.post("/v1/requests", response_model=GatewayAcceptedRequestV1)
+    @app.post("/v1/work-requests", response_model=GatewayAcceptedRequestV1)
+    def _submit_work(
+        payload: GatewayRequestPayloadSubmitWorkRequestV1, request: Request
+    ) -> GatewayAcceptedRequestV1:
+        """Submit quoted task text under the ingress caller's authority."""
+
+        return _create_request(
+            GatewayRequestCreateV1(kind="submit_work_request", payload=payload), request
+        )
+
+    @app.post("/v1/control/interrupt", response_model=GatewayAcceptedRequestV1)
+    def _interrupt_control(
+        payload: GatewayInterruptControlRequestV1, request: Request
+    ) -> GatewayAcceptedRequestV1:
+        """Interrupt the selected native work under its verified policy."""
+
+        return runtime.control_interrupt(payload, authority=_verified_gateway_grant(request))
+
     def _create_request(
         request_payload: GatewayRequestCreateV1, request: Request
     ) -> GatewayAcceptedRequestV1:
@@ -11836,7 +12176,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
 
         return runtime.control_online_binding("detach", request)
 
-    @app.get("/v1/mail/status", response_model=GatewayMailStatusV1)
+    @app.get("/v1/email/status", response_model=GatewayMailStatusV1)
     def _mail_status() -> GatewayMailStatusV1:
         """Serve shared mailbox availability for the attached session."""
 
@@ -11853,9 +12193,9 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
         await run_in_threadpool(runtime.fence_access, _verified_gateway_grant(request))
         return await run_in_threadpool(runtime.apply_mail_policy, payload, channel=channel)
 
-    @app.post("/v1/mail/{channel}/list", response_model=GatewayMailListResponseV1)
+    @app.get("/v1/email/{channel}/messages", response_model=GatewayMailListResponseV1)
     def _mail_list(
-        channel: MailChannel, request_payload: GatewayMailListRequestV1
+        channel: MailChannel, request_payload: Annotated[GatewayMailListRequestV1, Query()]
     ) -> GatewayMailListResponseV1:
         """Run one shared mailbox list request."""
 
@@ -11865,7 +12205,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.list_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/peek", response_model=GatewayMailMessageResponseV1)
+    @app.post("/v1/email/{channel}/peek", response_model=GatewayMailMessageResponseV1)
     def _mail_peek(
         channel: MailChannel, request_payload: GatewayMailMessageRequestV1
     ) -> GatewayMailMessageResponseV1:
@@ -11877,7 +12217,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.peek_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/read", response_model=GatewayMailMessageResponseV1)
+    @app.post("/v1/email/{channel}/read", response_model=GatewayMailMessageResponseV1)
     def _mail_read(
         channel: MailChannel, request_payload: GatewayMailMessageRequestV1
     ) -> GatewayMailMessageResponseV1:
@@ -11889,7 +12229,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.read_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/send", response_model=GatewayMailActionResponseV1)
+    @app.post("/v1/email/{channel}/send", response_model=GatewayMailActionResponseV1)
     def _mail_send(
         channel: MailChannel, request_payload: GatewayMailSendRequestV1, request: Request
     ) -> GatewayMailActionResponseV1:
@@ -11902,7 +12242,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.send_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/post", response_model=GatewayMailActionResponseV1)
+    @app.post("/v1/email/{channel}/post", response_model=GatewayMailActionResponseV1)
     def _mail_post(
         channel: MailChannel, request_payload: GatewayMailPostRequestV1, request: Request
     ) -> GatewayMailActionResponseV1:
@@ -11915,7 +12255,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.post_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/reply", response_model=GatewayMailActionResponseV1)
+    @app.post("/v1/email/{channel}/reply", response_model=GatewayMailActionResponseV1)
     def _mail_reply(
         channel: MailChannel, request_payload: GatewayMailReplyRequestV1, request: Request
     ) -> GatewayMailActionResponseV1:
@@ -11928,7 +12268,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.reply_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/mark", response_model=GatewayMailLifecycleResponseV1)
+    @app.post("/v1/email/{channel}/mark", response_model=GatewayMailLifecycleResponseV1)
     def _mail_mark(
         channel: MailChannel, request_payload: GatewayMailMarkRequestV1
     ) -> GatewayMailLifecycleResponseV1:
@@ -11940,7 +12280,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.mark_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/move", response_model=GatewayMailLifecycleResponseV1)
+    @app.post("/v1/email/{channel}/move", response_model=GatewayMailLifecycleResponseV1)
     def _mail_move(
         channel: MailChannel, request_payload: GatewayMailMoveRequestV1
     ) -> GatewayMailLifecycleResponseV1:
@@ -11952,7 +12292,7 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
             callback=lambda: runtime.move_mail(request_payload, channel=channel),
         )
 
-    @app.post("/v1/mail/{channel}/archive", response_model=GatewayMailLifecycleResponseV1)
+    @app.post("/v1/email/{channel}/archive", response_model=GatewayMailLifecycleResponseV1)
     def _mail_archive(
         channel: MailChannel,
         request_payload: GatewayMailArchiveRequestV1,

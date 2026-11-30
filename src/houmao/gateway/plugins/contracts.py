@@ -141,3 +141,6 @@ class PluginDefinition(Generic[ConfigT]):
     binding_identity: Callable[[ConfigT], str]
     create: Callable[[PluginContext, ConfigT], GatewayPlugin]
     sdk_version: int = PLUGIN_SDK_VERSION
+    verify_registration: (
+        Callable[[ConfigT, str, PluginCredentialReader], Awaitable[None]] | None
+    ) = None

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import json
 import os
 from pathlib import Path
@@ -73,13 +75,17 @@ def _launch_plan(
         ),
         metadata={"dsh": {"setup_path": str(setup_path), "model": "controlled"}},
     )
-    prepare_dsh_home(
+    prepared = prepare_dsh_home(
         home,
         DshEffectiveToolParams.from_file(setup_path),
         plan.env,
         plan.role_injection.prompt,
         skill_roots=(home / "skills",),
         native_profile=native_profile,
+    )
+    plan = replace(
+        plan,
+        metadata={"dsh": {**plan.metadata["dsh"], "permissions": prepared.metadata["permissions"]}},
     )
     manifest = root / "runtime" / "manifest.json"
     manifest.parent.mkdir()

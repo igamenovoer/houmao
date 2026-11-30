@@ -39,6 +39,11 @@ BackendKind = Literal[
     "houmao_server_rest",
 ]
 CaoParsingMode = Literal["cao_only", "shadow_only"]
+GatewayMode = Literal["managed", "bare"]
+GATEWAY_LIFECYCLE_GUIDANCE = (
+    "Gateway mode is permanent for a session. Launch with a gateway by default or "
+    "use --no-gateway for a bare session. To recover a dead gateway, relaunch the agent."
+)
 RoleInjectionMethod = Literal[
     "native_developer_instructions",
     "native_append_system_prompt",

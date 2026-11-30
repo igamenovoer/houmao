@@ -4,7 +4,7 @@
 
 1. Identify the explicit target and requested supported JSON operation. Select verified managed self or an explicitly owned local source.
 2. Verify target selection and trust using [Access Scope](../references/access-scope.md). Confirm the configured source signer and that the target owner enrolled the intended caller.
-3. Use `access request` with the exact method, route, and supported body. Report the returned evidence or the specific proof, policy, or target failure.
+3. Use `internals gateway call` with the exact method, route, and supported body. Report the returned evidence or the specific proof, policy, or target failure.
 
 If the request needs several supported operations, use the native planning tool and preserve the same verified target and caller scope throughout that sequence.
 
@@ -13,8 +13,8 @@ If the request needs several supported operations, use the native planning tool 
 From a verified managed source, use trusted coordinates supplied by the target deployment. Add `--ca-bundle "$TARGET_CA_BUNDLE"` when the deployment uses a private CA.
 
 ```bash
-houmao-mgr --print-json agents single --agent-id "$TARGET_AGENT_ID" access request \
-  --url "$TARGET_GATEWAY_URL" --context-id "$TARGET_CONTEXT_ID" \
+houmao-mgr --print-json internals gateway call --agent-id "$TARGET_AGENT_ID" \
+  --gateway-base-url "$TARGET_GATEWAY_URL" --context-id "$TARGET_CONTEXT_ID" \
   --generation "$TARGET_GENERATION" --presence "$TARGET_GATEWAY_PRESENCE" \
   GET /v1/status
 ```

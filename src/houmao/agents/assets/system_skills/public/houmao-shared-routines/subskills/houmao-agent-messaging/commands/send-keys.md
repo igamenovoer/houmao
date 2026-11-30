@@ -33,7 +33,7 @@ Common raw-input cases:
 
 ## Guardrails
 
-- DO NOT redirect raw control-input work to `agents single ... prompt` or `agents self prompt`.
+- DO NOT redirect raw control-input work to `agents single ... control prompt` or `agents self control prompt`.
 - DO NOT claim that scoped `agents ... gateway send-keys` appends an implicit trailing `Enter`.
 - DO NOT invent key names or edit the requested sequence unless the user explicitly asked for that transformation.
 - DO NOT use `send-keys` for mailbox work or transport-neutral interrupt.

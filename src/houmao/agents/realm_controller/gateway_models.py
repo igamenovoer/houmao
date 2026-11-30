@@ -1313,6 +1313,12 @@ class GatewayRequestPayloadInterruptV1(_StrictGatewayModel):
     pass
 
 
+class GatewayInterruptControlRequestV1(_StrictGatewayModel):
+    """Dispatch policy for a verbatim interrupt on the selected target."""
+
+    dispatch: Literal["immediate", "queued"] = "immediate"
+
+
 class GatewayControlInputRequestV1(_StrictGatewayModel):
     """`POST /v1/control/send-keys` request body."""
 
@@ -1350,6 +1356,7 @@ class GatewayPromptControlRequestV1(_StrictGatewayModel):
     """`POST /v1/control/prompt` request body."""
 
     schema_version: int = Field(default=GATEWAY_PROMPT_CONTROL_SCHEMA_VERSION)
+    dispatch: Literal["immediate", "queued"] = "immediate"
     prompt: str
     admission_policy: GatewayPromptAdmissionPolicy = "ready_only"
     chat_session: GatewayChatSessionSelectorV1 | None = None
@@ -1386,6 +1393,7 @@ class GatewayPromptControlResultV1(_StrictGatewayModel):
         default=None, exclude_if=lambda value: value is None
     )
     native_prompt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    turn_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _validate_handoff(self) -> "GatewayPromptControlResultV1":
@@ -1475,7 +1483,7 @@ class GatewayRequestCreateV1(_StrictGatewayModel):
 
 
 class GatewayAcceptedRequestV1(_StrictGatewayModel):
-    """Accepted queue record returned from `POST /v1/requests`."""
+    """Receipt for gateway admission, with a saved headless turn reference when available."""
 
     request_id: str
     request_kind: GatewayRequestKind
@@ -1487,6 +1495,7 @@ class GatewayAcceptedRequestV1(_StrictGatewayModel):
         default=None, exclude_if=lambda value: value is None
     )
     native_prompt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    turn_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("request_id", "accepted_at_utc")
     @classmethod

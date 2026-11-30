@@ -21,9 +21,9 @@ Use this action when the inspection task is about mailbox identity, unread postu
 1. Use the `houmao-mgr` launcher already chosen by the top-level skill.
 2. Recover the target selector from the current prompt first and recent chat context second when it was stated explicitly.
 3. If the target is still missing, ask the user in Markdown before proceeding.
-4. Use `agents single ... mail resolve-live` to read a named peer's address for the requested channel. Use `agents self mail resolve-live` for the caller's binding. Read `source: registry_projection` as published contact with unverified availability. Treat `gateway.base_url` as available only when verified gateway evidence is returned.
-5. Use `agents single ... mail status` or `agents self mail status` when the task is to inspect current mailbox posture for one managed agent.
-6. Use `agents single ... mail list` or `agents self mail list` when the task is to inspect current unread or recent message state without mutating it.
+4. Use `agents single ... email resolve-live` to read a named peer's address for the requested channel. Use `agents self email resolve-live` for the caller's binding. Read `source: registry_projection` as published contact with unverified availability. Treat `gateway.base_url` as available only when verified gateway evidence is returned.
+5. Use `agents single ... email status` or `agents self email status` when the task is to inspect current mailbox posture for one managed agent.
+6. Use `agents single ... email list` or `agents self email list` when the task is to inspect current unread or recent message state without mutating it.
 7. Use `agents single ... mailbox status` or `agents self mailbox status` only when the task is to inspect late filesystem mailbox-binding posture for one local managed agent.
 8. If the task turns into mailbox-root administration, mailbox registrations, or projected mailbox structure, hand it off to `houmao-shared-routines->houmao-mailbox-mgr` instead of duplicating that guidance here.
 
@@ -34,9 +34,9 @@ If the request does not map cleanly to this workflow, use the native planning to
 Use:
 
 ```text
-<chosen houmao-mgr launcher> agents single --agent-name <name> mail resolve-live
-<chosen houmao-mgr launcher> agents single --agent-name <name> mail status
-<chosen houmao-mgr launcher> agents single --agent-name <name> mail list --read-state unread
+<chosen houmao-mgr launcher> agents single --agent-name <name> email resolve-live
+<chosen houmao-mgr launcher> agents single --agent-name <name> email status
+<chosen houmao-mgr launcher> agents single --agent-name <name> email list --read-state unread
 <chosen houmao-mgr launcher> agents single --agent-name <name> mailbox status
 ```
 

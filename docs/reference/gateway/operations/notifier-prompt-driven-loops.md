@@ -39,10 +39,10 @@ Mail-driven loops normally use one of three surfaces, depending on who is acting
 | Surface | Typical caller | Use |
 | --- | --- | --- |
 | `$houmao-agent-entrypoint process-emails-via-gateway ...` | Agent that was woken by a notifier prompt | Verify self identity and process one notifier-driven mailbox round through the provided gateway base URL. |
-| `$houmao-agent-entrypoint agent-email-comms ...` | Managed agent doing ordinary mail work | List, read, send, reply, mark, move, or archive mail, including no-gateway fallback when supported. |
+| `$houmao-agent-entrypoint agent-email-comms ...` | Managed agent doing ordinary mail work | List, read, send, reply, mark, move, or archive mail, including the one-off adapter for explicitly bare agents. |
 | `$houmao-admin-entrypoint agent-email-comms ...` | Human operator acting through an assistant | Perform ordinary mail work against an explicit managed-agent or mailbox target. |
 | Scoped `houmao-mgr agents single/self ... mail ...` CLI | Human operator, scripts, or external orchestration | Resolve live mailbox posture, inspect mail, send/post/reply, and perform lifecycle updates. |
-| Gateway `/v1/mail/*` HTTP routes | Maintained Houmao skills and tools with a live gateway URL | Transport-neutral live mailbox operations for the attached session. |
+| Gateway `/v1/email/*` HTTP routes | Maintained Houmao skills and tools with a live gateway URL | Transport-neutral live mailbox operations for the attached session. |
 
 Generated loop skills should route platform mailbox mechanics through the eligible public Houmao entrypoint, which delegates to its shared sibling, instead of invoking parent-scoped children as bare skills or hand-coding mailbox mechanics. Generated docs may still explain the gateway API contract so maintainers can debug or implement loop-local harness checks around payloads, records, and prompt guidance.
 
@@ -52,16 +52,16 @@ A notified round must supply the exact gateway base URL, explicit `offline|onlin
 
 | Operation | HTTP route | Purpose |
 | --- | --- | --- |
-| Status | `GET /v1/mail/status` | Summarize both channels, stable owner/binding scope, canonical identity, and independent availability. |
-| List | `POST /v1/mail/{channel}/list` | List message metadata and optionally include body text. |
-| Peek | `POST /v1/mail/{channel}/peek` | Inspect one message without marking it read. |
-| Read | `POST /v1/mail/{channel}/read` | Inspect one message and mark it read. |
-| Send | `POST /v1/mail/{channel}/send` | Send a new message to one or more mailbox addresses. |
-| Post | `POST /v1/mail/{channel}/post` | Post an operator-origin note into the attached session's mailbox. |
-| Reply | `POST /v1/mail/{channel}/reply` | Reply to one existing message by opaque `message_ref`. |
-| Mark | `POST /v1/mail/{channel}/mark` | Mark selected messages read, answered, or archived. |
-| Move | `POST /v1/mail/{channel}/move` | Move selected messages to another box. |
-| Archive | `POST /v1/mail/{channel}/archive` | Archive selected processed messages. |
+| Status | `GET /v1/email/status` | Summarize both channels, stable owner/binding scope, canonical identity, and independent availability. |
+| List | `GET /v1/email/{channel}/messages` | List message metadata and optionally include body text. |
+| Peek | `POST /v1/email/{channel}/peek` | Inspect one message without marking it read. |
+| Read | `POST /v1/email/{channel}/read` | Inspect one message and mark it read. |
+| Send | `POST /v1/email/{channel}/send` | Send a new message to one or more mailbox addresses. |
+| Post | `POST /v1/email/{channel}/post` | Post an operator-origin note into the attached session's mailbox. |
+| Reply | `POST /v1/email/{channel}/reply` | Reply to one existing message by opaque `message_ref`. |
+| Mark | `POST /v1/email/{channel}/mark` | Mark selected messages read, answered, or archived. |
+| Move | `POST /v1/email/{channel}/move` | Move selected messages to another box. |
+| Archive | `POST /v1/email/{channel}/archive` | Archive selected processed messages. |
 | Notifier | `GET|PUT|DELETE /v1/mail-notifier/{channel}` | Inspect, configure, or disable notifier polling. |
 
 `message_ref` and `thread_ref` are opaque. Loop code and generated skills must not parse filesystem ids, JMAP ids, timestamps, or path fragments out of them. Store them only as stable references for reply, archive, audit, or recovery.
@@ -71,18 +71,9 @@ A notified round must supply the exact gateway base URL, explicit `offline|onlin
 List the current inbox through the gateway API:
 
 ```bash
-curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/list" \
-  -H 'content-type: application/json' \
-  -d '{
-    "schema_version": 3,
-    "expected_binding_id": "registration-demo",
-    "box": "inbox",
-    "read_state": "any",
-    "answered_state": "any",
-    "archived": false,
-    "limit": 50,
-    "cursor": null
-  }'
+curl -fsS --get "$GATEWAY_BASE_URL/v1/email/$MAIL_CHANNEL/messages" \
+  --data-urlencode "expected_binding_id=$EXPECTED_BINDING_ID" \
+  --data-urlencode "box=inbox" --data-urlencode "archived=false" --data-urlencode "limit=50"
 ```
 
 The response includes `message_count`, `open_count`, `unread_count`, and a `messages` array. Each message has fields such as `message_ref`, `thread_ref`, `subject`, `sender`, `to`, `cc`, `reply_to`, `read`, `answered`, `archived`, `box`, `body_preview`, optional `notify_block`, and metadata-only attachment indicators.
@@ -92,7 +83,7 @@ Counts apply to the returned page, not the whole inbox. Follow `next_cursor` onl
 Read one selected message and mark it read:
 
 ```bash
-curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/read" \
+curl -sS "$GATEWAY_BASE_URL/v1/email/$MAIL_CHANNEL/read" \
   -H 'content-type: application/json' \
   -d '{
     "schema_version": 3,
@@ -106,9 +97,9 @@ Use `peek` instead of `read` when a diagnostic pass should not change read state
 The operator-facing CLI equivalents are:
 
 ```bash
-pixi run houmao-mgr agents single --agent-name <agent> mail list --channel offline --expected-binding-id <binding-id> --not-archived
-pixi run houmao-mgr agents single --agent-name <agent> mail read --channel offline --expected-binding-id <binding-id> --message-ref '<message-ref>'
-pixi run houmao-mgr agents single --agent-name <agent> mail peek --channel offline --expected-binding-id <binding-id> --message-ref '<message-ref>'
+pixi run houmao-mgr agents single --agent-name <agent> email list --channel offline --expected-binding-id <binding-id> --not-archived
+pixi run houmao-mgr agents single --agent-name <agent> email read --channel offline --expected-binding-id <binding-id> --message-ref '<message-ref>'
+pixi run houmao-mgr agents single --agent-name <agent> email peek --channel offline --expected-binding-id <binding-id> --message-ref '<message-ref>'
 ```
 
 ### Reply And Archive
@@ -116,7 +107,7 @@ pixi run houmao-mgr agents single --agent-name <agent> mail peek --channel offli
 Reply to a message by `message_ref`:
 
 ```bash
-curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/reply" \
+curl -sS "$GATEWAY_BASE_URL/v1/email/$MAIL_CHANNEL/reply" \
   -H 'content-type: application/json' \
   -d '{
     "schema_version": 3,
@@ -130,7 +121,7 @@ curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/reply" \
 Archive only after required work and required replies succeed:
 
 ```bash
-curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/archive" \
+curl -sS "$GATEWAY_BASE_URL/v1/email/$MAIL_CHANNEL/archive" \
   -H 'content-type: application/json' \
   -d '{
     "schema_version": 3,
@@ -142,11 +133,11 @@ curl -sS "$GATEWAY_BASE_URL/v1/mail/$MAIL_CHANNEL/archive" \
 CLI equivalents:
 
 ```bash
-pixi run houmao-mgr agents single --agent-name <agent> mail reply --channel offline --expected-binding-id <binding-id> \
+pixi run houmao-mgr agents single --agent-name <agent> email reply --channel offline --expected-binding-id <binding-id> \
   --message-ref '<message-ref>' \
   --body-content 'Acknowledged. I will run the next bounded pass now.'
 
-pixi run houmao-mgr agents single --agent-name <agent> mail archive --channel offline --expected-binding-id <binding-id> \
+pixi run houmao-mgr agents single --agent-name <agent> email archive --channel offline --expected-binding-id <binding-id> \
   --message-ref '<message-ref>'
 ```
 
@@ -243,7 +234,7 @@ The rendered prompt includes:
 - a tool-specific skill usage block,
 - notifier mode guidance,
 - the live gateway base URL,
-- a compact `/v1/mail/*` API summary,
+- a compact `/v1/email/*` API summary,
 - optional runtime `appendix_text`,
 - optional sender-authored notification blocks in the append slot.
 
@@ -282,7 +273,7 @@ There are two authoring paths.
 The sender writes a Markdown fenced code block with info string `houmao-notify` inside `body_content`. The first non-empty fence is extracted into the canonical `notify_block` field when the message is composed. The fence remains in the body so the receiver can also see the same text after reading the mail.
 
 ```bash
-pixi run houmao-mgr agents single --agent-name sender mail send --channel offline \
+pixi run houmao-mgr agents single --agent-name sender email send --channel offline \
   --to receiver@houmao.localhost \
   --subject "Work result ready" \
   --body-content $'Result package is ready.\n\n```houmao-notify\nAfter reading this result, run the review-received event skill and then run reviewer-on-schedule-tick once.\n```'
@@ -304,7 +295,7 @@ The sender can pass the canonical `notify_block` field directly through CLI flag
 CLI:
 
 ```bash
-pixi run houmao-mgr agents single --agent-name receiver mail post --channel offline \
+pixi run houmao-mgr agents single --agent-name receiver email post --channel offline \
   --subject "Continue loop" \
   --body-content "Operator note for the current loop." \
   --notify-block "Process current loop mail, run the lead tick once, then stop." \
@@ -388,7 +379,7 @@ eligible inbox mail
   -> gateway prompt dispatch when the target session is prompt-ready
 ```
 
-The prompt is delivered as a normal gateway prompt request to the managed agent. It is not a mailbox message, and it is not a direct terminal keystroke. After the agent receives it, the agent should use the named skill or `/v1/mail/*` API to inspect mailbox state and handle mail.
+The prompt is delivered as a normal gateway prompt request to the managed agent. It is not a mailbox message, and it is not a direct terminal keystroke. After the agent receives it, the agent should use the named skill or `/v1/email/*` API to inspect mailbox state and handle mail.
 
 ## Why In-Chat Waiting Is Wrong
 

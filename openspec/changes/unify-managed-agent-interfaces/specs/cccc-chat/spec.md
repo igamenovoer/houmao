@@ -88,7 +88,7 @@ Managed sends and replies SHALL use one durable operation ID per logical mutatio
 
 #### Scenario: A Caller Reconciles Across a Gateway Restart
 
-- **WHEN** a write response is lost, the owning gateway restarts, and the caller runs `houmao-mgr agents self operations reconcile OP`
+- **WHEN** a write response is lost, the owner explicitly recovers the gateway after verifying the same native body and CCCC registration, and the original caller runs `houmao-mgr agents self operations reconcile OP`
 - **THEN** the gateway uses `GET /v1/plugins/{instance}/chat/operations/{operation_id}` to report a positively matched stored outcome and handle, or explicit unknown coverage
 - **AND** the read performs zero send, replay, or redelivery calls and does not expose another caller’s operation
 

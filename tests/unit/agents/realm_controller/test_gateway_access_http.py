@@ -133,7 +133,7 @@ def test_owner_database_excluded_from_mail_export(tmp_path: Path, name: str) -> 
     alias = tmp_path / "attachment.txt"
     alias.symlink_to(runtime._current_access().private_root / name)
     reply = client.post(
-        "/v1/mail/online/send",
+        "/v1/email/online/send",
         json={
             "expected_binding_id": "fixture-binding",
             "to": ["someone@example.test"],
@@ -193,14 +193,14 @@ def test_route_admission_and_live_enrollment(
     assert client.get("/openapi.json").status_code == 404
     assert client.get("/v1/endpoint").json()["admin_mode"] == "open"
     assert client.get("/v1/endpoint").json()["proof_protocol"] == "sshsig-v2"
-    assert client.post("/v1/mail/offline/send", content=b"{malformed").status_code == 422
+    assert client.post("/v1/email/offline/send", content=b"{malformed").status_code == 422
     for path in ("/v1/status", "/v1/memory", "/v1/usage"):
         assert client.get(path).status_code == 200
         assert client.get(path, headers={CHALLENGE_HEADER: "invalid"}).status_code == 401
     status.assert_called_once()
     memory.assert_called_once()
     usage.assert_called_once()
-    assert client.post("/v1/requests", content=b"{malformed").status_code == 422
+    assert client.post("/v1/control/prompt", content=b"{malformed").status_code == 422
 
     first, signer = fixture_admin_key(tmp_path, "one")
     second, second_signer = fixture_admin_key(tmp_path, "two")
@@ -212,8 +212,10 @@ def test_route_admission_and_live_enrollment(
     assert unauthenticated.status_code == 401
     assert unauthenticated.json()["detail"]["purposes"] == ["caller"]
     assert "/v1/auth/challenge" in unauthenticated.headers["WWW-Authenticate"]
-    assert client.post("/v1/requests", content=b"{malformed").status_code == 422
-    assert client.post("/v1/requests", content=b"{malformed", auth=self_auth).status_code == 422
+    assert client.post("/v1/control/prompt", content=b"{malformed").status_code == 422
+    assert (
+        client.post("/v1/control/prompt", content=b"{malformed", auth=self_auth).status_code == 422
+    )
     assert client.get("/v1/ag-ui/capabilities").status_code == 401
     assert client.post("/v1/ag-ui/events", content=b"{bad", auth=self_auth).status_code == 422
     call.assert_not_called()
@@ -222,7 +224,9 @@ def test_route_admission_and_live_enrollment(
         assert client.get(path).status_code == (200 if path == "/v1/status" else 401)
         assert client.get(path, auth=self_auth).status_code == 200
         assert client.get(path, auth=admin_auth).status_code == 200
-    assert client.post("/v1/requests", content=b"{malformed", auth=admin_auth).status_code == 422
+    assert (
+        client.post("/v1/control/prompt", content=b"{malformed", auth=admin_auth).status_code == 422
+    )
     assert (
         client.post(
             "/v1/admin/keys", json=second.model_dump(mode="json"), auth=admin_auth
@@ -234,7 +238,7 @@ def test_route_admission_and_live_enrollment(
     assert client.delete(f"/v1/admin/keys/{second.key_id}", auth=second_auth).status_code == 204
     assert client.get("/v1/endpoint").json()["admin_mode"] == "open"
     assert client.get("/v1/endpoint").json()["proof_protocol"] == "sshsig-v2"
-    assert client.post("/v1/requests", content=b"{malformed").status_code == 422
+    assert client.post("/v1/control/prompt", content=b"{malformed").status_code == 422
     assert client.get("/v1/status").status_code == 200
 
 
@@ -244,22 +248,27 @@ def test_mail_list_refuses_invalid_proof_before_validation(tmp_path: Path, chann
 
     runtime = _runtime(tmp_path)
     client = TestClient(create_app(runtime=runtime), base_url=runtime.owner_connect_url)
-    path = f"/v1/mail/{channel}/list"
-    payload = {"expected_binding_id": "test-binding", "unread_only": True}
+    path = f"/v1/email/{channel}/messages"
+    fields = {"expected_binding_id": "test-binding", "unread_only": "true"}
 
-    refused = client.post(path, json=payload, headers={SIGNATURE_HEADER: "invalid-proof"})
+    refused = client.get(path, params=fields, headers={SIGNATURE_HEADER: "invalid-proof"})
     assert refused.status_code == 401
     assert refused.json()["detail"]["error_code"] == "invalid_proof"
     assert "WWW-Authenticate" in refused.headers
     assert "hint" not in refused.json()
 
-    admitted = client.post(path, json=payload)
+    admitted = client.get(path, params=fields)
     assert admitted.status_code == 422
     assert admitted.json()["hint"]["example"] == {"read_state": "unread"}
+    assert "read_state=unread" in admitted.json()["error"]["message"]
+    body = client.request("GET", path, json=fields)
+    assert body.status_code == 422 and body.json()["detail"][0]["loc"] == ["body"]
+    duplicate = client.get(path + "?expected_binding_id=a&expected_binding_id=b")
+    assert duplicate.status_code == 422
 
     admin, signer = fixture_admin_key(tmp_path, "mail-list-admin")
     enroll_fixture_admin(client, admin, signer)
-    missing = client.post(path, json=payload)
+    missing = client.get(path, params=fields)
     assert missing.status_code == 401
     assert "WWW-Authenticate" in missing.headers
     assert "hint" not in missing.json()
@@ -349,7 +358,7 @@ def test_owner_file_mail_forms_follow_current_access_policy(
         "body_content": "test",
         "attachments": [{"path": "/private/fixture-path"}],
     }
-    path = f"/v1/mail/{channel}/send"
+    path = f"/v1/email/{channel}/send"
     response = client.post(path, json=body)
     assert response.status_code == 200, response.text
     assert response.json()["principal_id"] == "mail-owner"
@@ -451,11 +460,9 @@ def test_queued_prompt_requires_current_scoped_permission_at_handoff(
             action="test.prompt.enroll",
         )
         auth = FixtureProofAuth(peer_signer)
-        prompt = {"kind": "submit_prompt", "payload": {"prompt": "Exercise an authorized queue."}}
+        prompt = {"dispatch": "queued", "prompt": "Exercise an authorized queue."}
         assert (
-            client.post(
-                "/v1/requests", json={"kind": "interrupt", "payload": {}}, auth=auth
-            ).status_code
+            client.post("/v1/control/interrupt", json={"dispatch": "queued"}, auth=auth).status_code
             == 403
         )
         assert (
@@ -466,7 +473,7 @@ def test_queued_prompt_requires_current_scoped_permission_at_handoff(
             ).status_code
             == 403
         )
-        response = client.post("/v1/requests", json=prompt, auth=auth)
+        response = client.post("/v1/control/prompt", json=prompt, auth=auth)
         assert response.status_code == 200, response.text
         request_id = response.json()["request_id"]
         store.update(
@@ -518,8 +525,8 @@ def test_wildcard_attached_policy_and_policy_failure(
     assert client.get("/v1/status").status_code == 503
     assert (
         client.post(
-            "/v1/requests",
-            json={"kind": "submit_work_request", "payload": {"text": "Review the build."}},
+            "/v1/work-requests",
+            json={"text": "Review the build."},
         ).status_code
         == 503
     )
@@ -623,7 +630,7 @@ def test_public_input_is_literal_bounded_and_handoff_only(
             ).status_code
             == 422
         )
-        assert client.post("/v1/messages", content=b"x" * 65537).status_code == 413
+        assert client.post("/v1/public/notices", content=b"x" * 65537).status_code == 413
 
         adapter.finish.set()
         _wait_until(lambda: runtime.m_direct_prompt_thread is None)
@@ -636,7 +643,7 @@ def test_public_input_is_literal_bounded_and_handoff_only(
         challenge_request = GatewayChallengeRequest(
             purpose="caller",
             key_id=runtime._access_self().key_id,
-            request=GatewayRequestBinding.from_request("POST", "/v1/messages", "", raw),
+            request=GatewayRequestBinding.from_request("POST", "/v1/public/notices", "", raw),
         )
         challenge = GatewayChallenge.model_validate_json(
             client.post(
@@ -647,7 +654,7 @@ def test_public_input_is_literal_bounded_and_handoff_only(
         assert access is not None
         signer = access.store.load_self_signer(access.target.incarnation)
         response = client.post(
-            "/v1/messages",
+            "/v1/public/notices",
             content=raw,
             headers={
                 "Content-Type": "application/json",
@@ -678,12 +685,12 @@ def test_public_budget_applies_before_parsing_and_independent_of_enrollment(
     runtime = _runtime(tmp_path)
     app = create_app(runtime=runtime)
     client = TestClient(app, base_url=runtime.owner_connect_url)
-    assert client.post("/v1/messages", content=b"{bad").status_code == 404
+    assert client.post("/v1/public/notices", content=b"{bad").status_code == 404
     runtime.m_deployment = GatewayDeployment(public_input_enabled=True)
     monkeypatch.setattr(gateway_service, "_PUBLIC_INPUT_ATTEMPTS_PER_WINDOW", 1)
     key, signer = fixture_admin_key(tmp_path, "enrolled")
     enroll_fixture_admin(client, key, signer)
-    assert client.post("/v1/messages", content=b"{bad").status_code == 422
+    assert client.post("/v1/public/notices", content=b"{bad").status_code == 422
     assert client.post("/v1/public/prompt", content=b"{bad").status_code == 429
     assert client.get("/health").status_code == 200
 
@@ -704,7 +711,7 @@ def test_public_unconfirmed_handoff_retains_no_retry(
     try:
         client = TestClient(create_app(runtime=runtime), base_url=runtime.owner_connect_url)
         response = client.post(
-            "/v1/messages", json={"source_event_id": "uncertain", "text": "notice"}
+            "/v1/public/notices", json={"source_event_id": "uncertain", "text": "notice"}
         )
         assert response.status_code == 503
         assert response.json() == {

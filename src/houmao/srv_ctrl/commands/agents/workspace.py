@@ -7,21 +7,11 @@ from typing import Literal, cast
 
 import click
 
-from houmao.agents.agent_workspace import (
-    AgentMemoryPaths,
-    delete_memory_page,
-    list_memory_pages,
-    read_memo,
-    read_memory_page,
-    resolve_memory_page_path,
-    write_memo,
-    write_memory_page,
-)
+from houmao.agents.realm_controller.gateway_client import GatewayClient
 from houmao.agents.realm_controller.gateway_models import (
     GatewayMemoryActionResponseV1,
     GatewayMemoryMemoResponseV1,
     GatewayMemoryMemoWriteRequestV1,
-    GatewayMemoryPageEntryV1,
     GatewayMemoryPagePathRequestV1,
     GatewayMemoryPagePathResolutionV1,
     GatewayMemoryPageResponseV1,
@@ -30,13 +20,12 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayMemoryPageWriteRequestV1,
     GatewayMemorySummaryV1,
 )
-from houmao.agents.realm_controller.runtime import _memory_from_manifest_payload
 
 from ..common import managed_agent_selector_options, pair_port_option, pair_request
 from ..managed_agents import (
     ManagedAgentTarget,
-    _read_running_agent_manifest,
-    _require_live_local_controller,
+    _running_agent_authority,
+    _require_live_gateway_client_for_controller,
     resolve_managed_agent_target,
 )
 from ..output import emit
@@ -260,12 +249,7 @@ def memory_summary(target: ManagedAgentTarget) -> GatewayMemorySummaryV1:
         assert target.client is not None
         return pair_request(target.client.get_managed_agent_gateway_memory, target.agent_ref)
 
-    paths = _local_memory_paths(target)
-    return GatewayMemorySummaryV1(
-        memory_root=str(paths.memory_root),
-        memo_file=str(paths.memo_file),
-        pages_dir=str(paths.pages_dir),
-    )
+    return _memory_client(target).memory()
 
 
 def memory_memo(target: ManagedAgentTarget) -> GatewayMemoryMemoResponseV1:
@@ -275,12 +259,7 @@ def memory_memo(target: ManagedAgentTarget) -> GatewayMemoryMemoResponseV1:
         assert target.client is not None
         return pair_request(target.client.get_managed_agent_gateway_memory_memo, target.agent_ref)
 
-    paths = _local_memory_paths(target)
-    try:
-        content = read_memo(paths)
-    except OSError as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryMemoResponseV1(memo_file=str(paths.memo_file), content=content)
+    return _memory_client(target).read_memory_memo()
 
 
 def memory_memo_write(
@@ -305,12 +284,9 @@ def memory_memo_write(
         )
         memo_file = response.memo_file
     else:
-        paths = _local_memory_paths(target)
-        try:
-            write_memo(paths, content, append=append)
-        except (OSError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        memo_file = str(paths.memo_file)
+        client = _memory_client(target)
+        write_memo = client.append_memory_memo if append else client.write_memory_memo
+        memo_file = write_memo(GatewayMemoryMemoWriteRequestV1(content=content)).memo_file
     return {
         "success": True,
         "action": "append_memo" if append else "write_memo",
@@ -334,25 +310,7 @@ def memory_pages_tree(
             request_model,
         )
 
-    paths = _local_memory_paths(target)
-    try:
-        entries = list_memory_pages(paths, relative_path=relative_path)
-    except (FileNotFoundError, OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryPageTreeResponseV1(
-        root=str(paths.pages_dir),
-        path=relative_path,
-        entries=[
-            GatewayMemoryPageEntryV1(
-                path=entry.path,
-                relative_link=entry.relative_link,
-                absolute_path=str(entry.absolute_path),
-                kind=entry.kind,
-                size_bytes=entry.size_bytes,
-            )
-            for entry in entries
-        ],
-    )
+    return _memory_client(target).list_memory_pages(request_model)
 
 
 def memory_page_resolve(
@@ -371,19 +329,7 @@ def memory_page_resolve(
             request_model,
         )
 
-    paths = _local_memory_paths(target)
-    try:
-        resolved = resolve_memory_page_path(paths, relative_path=relative_path)
-    except (OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryPagePathResolutionV1(
-        path=resolved.path,
-        relative_link=resolved.relative_link,
-        absolute_path=str(resolved.absolute_path),
-        exists=resolved.exists,
-        kind=resolved.kind,
-        size_bytes=resolved.size_bytes,
-    )
+    return _memory_client(target).resolve_memory_page_path(request_model)
 
 
 def memory_page_read(
@@ -402,18 +348,7 @@ def memory_page_read(
             request_model,
         )
 
-    paths = _local_memory_paths(target)
-    try:
-        resolved = resolve_memory_page_path(paths, relative_path=relative_path)
-        content = read_memory_page(paths, relative_path=relative_path)
-    except (FileNotFoundError, OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryPageResponseV1(
-        path=resolved.path,
-        relative_link=resolved.relative_link,
-        absolute_path=str(resolved.absolute_path),
-        content=content,
-    )
+    return _memory_client(target).read_memory_page(request_model)
 
 
 def memory_page_write(
@@ -440,24 +375,9 @@ def memory_page_write(
             request_model,
         )
 
-    paths = _local_memory_paths(target)
-    try:
-        write_memory_page(
-            paths,
-            relative_path=relative_path,
-            content=content,
-            append=append,
-        )
-        resolved = resolve_memory_page_path(paths, relative_path=relative_path)
-    except (OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryActionResponseV1(
-        action="append_page" if append else "write_page",
-        path=resolved.path,
-        relative_link=resolved.relative_link,
-        absolute_path=str(resolved.absolute_path),
-        detail=f"Memory page {'appended' if append else 'written'}: {relative_path}",
-    )
+    client = _memory_client(target)
+    write = client.append_memory_page if append else client.write_memory_page
+    return write(request_model)
 
 
 def memory_page_delete(
@@ -476,48 +396,11 @@ def memory_page_delete(
             request_model,
         )
 
-    paths = _local_memory_paths(target)
-    try:
-        delete_memory_page(paths, relative_path=relative_path)
-        resolved = resolve_memory_page_path(paths, relative_path=relative_path)
-    except (FileNotFoundError, OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    return GatewayMemoryActionResponseV1(
-        action="delete_page",
-        path=resolved.path,
-        relative_link=resolved.relative_link,
-        absolute_path=str(resolved.absolute_path),
-        detail=f"Memory page deleted: {relative_path}",
-    )
+    return _memory_client(target).delete_memory_page(request_model)
 
 
-def _local_memory_paths(target: ManagedAgentTarget) -> AgentMemoryPaths:
-    """Return manifest-backed local memory paths for one resolved target."""
+def _memory_client(target: ManagedAgentTarget) -> GatewayClient:
+    """Select the gateway under the caller's verified authority."""
 
-    if target.self_manifest is not None:
-        paths = _memory_from_manifest_payload(
-            payload=_read_running_agent_manifest(target.self_manifest)
-        )
-        if paths is None:
-            raise click.ClickException("The managed session does not publish memory metadata.")
-        return paths
-    controller = _require_live_local_controller(
-        target,
-        operation="inspect managed-agent memory paths",
-    )
-    if target.mode != "local":
-        raise click.ClickException("Memory direct file access requires a local managed agent.")
-    if (
-        controller.memory_root is None
-        or controller.memo_file is None
-        or controller.pages_dir is None
-    ):
-        raise click.ClickException(
-            "This managed agent does not expose memory metadata. Relaunch it with the current "
-            "memory-aware runtime."
-        )
-    return AgentMemoryPaths(
-        memory_root=controller.memory_root,
-        memo_file=controller.memo_file,
-        pages_dir=controller.pages_dir,
-    )
+    authority = _running_agent_authority(target, operation="access agent memory")
+    return _require_live_gateway_client_for_controller(authority, private=True)

@@ -9,7 +9,7 @@ If you are new to the subsystem, start with [Quickstart](quickstart.md). If you 
 The mailbox system is an async message transport owned by the runtime, not a loose collection of helper scripts.
 
 - The runtime persists independent optional `offline` and `online` slots, each owned by stable `agent_id`. The canonical mail identity prefers configured online mail, then offline mail; it does not select a delivery channel.
-- Shared mailbox operations such as `list`, `peek`, `read`, `send`, `post`, `reply`, `mark`, `move`, and `archive` may flow through the live gateway `/v1/mail/{channel}/*` facade when it is attached, and that shared facade becomes the preferred path for common mailbox work.
+- For a managed target, ordinary mailbox operations use its live gateway at `/v1/email/*`. A bare target supports same-host one-off operations through the shared mailbox adapter.
 - The filesystem transport stores canonical messages as immutable Markdown documents under `messages/` and keeps mailbox-view state in SQLite.
 - Newly derived managed-agent mailbox addresses use `<agentname>@houmao.localhost`, while `HOUMAO-*` locals under `houmao.localhost` are reserved for Houmao-owned system mailboxes such as `HOUMAO-operator@houmao.localhost`.
 - In the filesystem transport, operator-origin mail defaults to `reply_policy=operator_mailbox`; replies route back to the reserved system mailbox `HOUMAO-operator@houmao.localhost`, while `reply_policy=none` remains the explicit one-way opt-out.
@@ -31,7 +31,7 @@ The mailbox system is an async message transport owned by the runtime, not a loo
 
 ### Start Here
 
-- [Quickstart](quickstart.md): Enable mailbox support and run `mail list`, `mail read`, `mail send`, `mail post`, `mail reply`, and `mail archive`.
+- [Quickstart](quickstart.md): Enable mailbox support and run `email list`, `email read`, `email send`, `email post`, `email reply`, and `email archive`.
 - [Stalwart Setup And First Session](operations/stalwart-setup-and-first-session.md): Start a Stalwart-backed mailbox session, verify it directly, and understand when the gateway mailbox facade becomes the preferred shared path.
 ### Contracts
 
@@ -62,7 +62,7 @@ The mailbox system is an async message transport owned by the runtime, not a loo
 
 - [Scoped managed-agent mail CLI](../cli/agents-mail.md): Managed-agent mailbox follow-up commands.
 - [Scoped managed-agent mailbox CLI](../cli/agents-mailbox.md): Local/remote offline membership for existing managed bodies.
-- [Gateway Mailbox Facade](../gateway/operations/mailbox-facade.md): Shared `/v1/mail/{channel}/*` routes, adapter selection, loopback-only availability, and notifier behavior through the gateway.
+- [Gateway Mailbox Facade](../gateway/operations/mailbox-facade.md): Shared `/v1/email/{channel}/*` routes, adapter selection, loopback-only availability, and notifier behavior through the gateway.
 - [Agents And Runtime](../system-files/agents-and-runtime.md): Runtime-owned filesystem placement for manifests, gateway state, and Stalwart credential material.
 
 ## Source References

@@ -64,7 +64,7 @@ from houmao.server.models import (
 from houmao.server.pair_client import PairAuthorityClientProtocol, resolve_pair_authority_client
 from houmao.srv_ctrl.commands.managed_agents import (
     _local_tui_runtime_for_controller,
-    attach_gateway,
+    gateway_status,
     resolve_managed_agent_target,
 )
 from houmao.srv_ctrl.commands.runtime_artifacts import materialize_headless_launch_request
@@ -729,7 +729,7 @@ def capture_gateway_phase(
     gateway_prompt_text: str,
     history_limit: int,
 ) -> dict[str, Any]:
-    """Attach one local gateway and validate passive-server gateway prompting."""
+    """Inspect the launch-coupled gateway and validate passive-server gateway prompting."""
 
     phase_dir = (paths.phases_dir / "gateway").resolve()
     phase_dir.mkdir(parents=True, exist_ok=True)
@@ -741,7 +741,7 @@ def capture_gateway_phase(
 
     with _temporary_environment_bindings(_shared_environment_from_state(state)):
         target = resolve_managed_agent_target(agent_id=agent_ref, agent_name=None, port=None)
-        attach_status = attach_gateway(target)
+        attach_status = gateway_status(target)
 
     baseline_old_state = old_client.get_managed_agent_state(agent_ref)
     baseline_old_history = old_client.get_managed_agent_history(agent_ref, limit=history_limit)

@@ -330,7 +330,7 @@ def build_report_snapshot(
         if launch.get("prompt_mode") != "unattended":
             failures.append("specialist launch prompt mode is not unattended")
     if inspect_snapshot["instance"] is None:
-        failures.append("project easy instance payload is missing")
+        failures.append("project agent record is missing")
     if not bool(gateway_payload["status"]):
         failures.append("gateway status payload is missing")
     if not bool(notifier_status.get("enabled")):

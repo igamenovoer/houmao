@@ -52,7 +52,6 @@ from .reporting import (
 )
 from .runtime import (
     DemoRuntimeError,
-    attach_gateway,
     attach_to_demo_session,
     build_demo_environment,
     capture_gateway_console,
@@ -431,6 +430,7 @@ def _start_demo(
         paths=paths,
         env=env,
         specialist_name=specialist_name,
+        gateway_foreground=gateway_foreground,
         instance_name=instance_name,
         session_name=session_name,
         mail_root=(paths.overlay_dir / "mailbox").resolve(),
@@ -441,17 +441,15 @@ def _start_demo(
         paths=paths,
         env=env,
         agent_name=instance_name,
-        mailbox_principal_id=mailbox_principal_id,
         mailbox_address=mailbox_address,
         mailbox_root=(paths.overlay_dir / "mailbox").resolve(),
         timeout_seconds=parameters.command_timeout_seconds,
     )
-    attach_payload = attach_gateway(
+    gateway_payload = gateway_status(
         paths=paths,
         env=env,
         agent_name=instance_name,
         timeout_seconds=parameters.command_timeout_seconds,
-        foreground=gateway_foreground,
     )
     enable_notifier_with_retry(
         paths=paths,
@@ -500,8 +498,8 @@ def _start_demo(
         operator_principal_id=parameters.delivery.sender_principal_id,
         operator_address=parameters.delivery.sender_address,
         gateway_root=(Path(session_details["session_root"]).resolve() / "gateway"),
-        gateway_host=str(attach_payload["gateway_host"]),
-        gateway_port=int(attach_payload["gateway_port"]),
+        gateway_host=str(gateway_payload["gateway_host"]),
+        gateway_port=int(gateway_payload["gateway_port"]),
         notifier_interval_seconds=parameters.gateway.notifier_interval_seconds,
         ready_timeout_seconds=parameters.automatic.ready_timeout_seconds,
         output_timeout_seconds=parameters.automatic.output_timeout_seconds,
@@ -805,12 +803,12 @@ def _inspect_demo(*, paths: DemoPaths) -> dict[str, Any]:
         except Exception:
             agent_show = _load_json_if_present(paths.agent_show_path)
             agent_state = _load_json_if_present(paths.agent_state_path)
-            gateway_payload = _load_json_if_present(paths.gateway_attach_path)
+            gateway_payload = _load_json_if_present(paths.gateway_status_path)
             notifier_payload = _load_json_if_present(paths.notifier_enable_path)
     else:
         agent_show = _load_json_if_present(paths.agent_show_path)
         agent_state = _load_json_if_present(paths.agent_state_path)
-        gateway_payload = _load_json_if_present(paths.gateway_attach_path)
+        gateway_payload = _load_json_if_present(paths.gateway_status_path)
         notifier_payload = _load_json_if_present(paths.notifier_enable_path)
 
     actor_mail_check = collect_actor_mail_check(paths=paths, state=state, unread_only=False)

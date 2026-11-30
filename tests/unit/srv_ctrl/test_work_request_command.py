@@ -9,7 +9,6 @@ from click.testing import CliRunner
 import pytest
 
 from houmao.agents.realm_controller.errors import GatewayHttpError
-from houmao.passive_server.models import PassiveWorkRequestReceipt
 from houmao.srv_ctrl.commands.agents import request
 from houmao.srv_ctrl.commands.main import cli
 
@@ -38,7 +37,8 @@ def test_signed_refusal_never_retries_as_anonymous_or_on_another_route(
             "single",
             "--agent-id",
             "bob",
-            "request",
+            "work",
+            "submit",
             "--text",
             "/new",
             "--source-agent-id",
@@ -60,18 +60,26 @@ def test_signed_refusal_never_retries_as_anonymous_or_on_another_route(
     detached_submission.assert_not_called()
 
 
-def test_explicit_detached_route_reports_uncertainty_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep request identity and unconfirmed handoff visible on the selected route."""
+def test_work_submit_forwards_to_only_the_selected_passive_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the target, caller, and typed receipt from the selected gateway proxy."""
 
-    detached_submission = Mock(
-        return_value=PassiveWorkRequestReceipt(
-            request_id="work-42", outcome="unknown", error_code="handoff_unconfirmed"
+    from houmao.agents.realm_controller.gateway_models import GatewayAcceptedRequestV1
+
+    proxy = Mock(
+        return_value=GatewayAcceptedRequestV1(
+            request_id="work-42",
+            request_kind="submit_work_request",
+            state="accepted",
+            accepted_at_utc="now",
+            queue_depth=1,
+            managed_agent_instance_epoch=1,
         )
     )
-    gateway_probe = Mock()
-    monkeypatch.setattr(request, "_submit_passive_request", detached_submission)
-    monkeypatch.setattr(request, "_verified_endpoint", gateway_probe)
-
+    direct = Mock()
+    monkeypatch.setattr(request, "_submit_passive_request", proxy)
+    monkeypatch.setattr(request, "_verified_endpoint", direct)
     result = CliRunner().invoke(
         cli,
         [
@@ -80,7 +88,8 @@ def test_explicit_detached_route_reports_uncertainty_once(monkeypatch: pytest.Mo
             "single",
             "--agent-id",
             "bob",
-            "request",
+            "work",
+            "submit",
             "--text",
             "Review PR 42",
             "--passive-url",
@@ -88,10 +97,8 @@ def test_explicit_detached_route_reports_uncertainty_once(monkeypatch: pytest.Mo
             "--unsigned",
         ],
     )
-
-    assert result.exit_code == 1
+    assert result.exit_code == 0, result.output
     assert "work-42" in result.stdout
-    assert "handoff_unconfirmed" in result.stdout
-    detached_submission.assert_called_once()
-    assert detached_submission.call_args.kwargs["signer"] is None
-    gateway_probe.assert_not_called()
+    proxy.assert_called_once()
+    assert proxy.call_args.kwargs["signer"] is None
+    direct.assert_not_called()

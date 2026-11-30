@@ -415,7 +415,7 @@ def test_runner_timeout_keeps_original_owned_identity_without_cancelling_handoff
         (turn_dir / "dsh-native-handoff.json").write_text(
             json.dumps({"version": 1, "attempt_id": "attempt", "native_session_id": "exact-native"})
         )
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout="")
 
     monkeypatch.setattr(runner_module, "run_tmux_shared", launch)
     monkeypatch.setattr(runner_module, "wait_for_tmux_signal_shared", lambda **_kwargs: None)

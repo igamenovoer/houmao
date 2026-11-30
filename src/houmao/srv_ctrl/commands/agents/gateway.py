@@ -15,8 +15,6 @@ import click
 from houmao.agents.mailbox_runtime_models import MailboxChannel
 from pydantic import ValidationError
 
-from houmao.gateway.plugins import GatewayPluginConfiguration, PluginConfigurationError
-from houmao.gateway.plugins.configuration import parse_plugin_config_overrides
 
 from houmao.ag_ui.authoring import HoumaoAgUiValidationError, validate_ag_ui_event_sequence
 from houmao.ag_ui.models import AgUiEventPublishRequest
@@ -40,7 +38,6 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayReminderListV1,
     GatewayReminderPutV1,
     GatewayReminderV1,
-    GatewayTuiTrackingTimingOverridesV1,
 )
 from houmao.agents.realm_controller.manifest import (
     load_session_manifest,
@@ -74,11 +71,10 @@ from ..renderers.gateway import (
     render_gateway_status_fancy,
     render_gateway_status_plain,
 )
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from ..managed_agents import (
     GatewayPromptControlCliError,
     ManagedAgentTarget,
-    attach_gateway,
-    detach_gateway,
     gateway_create_reminders,
     gateway_delete_reminder,
     gateway_get_reminder,
@@ -153,185 +149,28 @@ def _gateway_pair_port_option(
     return pair_port_option(help_text=help_text, option_name="--pair-port")
 
 
-def _gateway_tui_tracking_timing_options(function: _FunctionT) -> _FunctionT:
-    """Attach gateway TUI tracking timing override options."""
-
-    for option_name, help_text in reversed(
-        (
-            (
-                "--gateway-tui-watch-poll-interval-seconds",
-                "Override gateway-owned TUI watch poll interval seconds for this attach.",
-            ),
-            (
-                "--gateway-tui-stability-threshold-seconds",
-                "Override gateway-owned TUI stability threshold seconds for this attach.",
-            ),
-            (
-                "--gateway-tui-completion-stability-seconds",
-                "Override gateway-owned TUI completion stability seconds for this attach.",
-            ),
-            (
-                "--gateway-tui-unknown-to-stalled-timeout-seconds",
-                "Override gateway-owned TUI unknown-to-stalled timeout seconds for this attach.",
-            ),
-            (
-                "--gateway-tui-stale-active-recovery-seconds",
-                "Override gateway-owned TUI stale-active recovery seconds for this attach.",
-            ),
-            (
-                "--gateway-tui-final-stable-active-recovery-seconds",
-                "Override gateway-owned TUI final stable-active recovery seconds for this attach.",
-            ),
-        )
-    ):
-        function = click.option(
-            option_name,
-            type=click.FloatRange(min=0.0, min_open=True),
-            default=None,
-            help=help_text,
-        )(function)
-    return function
-
-
-def _gateway_tui_tracking_timing_overrides_or_none(
-    *,
-    gateway_tui_watch_poll_interval_seconds: float | None,
-    gateway_tui_stability_threshold_seconds: float | None,
-    gateway_tui_completion_stability_seconds: float | None,
-    gateway_tui_unknown_to_stalled_timeout_seconds: float | None,
-    gateway_tui_stale_active_recovery_seconds: float | None,
-    gateway_tui_final_stable_active_recovery_seconds: float | None,
-) -> GatewayTuiTrackingTimingOverridesV1 | None:
-    """Build gateway TUI timing overrides only when at least one option is present."""
-
-    overrides = GatewayTuiTrackingTimingOverridesV1(
-        watch_poll_interval_seconds=gateway_tui_watch_poll_interval_seconds,
-        stability_threshold_seconds=gateway_tui_stability_threshold_seconds,
-        completion_stability_seconds=gateway_tui_completion_stability_seconds,
-        unknown_to_stalled_timeout_seconds=gateway_tui_unknown_to_stalled_timeout_seconds,
-        stale_active_recovery_seconds=gateway_tui_stale_active_recovery_seconds,
-        final_stable_active_recovery_seconds=gateway_tui_final_stable_active_recovery_seconds,
-    )
-    return overrides if overrides.has_values() else None
-
-
-@gateway_group.command(name="attach")
-@click.option(
-    "--access-config",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Private owner-side JSON file selecting the bind, public input, advertisement, and signer.",
+@gateway_group.command(
+    name="attach",
+    hidden=True,
+    help=GATEWAY_LIFECYCLE_GUIDANCE,
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
 )
-@click.option(
-    "--plugins-config",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Versioned YAML/JSON plugin selection; omission preserves existing selections.",
+def attach_gateway_command() -> None:
+    """Explain launch-time gateway selection."""
+
+    raise click.ClickException(GATEWAY_LIFECYCLE_GUIDANCE)
+
+
+@gateway_group.command(
+    name="detach",
+    hidden=True,
+    help=GATEWAY_LIFECYCLE_GUIDANCE,
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
 )
-@click.option(
-    "--plugin-config-override",
-    "plugin_config_overrides",
-    multiple=True,
-    metavar="INSTANCE=JSON",
-    help="Overlay config values for an explicitly selected plugin instance. Repeatable.",
-)
-@click.option(
-    "--background",
-    is_flag=True,
-    help=(
-        "Run the gateway as a detached background process instead of the default "
-        "same-session auxiliary tmux window. Window `0` remains the agent surface "
-        "when foreground mode is active."
-    ),
-)
-@_gateway_tui_tracking_timing_options
-@_current_session_option
-@_target_tmux_session_option
-@_gateway_pair_port_option(help_text="Houmao pair authority port override for explicit attach")
-@managed_agent_selector_options
-def attach_gateway_command(
-    background: bool,
-    plugins_config: Path | None,
-    plugin_config_overrides: tuple[str, ...],
-    access_config: Path | None,
-    gateway_tui_watch_poll_interval_seconds: float | None,
-    gateway_tui_stability_threshold_seconds: float | None,
-    gateway_tui_completion_stability_seconds: float | None,
-    gateway_tui_unknown_to_stalled_timeout_seconds: float | None,
-    gateway_tui_stale_active_recovery_seconds: float | None,
-    gateway_tui_final_stable_active_recovery_seconds: float | None,
-    current_session: bool,
-    target_tmux_session: str | None,
-    pair_port: int | None,
-    agent_id: str | None,
-    agent_name: str | None,
-) -> None:
-    """Attach or reuse a live gateway for one managed agent, foreground by default."""
+def detach_gateway_command() -> None:
+    """Explain launch-time gateway selection."""
 
-    try:
-        plugin_config = (
-            GatewayPluginConfiguration.from_file(plugins_config)
-            if plugins_config is not None
-            else None
-        )
-        overrides = parse_plugin_config_overrides(plugin_config_overrides)
-    except PluginConfigurationError as exc:
-        raise click.ClickException(str(exc)) from None
-
-    target = _resolve_gateway_command_target(
-        agent_id=agent_id,
-        agent_name=agent_name,
-        pair_port=pair_port,
-        current_session=current_session,
-        target_tmux_session=target_tmux_session,
-        operation_name="attach",
-    )
-    emit(
-        attach_gateway(
-            target,
-            background=background,
-            access_config_path=access_config,
-            plugin_config=plugin_config,
-            plugin_config_overrides=overrides or None,
-            tui_tracking_timing_overrides=_gateway_tui_tracking_timing_overrides_or_none(
-                gateway_tui_watch_poll_interval_seconds=(gateway_tui_watch_poll_interval_seconds),
-                gateway_tui_stability_threshold_seconds=gateway_tui_stability_threshold_seconds,
-                gateway_tui_completion_stability_seconds=(gateway_tui_completion_stability_seconds),
-                gateway_tui_unknown_to_stalled_timeout_seconds=(
-                    gateway_tui_unknown_to_stalled_timeout_seconds
-                ),
-                gateway_tui_stale_active_recovery_seconds=(
-                    gateway_tui_stale_active_recovery_seconds
-                ),
-                gateway_tui_final_stable_active_recovery_seconds=(
-                    gateway_tui_final_stable_active_recovery_seconds
-                ),
-            ),
-        )
-    )
-
-
-@gateway_group.command(name="detach")
-@_current_session_option
-@_target_tmux_session_option
-@_gateway_pair_port_option()
-@managed_agent_selector_options
-def detach_gateway_command(
-    current_session: bool,
-    target_tmux_session: str | None,
-    pair_port: int | None,
-    agent_id: str | None,
-    agent_name: str | None,
-) -> None:
-    """Detach the live gateway for one managed agent."""
-
-    target = _resolve_gateway_command_target(
-        agent_id=agent_id,
-        agent_name=agent_name,
-        pair_port=pair_port,
-        current_session=current_session,
-        target_tmux_session=target_tmux_session,
-        operation_name="detach",
-    )
-    emit(detach_gateway(target))
+    raise click.ClickException(GATEWAY_LIFECYCLE_GUIDANCE)
 
 
 @gateway_group.command(name="status")

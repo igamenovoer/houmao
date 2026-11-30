@@ -14,10 +14,10 @@ Reuse the current sender binding when the validated actor context supplies it. F
 Otherwise run the direct current-session resolver:
 
 ```bash
-<chosen houmao-mgr launcher> agents self mail resolve-live
+<chosen houmao-mgr launcher> agents self email resolve-live
 ```
 
-Use the structured JSON output to select `mailboxes.offline` or `mailboxes.online` and pin that slot's `binding.binding_id`. Use `agents self mail <verb>` for ordinary work on the selected binding.
+Use the structured JSON output to select `mailboxes.offline` or `mailboxes.online` and pin that slot's `binding.binding_id`. Use `agents self email <verb>` for ordinary work on the selected binding.
 
 For gateway-specific actions, use the verified `gateway.base_url` when the output includes a `gateway` object. Keep `message_ref` and `thread_ref` values opaque and scoped to their mailbox.
 

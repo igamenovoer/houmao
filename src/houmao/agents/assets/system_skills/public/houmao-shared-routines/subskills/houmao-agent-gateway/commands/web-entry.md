@@ -22,7 +22,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 <chosen houmao-mgr launcher> agents single --agent-name "$AGENT_NAME" gateway web-entry --signer "$SIGNER"
 ```
 
-`gateway web-entry` returns `url` and `expires_at_utc` (valid for one redemption within `60` seconds over the owner-local address or a private tunnel reaching both the gateway and native Web service). If the gateway is detached, use [lifecycle.md](lifecycle.md) only when attachment is requested.
+`gateway web-entry` returns `url` and `expires_at_utc` (valid for one redemption within `60` seconds over the owner-local address or a private tunnel reaching both the gateway and native Web service). If the managed gateway has stopped, inspect recorded state and use [lifecycle recovery](lifecycle.md).
 
 ## Guardrails
 

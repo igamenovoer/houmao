@@ -211,7 +211,7 @@ def test_gateway_and_mail_verify_current_owner_evidence(
     monkeypatch.setattr(
         manager, "owner_gateway_client_binding", lambda *_, **__: (None, record.generation_id)
     )
-    result = _invoke("mail", "resolve-live")
+    result = _invoke("email", "resolve-live")
     assert result.exit_code == 0, result.output
     mail = json.loads(result.output)
     assert mail["source"] == "manifest_binding"
@@ -277,11 +277,11 @@ def test_mail_discovery_retains_redacted_contact_without_manifest(
             }
         )
     )
-    result = _invoke("mail", "resolve-live")
+    result = _invoke("email", "resolve-live")
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["source"] == "manifest_binding"
     path.unlink()
-    result = _invoke("mail", "resolve-live")
+    result = _invoke("email", "resolve-live")
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["source"] == "registry_projection"
@@ -325,7 +325,7 @@ def test_saved_turn_reads_stay_confined_and_require_the_selected_generation(
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["registry_generation_id"] = "replacement-generation"
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    for args in (("turn", "status", turn.name), ("mail", "resolve-live"), ("gateway", "status")):
+    for args in (("turn", "status", turn.name), ("email", "resolve-live"), ("gateway", "status")):
         result = _invoke(*args)
         assert result.exit_code != 0 and "Cannot verify saved runtime authority" in result.output
 
@@ -353,7 +353,7 @@ def test_visible_executor_contact_needs_no_live_owner_route(
         "_execute_executor_operation",
         Mock(side_effect=AssertionError("published contact does not require delegation")),
     )
-    result = _invoke("mail", "resolve-live")
+    result = _invoke("email", "resolve-live")
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["managed_agent"]["mode"] == "executor"

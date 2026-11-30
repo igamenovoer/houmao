@@ -13,4 +13,4 @@ Retained policy is scoped to a logical agent and execution context. A peer princ
 | Remote deployment using private TLS | CA bundle obtained independently from trusted deployment information. |
 | Deployment using an encrypted local tunnel | Its trusted numeric loopback HTTP URL and the explicit remote identity coordinates. |
 
-Take remote coordinates from trusted deployment or discovery records. Pass them with `--url`, `--context-id`, `--generation`, and `--presence` under the supported live command. The owner-local selection uses its verified recorded listener. Target and proof checks apply independently. A failed check calls for fresh trusted evidence, an explicit permission grant, or a precise blocker report.
+Take remote coordinates from trusted deployment or discovery records. Pass them with `--gateway-base-url`, `--context-id`, `--generation`, and `--presence` under the supported live command. The owner-local selection uses its verified recorded listener. Target and proof checks apply independently. A failed check calls for fresh trusted evidence, an explicit permission grant, or a precise blocker report.

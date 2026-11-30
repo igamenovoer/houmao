@@ -62,8 +62,7 @@ Current refresh paths include:
 - initial publish during start or resume through gateway-capability publication,
 - manifest persistence after prompt turns or other stateful control actions,
 - gateway capability publication,
-- live gateway attach,
-- live gateway detach,
+- managed gateway startup and shutdown,
 - mailbox binding refresh.
 
 The record itself is built from current controller state through `_build_shared_registry_record_for_controller()`, which gathers:
@@ -126,7 +125,7 @@ Current warning-style cases include:
 - manifest persistence after a successful prompt or control action,
 - mailbox binding refresh after the mailbox work already succeeded,
 - stopped-record publication after a successful `agents single ... stop` teardown,
-- pre-stop gateway-detach paths when registry-side refresh work fails during cleanup handling.
+- pre-stop gateway shutdown when registry refresh fails during cleanup.
 
 Managed-agent stop responses carry `manifest_path` and `session_root` when those locators are known before teardown. Those fields remain the supported explicit bridge from live discovery to later stopped-session relaunch or cleanup, even though lifecycle-aware stop now preserves the same locators in the stopped registry record.
 
@@ -138,7 +137,7 @@ sequenceDiagram
     participant RT as Runtime
     participant MF as manifest.json
     participant RG as shared registry
-    Op->>RT: agents single ... prompt
+    Op->>RT: agents single ... control prompt
     RT-->>Op: prompt work succeeds
     RT->>MF: persist updated manifest
     alt registry refresh succeeds
@@ -153,7 +152,7 @@ sequenceDiagram
 
 On authoritative stop for a tmux-backed session:
 
-1. the runtime tries to detach any live gateway first when relevant,
+1. the runtime stops its owned gateway before stopping the body,
 2. it terminates the backend session,
 3. it persists the final manifest with the last-known tmux session name preserved for later relaunch,
 4. it publishes a stopped lifecycle record that clears active liveness and gateway metadata while preserving runtime pointers, mailbox identity metadata, generation id, and last-known tmux authority.

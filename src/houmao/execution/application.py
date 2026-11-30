@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from time import monotonic
 from typing import cast
 
@@ -14,10 +16,10 @@ from houmao.agents.realm_controller.manifest import load_registry_mode_authority
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
 from houmao.execution.arguments import (
     CleanupArguments,
-    GatewayAttachArguments,
     LaunchArguments,
     NoArguments,
     OwnerOperation,
+    InterruptArguments,
     PromptArguments,
     RefreshArguments,
     RelaunchArguments,
@@ -202,35 +204,27 @@ def _control(
                         prompt=arguments.prompt,
                         model=arguments.model,
                         reasoning_level=arguments.reasoning_level,
+                        dispatch=arguments.dispatch,
+                        admission_policy=arguments.admission_policy,
+                        chat_session=arguments.chat_session,
                     )
                 )
             except managed.HermesManagerPromptRefused as exc:
                 raise OwnerAdmissionError(exc.code, exc.message) from None
-    if operation == "interrupt":
-        return _json_result(managed.interrupt_managed_agent(target))
+    if isinstance(arguments, InterruptArguments):
+        return _json_result(managed.interrupt_managed_agent(target, dispatch=arguments.dispatch))
     if operation == "stop":
         return _json_result(managed.stop_managed_agent(target))
     if isinstance(arguments, RelaunchArguments):
         return _json_result(
-            managed.relaunch_managed_agent(target, relaunch_chat_session=arguments.chat_session)
+            managed.relaunch_managed_agent(
+                target, relaunch_chat_session=arguments.chat_session, full=arguments.full
+            )
         )
     if operation == "gateway_status":
         return _json_result(managed.gateway_status(target))
-    if operation == "gateway_detach":
-        return _json_result(managed.detach_gateway(target))
-    if isinstance(arguments, GatewayAttachArguments):
-        return _json_result(
-            managed.attach_gateway(
-                target,
-                background=arguments.background,
-                tui_tracking_timing_overrides=arguments.tui_tracking_timing_overrides,
-                access_config_path=(
-                    Path(arguments.access_config_path)
-                    if arguments.access_config_path is not None
-                    else None
-                ),
-            )
-        )
+    if operation in {"gateway_attach", "gateway_detach"}:
+        raise OwnerAdmissionError("retired_operation", GATEWAY_LIFECYCLE_GUIDANCE)
     raise OwnerAdmissionError("unsupported_operation", "Unsupported finite owner operation.")
 
 

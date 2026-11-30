@@ -1,6 +1,6 @@
 ---
 name: houmao-agent-email-comms
-description: Use when ordinary Houmao mailbox work needs operator-origin posting, managed-agent `offline` or Stalwart `online` mail, gateway-backed `/v1/mail/*`, or a supported no-gateway transport fallback.
+description: Use when ordinary Houmao mailbox work needs operator-origin posting, managed-agent `offline` or Stalwart `online` mail, gateway-backed `/v1/email/*`, or a one-off email for an explicitly bare agent.
 license: MIT
 metadata:
   skill_invocation_notation: >
@@ -24,12 +24,12 @@ Perform ordinary Houmao `offline` and Stalwart `online` mailbox operations (`res
 ## Workflow
 
 1. **Answer explicit `help` first** from **Help** without probing bindings, listing messages, or mutating mail state.
-2. **Enforce the Actor Frame Gate** and resolve live mailbox bindings (`houmao-mgr agents self mail resolve-live` for verified self; `houmao-mgr agents single --agent-id|--agent-name ... mail resolve-live` for an explicit target).
+2. **Enforce the Actor Frame Gate** and resolve live mailbox bindings (`houmao-mgr agents self email resolve-live` for verified self; `houmao-mgr agents single --agent-id|--agent-name ... mail resolve-live` for an explicit target).
 3. **Select `offline` or `online` explicitly** from `mailboxes.offline` / `mailboxes.online` and pin that slot's `binding.binding_id` (`--expected-binding-id`); `canonical_mail_identity` describes the preferred address and never chooses a channel.
-4. **Execute the selected subcommand** via `houmao-mgr agents self|single ... mail <verb> --channel <offline|online> --expected-binding-id <binding_id>` (or exact `/v1/mail/{channel}/*` with `schema_version: 3`; see [references/endpoint-contract.md](references/endpoint-contract.md)). Stop immediately on admission/policy refusal or binding replacement.
+4. **Execute the selected subcommand** via `houmao-mgr agents self|single ... mail <verb> --channel <offline|online> --expected-binding-id <binding_id>` (or exact `/v1/email/{channel}/*` with `schema_version: 3`; see [references/endpoint-contract.md](references/endpoint-contract.md)). Stop immediately on admission/policy refusal or binding replacement.
 5. **Reconcile writes and pagination cleanly**:
    - Triage with bounded metadata pages (`limit: 50`, max `200`, never `include_body`), check `content_complete` on `peek`/`read`, and check the binding's supported operations before filing completed work.
-   - Confirm `send`, `reply`, and `post` from their compact write receipt (`status`, `authoritative`, top-level `message_ref`) and use `mail peek` on the same channel and binding when message details are needed; if `authoritative: false` leaves a detached write uncertain, verify read-only before retrying.
+   - Confirm `send`, `reply`, and `post` from their compact write receipt (`status`, `authoritative`, top-level `message_ref`) and use `email peek` on the same channel and binding when message details are needed; inspect the same binding if a response is lost.
    - Treat confirmed offline deposit or provider submission as the sender's transport result. The recipient backend can file a matching new message directly into Archive. A receipt gives no recipient placement or reminder evidence.
 
 If the request does not map cleanly to these steps, use the native planning tool to build a step-by-step plan from **Subcommands**, **References**, and the user request, then execute the plan.
@@ -39,7 +39,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 This parent-scoped routine loads only through `houmao-shared-routines` and requires an immutable `admin` or verified `agent` frame; missing or mismatched frames fail closed.
 
 - **Admin branch**: require an explicit recipient or mailbox target and use operator-origin `post` (`commands/post.md`) rather than treating the operator shell as `agents self`.
-- **Agent branch**: require fresh verified self identity and use `houmao-mgr agents self mail ...` by default (detached gateways or missing mail bindings never turn an agent into an operator). Route notifier-prompted unread rounds to `houmao-shared-routines->houmao-process-emails-via-gateway` first, `mailbox offline`/`mailbox online` attachment and root CRUD to `houmao-shared-routines->houmao-mailbox-mgr`, `mail-notifier`/reminders to `houmao-shared-routines->houmao-agent-gateway`, and `mail.*` / `mail.attachment.owner_file` grants to `houmao-shared-routines->houmao-agent-access`.
+- **Agent branch**: require fresh verified self identity and use `houmao-mgr agents self email ...` by default (detached gateways or missing mail bindings never turn an agent into an operator). Route notifier-prompted unread rounds to `houmao-shared-routines->houmao-process-emails-via-gateway` first, `mailbox offline`/`mailbox online` attachment and root CRUD to `houmao-shared-routines->houmao-mailbox-mgr`, `mail-notifier`/reminders to `houmao-shared-routines->houmao-agent-gateway`, and `mail.*` / `mail.attachment.owner_file` grants to `houmao-shared-routines->houmao-agent-access`.
 
 ## Subcommands
 

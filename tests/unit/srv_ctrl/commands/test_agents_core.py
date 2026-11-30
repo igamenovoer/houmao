@@ -73,11 +73,17 @@ def test_native_open_browser_reports_one_verified_outcome(
     target = SimpleNamespace(
         mode="local",
         identity=SimpleNamespace(backend="kimi_web"),
+        self_manifest=None,
+        record=None,
         controller=SimpleNamespace(
             backend_session=backend,
             execution_scope=nullcontext,
             require_managed_control_owner=require_owner,
         ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents._read_running_agent_manifest",
+        lambda _: SimpleNamespace(gateway_mode="bare"),
     )
     monkeypatch.setattr(backend, "open_browser", open_browser)
     monkeypatch.setattr(

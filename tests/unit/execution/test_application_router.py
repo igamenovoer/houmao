@@ -399,44 +399,15 @@ def test_owner_launch_serializes_shared_completion_without_rendering(
 
 
 @pytest.mark.parametrize("delegated", (False, True))
-def test_project_launch_reports_optional_gateway_failure_after_admission(
+def test_project_launch_refuses_failed_managed_gateway_after_admission(
     boundary: SimpleNamespace,
     owner_manifest: Path,
     monkeypatch: pytest.MonkeyPatch,
     delegated: bool,
 ) -> None:
-    """Both CLI adapters report the live identity and exit two after one launch."""
+    """Both CLI adapters stop on required startup failure without publishing a locator."""
 
-    from houmao.agents.agent_workspace import AgentMemoryPaths
-    from houmao.execution import owner
-    from houmao.srv_ctrl.commands.agents.core import (
-        LocalManagedAgentLaunchResult,
-        build_local_launch_completion,
-    )
-
-    runtime = owner_manifest.parent
-    start = LocalManagedAgentLaunchResult(
-        controller=SimpleNamespace(
-            agent_identity="reviewer",
-            agent_id="agent-1",
-            tmux_session_name="owner-session",
-            manifest_path=owner_manifest,
-            gateway_auto_attach_error="loopback listener unavailable",
-        ),
-        memory=AgentMemoryPaths(runtime / "memory", runtime / "memo.md", runtime / "pages"),
-        runtime_root=runtime,
-        mailbox_root=runtime / "mail",
-        runtime_root_detail="owner runtime",
-        mailbox_root_detail="owner mailbox",
-        overlay_root=runtime / ".houmao",
-        overlay_root_detail="owner overlay",
-        project_overlay_bootstrapped=False,
-        overlay_bootstrap_detail="existing overlay",
-    )
-    completion = build_local_launch_completion(
-        launch_result=start, agent_name=None, session_name=None
-    )
-    launch = Mock(return_value=completion)
+    launch = Mock(side_effect=click.ClickException("Gateway startup failed"))
     monkeypatch.setattr(project_easy, "launch_project_agent", launch)
     monkeypatch.setattr(router, "load_execution_profile", lambda _: boundary.profile)
     monkeypatch.setattr(owner, "load_owner_policy", lambda _: boundary.policy)
@@ -456,8 +427,8 @@ def test_project_launch_reports_optional_gateway_failure_after_admission(
         response = decode_response(output.getvalue())
         assert status == 0
         assert response.request_id == request.request_id
-        assert response.outcome == "completed" and response.admitted
-        assert response.result == completion.payload
+        assert response.outcome == "indeterminate" and response.admitted
+        assert response.error_code == "owner_operation_failed"
         return response
 
     transport = Mock(side_effect=send_to_stdio)
@@ -466,16 +437,13 @@ def test_project_launch_reports_optional_gateway_failure_after_admission(
     if delegated:
         args.extend(("--executor", "worker"))
     result = CliRunner().invoke(cli, args)
-    assert result.exit_code == 2, (result.output, result.exception)
-    report = json.loads(result.output)
+    assert result.exit_code != 0, result.output
+    assert "agent_id" not in result.output
     if delegated:
         transport.assert_called_once()
-        publish.assert_called_once_with(boundary.locator)
-        assert report.pop("execution_context") == boundary.binding.model_dump(mode="json")
     else:
         transport.assert_not_called()
-        publish.assert_not_called()
-    assert report == completion.payload
+    publish.assert_not_called()
     launch.assert_called_once()
 
 

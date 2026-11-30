@@ -133,6 +133,22 @@ class MessageEvidence:
         digest = _digest(
             json.dumps(page, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         )
+        self._register(event_id, digest, len(text.encode()), size, cursor, next_cursor)
+
+    def remember_full(self, event_id: str, digest: str, size: int) -> None:
+        """Register a handle-bound complete result for later native inference verification."""
+        self._register(event_id, digest, size, size, None, None)
+
+    def _register(
+        self,
+        event_id: str,
+        digest: str,
+        served: int,
+        size: int,
+        cursor: str | None,
+        next_cursor: str | None,
+    ) -> None:
+        """Store only opaque digests and sizes in the scoped private evidence ledger."""
         with self._transaction() as database:
             now = int(time.time())
             database.execute("DELETE FROM pages WHERE saved_at < ?", (now - _RETAIN_SECONDS,))
@@ -146,7 +162,7 @@ class MessageEvidence:
                     event_id,
                     _digest(cursor) if cursor else "",
                     _digest(next_cursor) if next_cursor else "",
-                    len(text.encode()),
+                    served,
                     size,
                     now,
                     event_id,

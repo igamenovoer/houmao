@@ -64,8 +64,8 @@ pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox offline join \
   --credential-file "$HOME/.local/state/houmao/mail-credentials/alice-token" \
   --admin-credential-file "$HOME/.local/state/houmao/mail-credentials/registry-admin-token"
 pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox offline status
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail status
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail list --channel offline
+pixi run houmao-mgr agents single --agent-id "$agent_id" email status
+pixi run houmao-mgr agents single --agent-id "$agent_id" email list --channel offline
 ```
 
 Select an explicit private administrative credential file through your existing secure credential distribution method. Agent IDs and mail addresses are identifiers, not bearer credentials. Credential files and service configuration must be owner-private (`0600`). The service stores only member credential digests in its private index; public discovery contains no credentials or credential-file paths.

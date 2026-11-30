@@ -23,6 +23,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from typing import Literal, Protocol, TypeVar, cast
 from urllib import error, parse, request
 
@@ -1234,79 +1236,14 @@ class HoumaoServerService:
         agent_ref: str,
         request_model: HoumaoManagedAgentGatewayAttachRequest | None = None,
     ) -> GatewayStatusV1:
-        """Attach or reuse a live gateway for one managed agent."""
+        """Report the launch-time gateway contract."""
 
-        gateway_context = self._managed_gateway_context(agent_ref)
-        status = cast(GatewayStatusV1, gateway_context["status"])
-        controller = cast(RuntimeSessionController | None, gateway_context["controller"])
-        if (
-            status.gateway_health == "healthy"
-            and status.request_admission != "blocked_reconciliation"
-        ):
-            return status
-        if status.request_admission == "blocked_reconciliation":
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Gateway attach is blocked because the existing live gateway requires "
-                    "managed-agent reconciliation."
-                ),
-            )
-        if controller is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Managed-agent gateway attach is unavailable because runtime control is not resumable.",
-            )
-        attach_result = controller.attach_gateway(
-            execution_mode_override=(
-                request_model.execution_mode
-                if request_model is not None and request_model.execution_mode is not None
-                else "tmux_auxiliary_window"
-            ),
-            tui_tracking_timing_overrides=(
-                request_model.tui_tracking_timings if request_model is not None else None
-            ),
-        )
-        if attach_result.status != "ok":
-            detail = attach_result.detail.lower()
-            if "already in use" in detail or "reconciliation" in detail:
-                raise HTTPException(status_code=409, detail=attach_result.detail)
-            raise HTTPException(status_code=503, detail=attach_result.detail)
-        if gateway_context.get("transport") == "headless":
-            try:
-                self._publish_server_launched_registry_record(controller)
-            except (OSError, SessionManifestError) as exc:
-                LOGGER.warning(
-                    "Shared-registry refresh failed after managed headless gateway attach for `%s`: %s",
-                    gateway_context["tracked_agent_id"],
-                    exc,
-                )
-        return self._gateway_status_for_session_root(
-            Path(cast(str, gateway_context["session_root"]))
-        )
+        raise HTTPException(status_code=410, detail=GATEWAY_LIFECYCLE_GUIDANCE)
 
     def detach_managed_agent_gateway(self, agent_ref: str) -> GatewayStatusV1:
-        """Detach any live gateway for one managed agent."""
+        """Report the launch-time gateway contract."""
 
-        gateway_context = self._managed_gateway_context(agent_ref)
-        controller = cast(RuntimeSessionController | None, gateway_context["controller"])
-        if controller is None:
-            return cast(GatewayStatusV1, gateway_context["status"])
-        detach_result = controller.detach_gateway()
-        if detach_result.status != "ok":
-            raise HTTPException(status_code=503, detail=detach_result.detail)
-        if gateway_context.get("transport") == "headless":
-            try:
-                self._publish_server_launched_registry_record(controller)
-            except (OSError, SessionManifestError) as exc:
-                LOGGER.warning(
-                    "Shared-registry refresh failed after managed headless gateway detach for `%s`: %s",
-                    gateway_context["tracked_agent_id"],
-                    exc,
-                )
-        return self._gateway_status_for_session_root(
-            Path(cast(str, gateway_context["session_root"]))
-        )
+        raise HTTPException(status_code=410, detail=GATEWAY_LIFECYCLE_GUIDANCE)
 
     def get_managed_agent_gateway_memory(self, agent_ref: str) -> GatewayMemorySummaryV1:
         """Return live gateway memory summary for one managed agent."""

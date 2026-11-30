@@ -12,7 +12,7 @@ For live gateway recovery, the registry remains only a locator layer: it helps t
 
 ## Name-Based Discovery Order
 
-For name-addressed tmux-backed live control such as `houmao-mgr agents single --agent-name <name> prompt`, scoped gateway `send-keys`, scoped mail, and selected-agent `stop`, the current order is:
+For name-addressed tmux-backed live control such as `houmao-mgr agents single --agent-name <name> control prompt`, scoped gateway `send-keys`, scoped mail, and selected-agent `stop`, the current order is:
 
 1. normalize the input to canonical `HOUMAO-...` form,
 2. try tmux-local discovery first,
@@ -81,7 +81,7 @@ The key idea is that registry fallback still ends with manifest validation. The 
 Use canonical or unprefixed names interchangeably:
 
 ```bash
-pixi run houmao-mgr agents single --agent-name gpu prompt \
+pixi run houmao-mgr agents single --agent-name gpu control prompt \
   --prompt "Summarize the current plan"
 
 pixi run houmao-mgr agents single --agent-name gpu stop
@@ -91,7 +91,7 @@ Use an explicit registry root for isolated environments:
 
 ```bash
 HOUMAO_GLOBAL_REGISTRY_DIR=/abs/path/tmp/registry \
-pixi run houmao-mgr agents single --agent-name gpu prompt \
+pixi run houmao-mgr agents single --agent-name gpu control prompt \
   --prompt "hello"
 ```
 

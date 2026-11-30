@@ -6650,7 +6650,7 @@ def test_project_agents_launch_uses_profile_defaults_and_overrides(
     stored = runner.invoke(cli, ["project", "profile", "get", "--name", "alice"])
     assert stored.exit_code == 0, stored.output
     assert json.loads(stored.output)["defaults"]["posture"]["mode"] == "headless"
-    assert captured["gateway_auto_attach"] is False
+    assert captured["gateway_auto_attach"] is True
     assert captured["launch_profile_model_config"].name == "gpt-5.4-mini"
     assert captured["launch_profile_model_config"].reasoning.level == 4
     assert captured["direct_model_config"].name == "gpt-5.4-nano"
@@ -8099,12 +8099,14 @@ def _stub_launch_result_manifest(
     tool="claude",
     surface=None,
     allow_start=True,
+    gateway_mode="managed",
 ):
     """Model a verified manifest for the launch renderer and handoff unit tests."""
 
     manifest = SimpleNamespace(
         agent_id="agent-123",
         tool=tool,
+        gateway_mode=gateway_mode,
         mode=mode,
         backend=backend,
         native_surface=surface,
@@ -8187,6 +8189,7 @@ def test_emit_local_launch_completion_reports_gateway_endpoint(
     assert emitted == [
         {
             "status": "Managed agent launch complete",
+            "gateway_mode": "managed",
             "agent_name": "repo-research-1",
             "agent_id": "agent-123",
             "tool": "claude",
@@ -8371,6 +8374,7 @@ def test_emit_local_launch_completion_reports_memo_seed_status_and_native_handof
     assert emitted == [
         {
             "status": "Managed agent launch complete",
+            "gateway_mode": "managed",
             "agent_name": "repo-research-1",
             "agent_id": "agent-123",
             "tool": tool,
@@ -8402,12 +8406,12 @@ def test_emit_local_launch_completion_reports_memo_seed_status_and_native_handof
     ]
 
 
-def test_emit_local_launch_completion_reports_gateway_attach_failure_and_exits_two(
+def test_emit_local_launch_completion_reports_bare_mode(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     manifest_path = (tmp_path / "manifest.json").resolve()
-    _stub_launch_result_manifest(monkeypatch, manifest_path)
+    _stub_launch_result_manifest(monkeypatch, manifest_path, gateway_mode="bare")
     emitted: list[dict[str, object]] = []
 
     monkeypatch.setattr(
@@ -8428,7 +8432,6 @@ def test_emit_local_launch_completion_reports_gateway_attach_failure_and_exits_t
             manifest_path=manifest_path,
             gateway_host=None,
             gateway_port=None,
-            gateway_auto_attach_error="bind failure",
         ),
         memory=memory,
         runtime_root=(tmp_path / "runtime").resolve(),
@@ -8442,17 +8445,15 @@ def test_emit_local_launch_completion_reports_gateway_attach_failure_and_exits_t
         memo_seed_application=None,
     )
 
-    with pytest.raises(SystemExit) as exc_info:
-        emit_local_launch_completion(
-            launch_result=launch_result,
-            agent_name="repo-research-1",
-            session_name="HOUMAO-repo-research-1",
-        )
-
-    assert exc_info.value.code == 2
+    emit_local_launch_completion(
+        launch_result=launch_result,
+        agent_name="repo-research-1",
+        session_name="HOUMAO-repo-research-1",
+    )
     assert emitted == [
         {
             "status": "Managed agent launch complete",
+            "gateway_mode": "bare",
             "agent_name": "repo-research-1",
             "agent_id": "agent-123",
             "tool": "claude",
@@ -8473,7 +8474,10 @@ def test_emit_local_launch_completion_reports_gateway_attach_failure_and_exits_t
             "overlay_root_detail": "overlay-root-detail",
             "project_overlay_bootstrapped": False,
             "overlay_bootstrap_detail": "overlay-bootstrap-detail",
-            "gateway_auto_attach_error": "bind failure",
+            "gateway_detail": (
+                "Bare session with same-host control. Gateway authorization, queues, and CCCC "
+                "require a gatewayed launch."
+            ),
         }
     ]
 

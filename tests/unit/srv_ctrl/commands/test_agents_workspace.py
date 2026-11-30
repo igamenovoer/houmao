@@ -10,6 +10,9 @@ from typing import Any, cast
 from click.testing import CliRunner
 import pytest
 
+from houmao.agents.realm_controller.gateway_service import GatewayServiceRuntime
+from unittest.mock import Mock
+
 from houmao.agents.realm_controller.gateway_models import (
     GatewayMemoryMemoResponseV1,
     GatewayMemoryMemoWriteRequestV1,
@@ -100,16 +103,19 @@ def test_memo_writes_acknowledge_one_operation(
     monkeypatch.setattr(memory_commands, "resolve_managed_agent_target", lambda **kwargs: target)
     monkeypatch.setenv("COLUMNS", "48")
 
-    def unexpected_read(paths: Any) -> str:
-        """Reject memo reads during acknowledgement."""
-
-        pytest.fail(f"Memo write tried to read {paths.memo_file}")
+    gateway = SimpleNamespace(
+        read_memory_memo=partial(get_memo, "agent-123"),
+        write_memory_memo=partial(write_memo, "agent-123", append=False),
+        append_memory_memo=partial(write_memo, "agent-123", append=True),
+    )
+    monkeypatch.setattr(memory_commands, "_memory_client", lambda _: gateway)
+    unexpected_read = Mock(side_effect=AssertionError("Unexpected memo reread"))
 
     initial = "Private initial memo content."
     added = "\nOne appended line."
     runner = CliRunner()
     with monkeypatch.context() as write_context:
-        write_context.setattr(memory_commands, "read_memo", unexpected_read)
+        write_context.setattr(gateway, "read_memory_memo", unexpected_read)
         for operation, action, content in (
             ("set", "write_memo", initial),
             ("append", "append_memo", added),
@@ -133,7 +139,7 @@ def test_memo_writes_acknowledge_one_operation(
     shown = runner.invoke(cli, ["--print-json", *scope, "memory", "memo", "show"])
     assert shown.exit_code == 0, shown.output
     assert _json_payload(shown.output)["content"] == initial + added
-    assert pair_calls == (["set", "append", "show"] if route == "pair" else [])
+    assert pair_calls == ["set", "append", "show"]
 
 
 def test_memory_cli_page_and_resolve_operations(monkeypatch, tmp_path: Path) -> None:
@@ -143,6 +149,19 @@ def test_memory_cli_page_and_resolve_operations(monkeypatch, tmp_path: Path) -> 
         "resolve_managed_agent_target",
         lambda **kwargs: target,
     )
+    # Exercise the gateway's typed memory methods on the fixture's private paths.
+    gateway = object.__new__(GatewayServiceRuntime)
+    monkeypatch.setattr(gateway, "_memory_paths", lambda: target.controller)
+    client = SimpleNamespace(
+        memory=gateway.memory,
+        write_memory_page=gateway.write_memory_page,
+        append_memory_page=partial(gateway.write_memory_page, append=True),
+        read_memory_page=gateway.read_memory_page,
+        resolve_memory_page_path=gateway.resolve_memory_page_path,
+        list_memory_pages=gateway.list_memory_pages,
+        delete_memory_page=gateway.delete_memory_page,
+    )
+    monkeypatch.setattr(memory_commands, "_memory_client", lambda _: client)
     runner = CliRunner()
 
     path_result = runner.invoke(

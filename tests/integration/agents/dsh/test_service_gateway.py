@@ -19,23 +19,24 @@ from houmao.agents.realm_controller.gateway_models import (
 from houmao.agents.realm_controller.gateway_service import GatewayServiceRuntime
 from houmao.agents.realm_controller.manifest import mutate_session_mailbox_binding
 from houmao.agents.realm_controller.owner_admission import reserve_owner_prompt
+from houmao.agents.realm_controller.runtime import resume_runtime_session
 from houmao.gateway.plugins import PluginDispatchError, PluginEvent
 from tests.integration.agents.dsh.conftest import ControlledModelGate
 from tests.integration.agents.dsh.test_current_home import _prepare_fixture
 from tests.unit.agents.realm_controller.test_gateway_support import _deliver_unread_mailbox_message
 
 
-def test_gateway_reconnects_to_exact_active_service_request(
+def test_signed_gateway_client_reconnects_to_exact_active_service_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     dsh_executable: Path,
     controlled_messages_server: tuple[str, list[dict[str, Any]]],
     controlled_model_gate: ControlledModelGate,
 ) -> None:
-    """A signed gateway restart preserves the original request, journal and connection."""
+    """A new signed client recovers the active request ID from native service evidence."""
 
     endpoint, requests = controlled_messages_server
-    run, prepare, launch = _prepare_fixture(
+    run, _, launch = _prepare_fixture(
         tmp_path,
         monkeypatch,
         dsh_executable,
@@ -47,8 +48,6 @@ def test_gateway_reconnects_to_exact_active_service_request(
     try:
         launch.launch_run(root, timeout=45)
         run = launch.load_run(root)
-        env = launch.run_environment(run)
-        scope = ["agents", "single", "--agent-id", run["identity"]["agent_id"]]
         client = launch.manager_gateway(run)
         service = client.get_service_state()
         assert service.can_accept_prompt_now is True
@@ -73,10 +72,6 @@ def test_gateway_reconnects_to_exact_active_service_request(
             client.control_prompt(GatewayPromptControlRequestV1(prompt="overlap must be refused"))
         assert refused.value.status_code == 409
 
-        prepare.manager_root_call([*scope, "gateway", "detach"], env=env)
-        attached = prepare.manager_root_call([*scope, "gateway", "attach", "--background"], env=env)
-        run["identity"]["gateway_port"] = attached["gateway_port"]
-        prepare.write_json(root / "run.json", run)
         client = launch.manager_gateway(run)
         reattached = client.get_service_state()
         assert reattached.service_incarnation == service.service_incarnation
@@ -159,9 +154,12 @@ def test_service_plugin_and_periodic_mail_use_the_same_owner_slot(
         env = launch.run_environment(run)
         agent_id = identity["agent_id"]
         manifest_path = Path(identity["manifest_path"])
-        prepare.manager_root_call(
-            ["agents", "single", "--agent-id", agent_id, "gateway", "detach"], env=env
-        )
+        # Move this fixture-owned listener into the test process to exercise its worker.
+        with prepare.command_environment(env):
+            controller = resume_runtime_session(
+                session_manifest_path=manifest_path, existing_only=True
+            )
+            assert controller._stop_gateway().status == "ok"
         address = "native-service@agents.localhost"
         _deliver_unread_mailbox_message(
             tmp_path, recipient_principal_id=agent_id, recipient_address=address

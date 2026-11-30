@@ -37,14 +37,14 @@ Select deployment settings in an owner-private JSON file. This example expects a
 ```
 
 ```bash
-houmao-mgr agents single --agent-name writer gateway attach --access-config "$access_file"
+houmao-mgr project agents launch --profile writer --gateway-access-config "$access_file"
 ```
 
 - The bind host and port describe the backend listener. The default bind is `127.0.0.1`. Use `0.0.0.0` only with explicit validated settings and a network boundary that protects the backend leg. Omit the port to let the OS assign it on first attach. Later equivalent attaches reuse the resolved port.
 - The owner-local connection uses `http://127.0.0.1:<resolved-port>` even if the bind is wildcard. An owner-loopback URL from another execution context belongs to that context.
 - The advertised base URL is the client endpoint. Configure the proxy to strip its prefix once, preserve the original `Host`, set `X-Forwarded-Proto: https` on the trusted backend leg, and preserve the method, raw query, and request bytes. Protect that leg with owner loopback or a verified deployment boundary. Publish the per-agent gateway through the proxy and keep global passive administration isolated.
 
-The endpoint descriptor at `GET /v1/endpoint` gives the advertised URL, target, live presence, current access requirements, and enabled public operations. Its `admin_mode` is `open`, `keyed`, or `unavailable`. The descriptor gives the `sshsig-v2` proof protocol and the challenge path. Registry metadata provides a locator and can lag membership changes. Live admission reads retained authority. Detach removes live endpoint publication and preserves the roster. Detach before reattaching with changed deployment settings.
+The endpoint descriptor at `GET /v1/endpoint` gives the advertised URL, target, live presence, current access requirements, and enabled public operations. Its `admin_mode` is `open`, `keyed`, or `unavailable`. The descriptor gives the `sshsig-v2` proof protocol and the challenge path. Registry metadata provides a locator and can lag membership changes. Live admission reads retained authority. The owner retains the roster across gateway loss. Select deployment settings at managed launch.
 
 Remote clients verify HTTPS through platform certificate trust or a deployment CA bundle provisioned independently of the endpoint. Clients can also select an exact numeric loopback HTTP URL for a configured encrypted tunnel. Gateway clients refuse redirects and retain the selected URL prefix. If endpoint or target identity changes, explicitly select a new binding. For owner-local admin commands, an optional `admin_signer_path` in the private access configuration selects an absolute private key path. The signer must belong to a current admin when keys are required.
 
@@ -174,7 +174,7 @@ For a browser and terminal in separate network namespaces, make the exact gatewa
 
 ## Open a Managed Tmux Terminal
 
-Run `houmao-mgr agents single --agent-id "$agent_id" gateway status` in the execution owner's context to find the running gateway port. If the gateway is detached, use `gateway attach` explicitly. Open the exact owner-local base URL, such as `http://127.0.0.1:43123/`.
+Run `houmao-mgr agents single --agent-id "$agent_id" gateway status` in the execution owner's context to find the running gateway port. If the managed gateway has died, recover it with a scoped `relaunch`. Open the exact owner-local base URL, such as `http://127.0.0.1:43123/`.
 
 **View tmux terminal** opens a read-only view of the recorded live terminal. Viewing on the direct owner-local gateway works regardless of roster mode. A service or native Web launch can expose its supervisor console, and a headless launch can expose its headless console. A native Web agent with both surfaces also shows **Open agent Web UI**.
 
@@ -214,7 +214,7 @@ The receipt reports how far the request reached. A handoff confirms delivery to 
 Public input is disabled by default and has a finite admission budget. The gateway marks input on these two routes as public even when a key holder sends it.
 
 ```bash
-curl --fail-with-body --cacert "$GATEWAY_CA" "$GATEWAY_URL/v1/messages" \
+curl --fail-with-body --cacert "$GATEWAY_CA" "$GATEWAY_URL/v1/public/notices" \
   --json '{"source_event_id":"mail-421","text":"A review request is available in the offline mailbox."}'
 curl --fail-with-body --cacert "$GATEWAY_CA" "$GATEWAY_URL/v1/public/prompt" \
   --json '{"source_event_id":"review-422","prompt":"If policy permits, review the public release notes and mail a brief summary to reviewer@example.org."}'
@@ -227,9 +227,9 @@ Busy or unavailable work is refused immediately and never queued for later dispa
 ## Use Private Mail From a Managed Session
 
 ```bash
-houmao-mgr agents self mail resolve-live
-houmao-mgr agents self mail status
-houmao-mgr agents self mail list --channel offline --expected-binding-id "$binding_id"
+houmao-mgr agents self email resolve-live
+houmao-mgr agents self email status
+houmao-mgr agents self email list --channel offline --expected-binding-id "$binding_id"
 ```
 
 The scoped self commands sign live private operations inside the CLI. Select the current channel and binding ID from scoped mailbox output. Admin callers can use their own bound signer. Owner-file paths on send, reply, and post require `mail.attachment.owner_file` on the same mailbox resource. See the mailbox facade for channel-specific behavior and the separately authorized manager path when the gateway is detached. [Gateway Mailbox Facade](mailbox-facade.md)

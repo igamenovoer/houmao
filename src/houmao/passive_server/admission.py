@@ -35,8 +35,8 @@ from houmao.gateway.access import (
 )
 from houmao.gateway.authorization_models import AuthorizationDecision, Permission
 from houmao.gateway.operations import (
+    email_query_error,
     CORE_OPERATIONS,
-    INTERRUPT,
     MAIL_ACTIONS,
     STATUS,
     WORK_REQUEST,
@@ -73,6 +73,18 @@ _BACKING = {
     ("POST", "/gateway/internal/headless-prompt"),
     ("POST", "/gateway/internal/interrupt"),
 }
+_RETIRED = {
+    ("POST", path)
+    for path in (
+        "/gateway/attach",
+        "/gateway/detach",
+        "/gateway/requests",
+        "/interrupt",
+        "/requests",
+        "/turns",
+        "/work-requests",
+    )
+}
 _PROOF_HEADERS = (CHALLENGE_HEADER, SIGNATURE_HEADER, RELAY_HEADER, BACKING_HEADER)
 
 
@@ -85,7 +97,9 @@ class PassiveOperation:
     selector: Literal["turn", "prompt", "work-request"] | None = None
     additional_permissions: tuple[Permission, ...] = ()
 
-    def permissions(self, body: bytes, *, channel: str | None) -> tuple[Permission, ...]:
+    def permissions(
+        self, body: bytes, *, channel: str | None, query: str = ""
+    ) -> tuple[Permission, ...]:
         """Check local intent or evaluate the explicit set of proxy operations."""
 
         if self.selector == "work-request":
@@ -119,7 +133,7 @@ class PassiveOperation:
         return tuple(
             permission
             for _method, operation in self.downstream
-            for permission in operation.bind_channel(channel).permissions(body)
+            for permission in operation.bind_channel(channel).permissions(body, query=query)
         )
 
 
@@ -169,7 +183,8 @@ _OPERATIONS = {
             ("GET", "/native-home"),
             ("GET", "/control/headless/state"),
             ("POST", "/control/headless/next-prompt-session"),
-            ("POST", "/requests"),
+            ("POST", "/work-requests"),
+            ("POST", "/control/interrupt"),
             ("POST", "/control/prompt"),
             ("POST", "/control/send-keys"),
             *((method, "/mail-notifier/{channel}") for method in ("GET", "PUT", "DELETE")),
@@ -197,13 +212,16 @@ _OPERATIONS = {
             ("POST", "/tui/note-prompt"),
         )
     },
-    ("POST", "/gateway/attach"): _local("gateway", "gateway.attach"),
-    ("POST", "/gateway/detach"): _local("gateway", "gateway.detach"),
     **{
         (method, path): _proxy(method, f"/v1{path}")
         for method, path in (
-            ("GET", "/mail/status"),
-            *(("POST", f"/mail/{{channel}}/{action}") for action in MAIL_ACTIONS),
+            ("GET", "/email/status"),
+            ("GET", "/email/{channel}/messages"),
+            *(
+                ("POST", f"/email/{{channel}}/{action}")
+                for action in MAIL_ACTIONS
+                if action != "list"
+            ),
             *((method, "/mail/online/binding") for method in ("GET", "PUT", "DELETE")),
             ("POST", "/mail/online/binding/refresh"),
             ("POST", "/mail/online/binding/reconnect"),
@@ -227,15 +245,7 @@ _OPERATIONS = {
         ("GET", path): _local("agent", "agent.history.read")
         for path in ("/history", "/managed-history")
     },
-    ("POST", "/requests"): PassiveOperation(
-        selector="prompt", downstream=(_gateway_operation("POST", "/v1/requests"),)
-    ),
-    ("POST", "/work-requests"): PassiveOperation(WORK_REQUEST, selector="work-request"),
-    ("POST", "/interrupt"): PassiveOperation(
-        INTERRUPT, downstream=(_gateway_operation("POST", "/v1/requests"),)
-    ),
     ("POST", "/stop"): _local("agent", "agent.stop"),
-    ("POST", "/turns"): PassiveOperation(selector="turn"),
     ("GET", "/turns/{turn_id}"): _local("agent", "agent.turn.read"),
     ("GET", "/turns/{turn_id}/events"): _local("agent", "agent.turn.events.read"),
     ("GET", "/turns/{turn_id}/artifacts/{name}"): _local("agent", "agent.turn.artifact.read"),
@@ -272,7 +282,7 @@ CURRENT_ADMISSION: ContextVar[PassiveAdmission | None] = ContextVar(
 
 def passive_route_operation(
     method: str, path: str
-) -> PassiveOperation | Literal["public", "backing"]:
+) -> PassiveOperation | Literal["public", "backing", "retired"]:
     """Select the declared effect for every selected-agent route."""
 
     key = method, path.removeprefix(_PREFIX)
@@ -280,6 +290,8 @@ def passive_route_operation(
         return "public"
     if key in _BACKING:
         return "backing"
+    if key in _RETIRED:
+        return "retired"
     if key not in _OPERATIONS:
         raise RuntimeError(f"Missing passive target operation for {method} {path}")
     return _OPERATIONS[key]
@@ -327,6 +339,12 @@ def proof_failure(
 ) -> JSONResponse:
     """Return a safe admission result applicable to this ingress."""
 
+    if exc.code in {"email_list_body", "invalid_email_query"}:
+        return JSONResponse(
+            status_code=422,
+            content=email_query_error(exc.code),
+            headers={"Cache-Control": "no-store"},
+        )
     status = exc.status_code
     detail = {
         401: "Caller proof is required or invalid",
@@ -457,6 +475,8 @@ class PassiveTargetRoute(APIRoute):
             """Resolve the target, admit the caller, then run the matched operation."""
 
             operation = operations[request.method]
+            if operation == "retired":
+                return await handler(request)
             if operation == "public":
                 if any(name in request.headers for name in _PROOF_HEADERS):
                     return proof_failure(None, GatewayAccessError(401, "invalid_proof"))
@@ -532,16 +552,21 @@ async def _admit_request(
         raise GatewayAccessError(401, "invalid_proof")
     issuer = ingress_issuer(request, base_url) if challenge_id is not None else base_url
     body = await read_bound_body(request)
+    binding = bind_request(request, body)
     grant = await run_in_threadpool(
         target.policy.admit,
-        lambda: operation.permissions(body, channel=request.path_params.get("channel")),
+        lambda: operation.permissions(
+            body, channel=request.path_params.get("channel"), query=binding.query
+        ),
         issuer=issuer,
-        request=bind_request(request, body),
+        request=binding,
         challenge_id=challenge_id,
         signature=signature,
     )
     if not isinstance(grant, AuthorizationDecision):
         raise GatewayAccessError(403, "insufficient_authority")
+    for _method, downstream in operation.downstream:
+        downstream.validate_admitted_input(body, binding.query)
     return PassiveAdmission(target, grant, _relay_operations(operation, request)), (
         _request_with_body(request, body)
     )

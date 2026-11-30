@@ -23,4 +23,4 @@ If the request does not map cleanly to this workflow, use the native planning to
 
 - DO NOT treat this action as unread-state inspection.
 - DO NOT mark messages read, archived, or deleted from this action.
-- DO NOT switch to `houmao-mgr agents self mail ...` or `houmao-mgr agents single ... mail ...` unless the user actually needs actor-scoped mailbox participation state.
+- DO NOT switch to `houmao-mgr agents self email ...` or `houmao-mgr agents single ... email ...` unless the user actually needs actor-scoped mailbox participation state.

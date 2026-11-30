@@ -43,7 +43,7 @@ pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox offline join \
   --mailbox-root "$HOUMAO_GLOBAL_MAILBOX_DIR" \
   --address research@houmao.localhost
 pixi run houmao-mgr agents single --agent-id "$agent_id" mailbox offline status
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail status
+pixi run houmao-mgr agents single --agent-id "$agent_id" email status
 ```
 
 Another agent cannot claim an occupied address. Repeating the same owner/address join preserves the confirmed registration. Explicit `mailbox offline leave` releases the address; stopping the body or attaching online mail does not.
@@ -53,10 +53,10 @@ Another agent cannot claim an occupied address. Repeating the same owner/address
 Use `agents self` inside the owning managed session, or `agents single` with an explicit selector elsewhere:
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail resolve-live
+pixi run houmao-mgr agents single --agent-id "$agent_id" email resolve-live
 ```
 
-`resolve-live` returns `mailboxes.offline` and `mailboxes.online` slot summaries, their revisions, canonical mail identity, and an optional exact `gateway.base_url`. The gateway `GET /v1/mail/status` response has direct `offline` and `online` channel entries. For example:
+`resolve-live` returns `mailboxes.offline` and `mailboxes.online` slot summaries, their revisions, canonical mail identity, and an optional exact `gateway.base_url`. The gateway `GET /v1/email/status` response has direct `offline` and `online` channel entries. For example:
 
 ```json
 {
@@ -86,25 +86,25 @@ Record the selected channel's `binding_id` as `binding_id`. HTTP lifecycle reque
 The recipient in this example must already have an offline registration in the selected registry:
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail list \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email list \
   --channel offline --expected-binding-id "$binding_id" --limit 10
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail send \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email send \
   --channel offline --expected-binding-id "$binding_id" \
   --to orchestrator@houmao.localhost --subject "Review request" \
   --body-content "Please review the current parser mismatch."
 ```
 
-The send receipt gives the status and a top-level scoped reference. Use `mail peek` on the sender's binding to inspect the sent copy. In the processing commands below, set `message_ref` to the opaque reference from the inbox list. The reply receipt has its own reference for the new message.
+The send receipt gives the status and a top-level scoped reference. Use `email peek` on the sender's binding to inspect the sent copy. In the processing commands below, set `message_ref` to the opaque reference from the inbox list. The reply receipt has its own reference for the new message.
 
 ```bash
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail peek \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email peek \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail read \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email read \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail reply \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email reply \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref" \
   --body-content "Review completed."
-pixi run houmao-mgr agents single --agent-id "$agent_id" mail archive \
+pixi run houmao-mgr agents single --agent-id "$agent_id" email archive \
   --channel offline --expected-binding-id "$binding_id" --message-ref "$message_ref"
 ```
 
@@ -112,22 +112,17 @@ pixi run houmao-mgr agents single --agent-id "$agent_id" mail archive \
 
 Use `--body-file` instead of `--body-content` for a file-backed body and repeat `--attach` for attachments. Remote offline attachment content transfers through the registry API; the registry never opens a sender-host path as its own path.
 
-Local filesystem mail also supports operator-origin `mail post --channel offline`. Its sender is the reserved `HOUMAO-operator@houmao.localhost`; online providers and remote member backends report unsupported operations explicitly.
+Local filesystem mail also supports operator-origin `email post --channel offline`. Its sender is the reserved `HOUMAO-operator@houmao.localhost`; online providers and remote member backends report unsupported operations explicitly.
 
 ## Gateway Requests and Reminders
 
-Use the exact gateway URL from discovery. Mail schema version 3 requires the selected binding even for a fresh send or post:
+Use the exact gateway URL and binding from discovery. List messages with a signed GET and include the binding, box, and filters in its query.
 
-```json
-{
-  "schema_version": 3,
-  "expected_binding_id": "registration-a",
-  "box": "inbox",
-  "limit": 10
-}
+```http
+GET /v1/email/offline/messages?expected_binding_id=registration-a&box=inbox&limit=10
 ```
 
-Send that body to `POST /v1/mail/offline/list`. Other lifecycle actions use `/v1/mail/{channel}/...`; references remain scoped to the same owner, channel, and binding.
+For a fresh send or post, include `expected_binding_id` in the typed POST body. Message references remain scoped to their owner, channel, and binding.
 
 Enable periodic reminders separately for a channel:
 
@@ -138,6 +133,6 @@ pixi run houmao-mgr agents single --agent-id "$agent_id" gateway mail-notifier e
 
 Eligible unchanged inbox work keeps producing reminders while the body is ready. Agent rounds carry the channel, expected binding, and exact gateway URL. They process one round and stop; they do not start their own polling loop. Independent channel settings use `/v1/mail-notifier/{channel}`.
 
-Verified manager or gateway execution returns `authoritative: true`. A TUI fallback returns submission-only results with `authoritative: false`; verify those outcomes through supported mailbox state before treating the action as complete.
+A confirmed write reports `authoritative: true` and the original binding. Use the receipt’s scoped reference to inspect the stored message.
 
 Continue with [Common Workflows](operations/common-workflows.md), [Runtime Contracts](contracts/runtime-contracts.md), or [Offline Registry Setup](operations/offline-registry.md).

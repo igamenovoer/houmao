@@ -63,11 +63,11 @@ Prepare backend resources and credentials before entering this mutation boundary
 
 ## Discovery and Operations
 
-Use `pixi run houmao-mgr agents self mail resolve-live` inside the owning session. Select another target with `pixi run houmao-mgr agents single --agent-id <id> mail resolve-live`. Both this resolver and `mail status` summarize the two channels and derived canonical mail identity. The resolver returns the exact live `gateway.base_url` when available.
+Use `pixi run houmao-mgr agents self email resolve-live` inside the owning session. Select another target with `pixi run houmao-mgr agents single --agent-id <id> email resolve-live`. Both this resolver and `email status` summarize the two channels and derived canonical mail identity. The resolver returns the exact live `gateway.base_url` when available.
 
 Each channel summary contains its slot revision, optional owner/channel/binding/address scope, and availability. A failed channel remains visible independently of the other channel. Public discovery omits credential files, credential references, account login names, authorization headers, and secret resolution inputs.
 
-Every lifecycle action selects `--channel offline|online`; the gateway equivalents use `/v1/mail/{channel}/list|peek|read|send|post|reply|mark|move|archive`. Each request also carries the expected binding ID resolved for that operation or supplied in the current agent round. Fresh sends and posts require this check even though they have no existing message reference.
+Select `--channel offline|online` and the expected binding ID. The gateway lists messages with `GET /v1/email/{channel}/messages`, including `expected_binding_id`, filters, and pagination in the signed query. For writes or selected-message actions, send the binding and reference in the typed action body under `/v1/email/{channel}/`.
 
 Opaque message and thread references carry owner, channel, and binding scope. An old account's reference cannot target a new account with the same provider message ID. Replies stay in their original channel. Mixed-channel recipients fail before side effects. The canonical mail identity never overrides explicit scope.
 
@@ -79,7 +79,7 @@ Notifier configuration, interval, appendix, audit, and one-shot compaction state
 
 Unchanged eligible inbox work continues producing periodic reminders. Readiness, pending-input, hook, and terminal admission gates remain shared so simultaneous channel reminders cannot overlap terminal work. Changing canonical mail identity alone does not reset compaction state.
 
-The installed agent skill pack routes ordinary mail through `$houmao-agent-entrypoint agent-email-comms` and notifier rounds through `$houmao-agent-entrypoint process-emails-via-gateway`. Each round carries its channel, expected binding, and exact gateway URL. When the required native skill siblings are absent, the maintained API instructions remain usable without relying on native skill hot reload. A submission-only TUI fallback remains non-authoritative until verified through supported mailbox state.
+The installed agent skill pack routes ordinary mail through `$houmao-agent-entrypoint agent-email-comms` and notifier rounds through `$houmao-agent-entrypoint process-emails-via-gateway`. Each round carries its channel, expected binding, and exact gateway URL. When the required native skill siblings are absent, the maintained API instructions remain usable without relying on native skill hot reload.
 
 ## Source References
 

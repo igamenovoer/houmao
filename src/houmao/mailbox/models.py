@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import parse_qsl, urlencode
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from houmao.agents.mailbox_runtime_models import MailboxTransport
 from houmao.mailbox.protocol import (
@@ -166,17 +167,45 @@ class MailboxBackendStatusV1(_StrictGatewayModel):
 
 
 class GatewayMailListRequestV1(_StrictGatewayModel):
-    """`POST /v1/mail/list` request body."""
+    """Signed query for GET /v1/email/{channel}/messages."""
 
     expected_binding_id: str = Field(min_length=1)
-    schema_version: int = Field(default=GATEWAY_MAIL_SCHEMA_VERSION)
+    schema_version: int = Field(default=GATEWAY_MAIL_SCHEMA_VERSION, strict=False)
     box: str = "inbox"
     read_state: GatewayMailReadFilter = "any"
     answered_state: GatewayMailAnsweredFilter = "any"
-    archived: bool | None = None
-    limit: int = Field(default=50, ge=1, le=200)
+    archived: bool | None = Field(default=None, strict=False)
+    limit: int = Field(default=50, ge=1, le=200, strict=False)
     since: str | None = None
     cursor: str | None = Field(default=None, min_length=1, max_length=16384)
+
+    @classmethod
+    def from_query(cls, query: str) -> "GatewayMailListRequestV1":
+        """Parse each signed query field once and reject ambiguous binding or filters."""
+
+        pairs = parse_qsl(
+            query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            encoding="utf-8",
+            errors="strict",
+            max_num_fields=len(cls.model_fields),
+        )
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate email query parameter")
+        return cls.model_validate_strings(values)
+
+    def to_query(self) -> str:
+        """Encode the validated query exactly once for transport and caller proof."""
+
+        fields = self.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+        return urlencode(
+            {
+                key: str(value).lower() if isinstance(value, bool) else value
+                for key, value in fields.items()
+            }
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -204,7 +233,7 @@ class GatewayMailListRequestV1(_StrictGatewayModel):
 
 
 class GatewayMailListResponseV1(_StrictGatewayModel):
-    """`POST /v1/mail/list` response body."""
+    """Bounded email message page."""
 
     schema_version: int = Field(default=GATEWAY_MAIL_SCHEMA_VERSION)
     transport: MailboxTransport

@@ -103,6 +103,7 @@ class HeadlessRunResult:
     status_path: Path | None = None
     process_path: Path | None = None
     canonical_path: Path | None = None
+    pane_process: tuple[int, str] | None = None
     process_metadata: HeadlessProcessMetadata | None = None
     completion_source: str = "direct_process"
     turn_id: str | None = None
@@ -656,6 +657,12 @@ class HeadlessCliRunner:
                         "-t",
                         pane_target,
                         pane_command,
+                        ";",
+                        "display-message",
+                        "-p",
+                        "-t",
+                        pane_target,
+                        "#{pane_pid}",
                     ]
                 )
             except (TmuxCommandError, BackendExecutionError) as exc:
@@ -670,6 +677,14 @@ class HeadlessCliRunner:
                     f"stable {HEADLESS_AGENT_WINDOW_NAME} surface: {detail}"
                 )
 
+            # Observe the shell that tmux actually installed in this respawn command batch.
+            # Its exec into the idle shell preserves this PID and process birth across completion.
+            raw_pid = launch.stdout.strip()
+            pane_process = None
+            if raw_pid.isdigit():
+                pane_pid = int(raw_pid)
+                if birth := _dispatch_origin_birth_token(pane_pid):
+                    pane_process = (pane_pid, birth)
             self._active_tmux_session_name = tmux_session_name
             self._active_tmux_pane_target = pane_target
             self._active_tmux_wait_signal = wait_signal
@@ -805,6 +820,7 @@ class HeadlessCliRunner:
                 stderr_path=stderr_path,
                 status_path=status_path,
                 process_path=process_path,
+                pane_process=pane_process,
                 canonical_path=canonical_path if canonical_path.exists() else None,
                 process_metadata=process_metadata,
                 completion_source=completion_source,

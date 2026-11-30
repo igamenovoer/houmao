@@ -21,7 +21,7 @@ from houmao.execution.models import ExecutionBindingV1
 
 from .agent_identity import normalize_managed_agent_id, normalize_managed_agent_name
 from .errors import SessionManifestError
-from .models import BackendKind, CaoParsingMode, RoleInjectionMethod
+from .models import BackendKind, CaoParsingMode, GatewayMode, RoleInjectionMethod
 from houmao.agents.realm_controller.run_modes import (
     RunMode,
     human_surface_for_mode,
@@ -703,6 +703,7 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
 
     schema_version: Literal[6]
     backend: BackendKind
+    gateway_mode: GatewayMode = "managed"
     mode: RunMode
     tool: str
     role_name: str

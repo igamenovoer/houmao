@@ -37,7 +37,7 @@ For verified self, use `agents self home`, `agents self refresh --check`, or `ag
 
 `refresh --check` observes without requesting a reload. The common-plugin view covers skills and MCP. Use the body's native facilities for native-special-plugin inspection. A supported refresh may reload those extensions as a side effect.
 
-Report each resource as current, pending, or unknown according to the observed scope. Carry forward health and native settlement when reported. Automatic discovery may report a next-step, next-turn, or next-load boundary. A busy self refresh cannot finish inside the turn that requested it. Qualified local inspection and no-op or automatic results can work with the gateway detached. Mutating reload requires an attached gateway.
+Report each resource as current, pending, or unknown according to the observed scope. Carry forward health and native settlement when reported. Automatic discovery may report a next-step, next-turn, or next-load boundary. A busy self refresh cannot finish inside the turn that requested it. Bare agents allow qualified local inspection. Managed live operations and mutating reloads require the running gateway.
 
 After an uncertain response, observe freshness and readiness again. If the runtime reports a restart requirement or the caller needs launch-derived inputs regenerated, explain the result and obtain a separate relaunch decision. Its conversation policy applies.
 

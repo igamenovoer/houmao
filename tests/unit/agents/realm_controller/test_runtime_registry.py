@@ -354,6 +354,13 @@ def test_start_resume_send_prompt_and_stop_refresh_registry(
         lambda **kwargs: True,
     )
 
+    monkeypatch.setattr(
+        runtime_module,
+        "_attach_gateway_for_controller",
+        lambda *args, **kwargs: GatewayControlResult(
+            status="ok", action="gateway_attach", detail="synthetic listener"
+        ),
+    )
     controller = start_runtime_session(
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
@@ -686,6 +693,7 @@ def test_resume_stopped_runtime_session_revives_headless_runtime(
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -796,6 +804,7 @@ def test_stopped_revival_uses_saved_mode_and_relaunch_policy_after_profile_edit(
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -919,6 +928,7 @@ def test_start_runtime_session_persists_managed_force_mode_in_launch_metadata(
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -973,6 +983,13 @@ def test_start_runtime_session_seeds_gateway_defaults_from_manifest_extra(
         lambda **kwargs: True,
     )
 
+    monkeypatch.setattr(
+        runtime_module,
+        "_attach_gateway_for_controller",
+        lambda *args, **kwargs: GatewayControlResult(
+            status="ok", action="gateway_attach", detail="synthetic listener"
+        ),
+    )
     controller = start_runtime_session(
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
@@ -1028,6 +1045,7 @@ def test_external_launch_authority_defers_runtime_publish_but_stop_preserves_sto
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -1098,6 +1116,7 @@ def test_send_prompt_preserves_success_when_registry_refresh_fails(
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -1155,6 +1174,7 @@ def test_stop_preserves_success_when_registry_cleanup_fails(
     )
 
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -1213,6 +1233,7 @@ def test_refresh_mailbox_bindings_preserves_success_when_registry_refresh_fails(
 
     associate_registry_store(registry_root, tmp_path / "mail-old")
     controller = start_runtime_session(
+        gateway_auto_attach=False,
         agent_def_dir=agent_def_dir,
         brain_manifest_path=brain_manifest_path,
         role_name="r",
@@ -1240,7 +1261,7 @@ def test_refresh_mailbox_bindings_preserves_success_when_registry_refresh_fails(
     assert "reconcile" in warnings[0]
 
 
-def test_attach_and_detach_gateway_refreshes_registry_payload(
+def test_gateway_birth_and_stop_refresh_registry_payload(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1267,27 +1288,7 @@ def test_attach_and_detach_gateway_refreshes_registry_payload(
     )
     monkeypatch.setattr(runtime_module, "tmux_session_exists_shared", lambda **_: False)
 
-    controller = start_runtime_session(
-        agent_def_dir=agent_def_dir,
-        brain_manifest_path=brain_manifest_path,
-        role_name="r",
-        runtime_root=runtime_root,
-        backend="claude_headless",
-        working_directory=tmp_path,
-        agent_name="gpu",
-    )
-    paths = gateway_paths_from_manifest_path(controller.manifest_path)
-    assert paths is not None
-    access = gateway_access_for_manifest(controller.manifest_path)
-    assert access.store.snapshot().admin_mode == "open"
-    descriptor = GatewayEndpointDescriptor(
-        protocol="v1",
-        target=access.target,
-        presence_id="fixture-instance",
-        advertised_url="https://gateway.example.org/agents/gpu",
-        admin_mode="open",
-        public_operations=("messages", "public_prompt"),
-    )
+    descriptor: GatewayEndpointDescriptor | None = None
 
     def _fake_attach_gateway_for_controller(
         controller: Any,
@@ -1300,8 +1301,21 @@ def test_attach_and_detach_gateway_refreshes_registry_payload(
         plugin_config_overrides: object | None = None,
         access_config: object | None = None,
     ) -> GatewayControlResult:
+        nonlocal descriptor
+        paths = gateway_paths_from_manifest_path(controller.manifest_path)
+        assert paths is not None
+        access = gateway_access_for_manifest(controller.manifest_path)
+        assert access.store.snapshot().admin_mode == "open"
+        descriptor = GatewayEndpointDescriptor(
+            protocol="v1",
+            target=access.target,
+            presence_id="fixture-instance",
+            advertised_url="https://gateway.example.org/agents/gpu",
+            admin_mode="open",
+            public_operations=("messages", "public_prompt"),
+        )
+
         del (
-            controller,
             host_override,
             port_override,
             execution_mode_override,
@@ -1334,8 +1348,17 @@ def test_attach_and_detach_gateway_refreshes_registry_payload(
         _fake_attach_gateway_for_controller,
     )
 
-    attach_result = controller.attach_gateway()
-    assert attach_result.status == "ok"
+    controller = start_runtime_session(
+        agent_def_dir=agent_def_dir,
+        brain_manifest_path=brain_manifest_path,
+        role_name="r",
+        runtime_root=runtime_root,
+        backend="claude_headless",
+        working_directory=tmp_path,
+        agent_name="gpu",
+    )
+    paths = gateway_paths_from_manifest_path(controller.manifest_path)
+    assert paths is not None
 
     attached_record = resolve_live_agent_record("gpu")
     assert attached_record is not None
@@ -1365,9 +1388,9 @@ def test_attach_and_detach_gateway_refreshes_registry_payload(
         _fake_detach_gateway_for_controller,
     )
 
-    detach_result = controller.detach_gateway()
-    assert detach_result.status == "ok"
+    stopped = controller.stop()
+    assert stopped.status == "ok"
 
-    detached_record = resolve_live_agent_record("gpu")
+    detached_record = load_managed_agent_record_by_agent_id(controller.agent_id)
     assert detached_record is not None
     assert detached_record.gateway is None

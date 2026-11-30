@@ -10,7 +10,15 @@ from houmao.agents.realm_controller.backends.headless_output import (
     HeadlessDisplayStyle,
 )
 from houmao.agents.realm_controller.errors import LaunchPlanError, SessionManifestError
-from houmao.agents.realm_controller.gateway_access_runtime import load_gateway_admin_seed
+from houmao.agents.realm_controller.gateway_access_runtime import (
+    load_gateway_access_config,
+    load_gateway_admin_seed,
+)
+from houmao.gateway.plugins import GatewayPluginConfiguration, PluginConfigurationError
+from houmao.gateway.plugins.configuration import (
+    apply_plugin_config_overrides,
+    parse_plugin_config_overrides,
+)
 from houmao.agents.realm_controller.run_modes import RUN_MODES, RunMode, resolve_run_mode
 from houmao.execution.tmux_selection import TMUX_SERVER_MODES, TmuxServerMode
 from houmao.project.launch_request import ProjectLaunchRequest
@@ -1922,7 +1930,7 @@ def easy_instance_group() -> None:
 @click.option(
     "--no-gateway",
     is_flag=True,
-    help="Skip the default launch-time gateway attach for this instance.",
+    help="Launch a permanently bare agent with same-host control and one-off email.",
 )
 @click.option(
     "--gateway-port",
@@ -1933,7 +1941,24 @@ def easy_instance_group() -> None:
 @click.option(
     "--gateway-background",
     is_flag=True,
-    help="Run the auto-attached gateway as a detached background process for this launch.",
+    help="Run the launch-coupled gateway in the background.",
+)
+@click.option(
+    "--plugins-config",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Versioned gateway plugin selection for this launch.",
+)
+@click.option(
+    "--plugin-config-override",
+    "plugin_config_overrides",
+    multiple=True,
+    metavar="INSTANCE=JSON",
+    help="Override settings on a selected plugin instance.",
+)
+@click.option(
+    "--gateway-access-config",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Private owner-side gateway deployment configuration.",
 )
 @click.option(
     "--gateway-admin-seed",
@@ -2067,6 +2092,9 @@ def launch_easy_instance_command(
     force_mode: str | None,
     executor: str | None,
     gateway_admin_seed_path: Path | None = None,
+    plugins_config: Path | None = None,
+    plugin_config_overrides: tuple[str, ...] = (),
+    gateway_access_config: Path | None = None,
     tool_params: str | None = None,
     headless_display_style: HeadlessDisplayStyle | None = None,
     headless_display_detail: HeadlessDisplayDetail | None = None,
@@ -2099,6 +2127,23 @@ def launch_project_agent(
         raise click.ClickException(str(exc)) from None
     overlay = _ensure_project_overlay(project_dir=project_dir)
     gateway_admin_seed = None
+    try:
+        gateway_plugins = (
+            GatewayPluginConfiguration.from_file(overlay.project_root / request.plugins_config)
+            if request.plugins_config
+            else None
+        )
+        if request.plugin_config_overrides:
+            gateway_plugins = apply_plugin_config_overrides(
+                gateway_plugins, parse_plugin_config_overrides(request.plugin_config_overrides)
+            )
+        deployment = (
+            load_gateway_access_config(overlay.project_root / request.gateway_access_config)
+            if request.gateway_access_config
+            else None
+        )
+    except (SessionManifestError, PluginConfigurationError) as exc:
+        raise click.ClickException(str(exc)) from None
     if request.gateway_admin_seed_path is not None:
         try:
             gateway_admin_seed = load_gateway_admin_seed(
@@ -2132,9 +2177,8 @@ def launch_project_agent(
     managed_header_section_overrides = _managed_header_section_policy_from_options(
         request.managed_header_section
     )
-    default_gateway_auto_attach = True
-    default_gateway_host: str | None = "127.0.0.1"
-    default_gateway_port: int | None = 0
+    default_gateway_host = "127.0.0.1"
+    default_gateway_port = 0
     stored_mode: RunMode | None = None
     stored_display_style: HeadlessDisplayStyle | None = None
     stored_display_detail: HeadlessDisplayDetail | None = None
@@ -2195,12 +2239,7 @@ def launch_project_agent(
                     "Project profile has invalid Agent Definition deployment metadata."
                 )
             agent_definition_deployment = dict(raw_agent_definition_deployment)
-        if posture_payload.get("gateway_auto_attach") is False:
-            default_gateway_auto_attach = False
-            default_gateway_port = None
-            default_gateway_host = None
         if posture_payload.get("gateway_port") is not None:
-            default_gateway_auto_attach = True
             default_gateway_port = int(posture_payload["gateway_port"])
             default_gateway_host = str(posture_payload.get("gateway_host") or "127.0.0.1")
         try:
@@ -2308,36 +2347,11 @@ def launch_project_agent(
         if value is not None and not isinstance(value, (str, int, float, bool)):
             raise click.ClickException(f"`--runtime-set {key}` must use one JSON scalar value.")
         instance_runtime_values[key] = value
-    gateway_auto_attach = default_gateway_auto_attach
-    requested_gateway_port = default_gateway_port if gateway_auto_attach else None
-    gateway_host = default_gateway_host if gateway_auto_attach else None
-    if request.no_gateway:
-        gateway_auto_attach = False
-        requested_gateway_port = None
-        gateway_host = None
-    elif request.gateway_port is not None:
-        gateway_auto_attach = True
-        requested_gateway_port = request.gateway_port
-        gateway_host = default_gateway_host or "127.0.0.1"
-    elif request.gateway_background:
-        gateway_auto_attach = True
-        if requested_gateway_port is None:
-            requested_gateway_port = 0
-        if gateway_host is None:
-            gateway_host = "127.0.0.1"
-    elif gateway_tui_tracking_timing_overrides.has_values():
-        gateway_auto_attach = True
-        if requested_gateway_port is None:
-            requested_gateway_port = 0
-        if gateway_host is None:
-            gateway_host = "127.0.0.1"
+    gateway_auto_attach = not request.no_gateway
     requested_gateway_port = (
-        requested_gateway_port
-        if requested_gateway_port is not None
-        else 0
-        if gateway_auto_attach
-        else None
+        (request.gateway_port or default_gateway_port) if gateway_auto_attach else None
     )
+    gateway_host = default_gateway_host if gateway_auto_attach else None
     gateway_execution_mode: GatewayCurrentExecutionMode | None = (
         "detached_process"
         if gateway_auto_attach and request.gateway_background
@@ -2365,8 +2379,10 @@ def launch_project_agent(
         launch_env_overrides=launch_env_overrides,
         gateway_auto_attach=gateway_auto_attach,
         gateway_admin_seed=gateway_admin_seed,
-        gateway_host=gateway_host,
-        gateway_port=requested_gateway_port,
+        gateway_plugins=gateway_plugins,
+        gateway_access_config=deployment,
+        gateway_host=None if deployment else gateway_host,
+        gateway_port=request.gateway_port if deployment else requested_gateway_port,
         gateway_execution_mode=gateway_execution_mode,
         gateway_tui_tracking_timing_overrides=(
             gateway_tui_tracking_timing_overrides

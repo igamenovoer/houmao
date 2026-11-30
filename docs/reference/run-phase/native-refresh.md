@@ -52,7 +52,7 @@ Relaunch remains manifest-backed and can regenerate launch-derived material. Its
 
 The owning gateway exposes `GET /v1/native-home`, read-only `GET /v1/control/refresh`, and observe-first `POST /v1/control/refresh`. The passive server mirrors them under `/houmao/agents/{agent_ref}/gateway/`. GET returns a normal typed observation when freshness is pending or unknown. POST preserves typed action statuses and partial effects; the proxy adds no activation, retry, or freshness evaluation.
 
-Without an attached gateway, qualified local inspection and no-op/automatic results remain available. Mutating refresh requires explicit gateway attachment. An attached but unavailable gateway is not permission to bypass its authority.
+Managed native-home and refresh operations require the live gateway. After gateway loss, inspect saved artifacts or relaunch. An explicitly bare agent supports qualified local reads and automatic/no-op refresh observations. Native reload requires a managed launch.
 
 The manager and passive server verify that the reached gateway belongs to the selected native execution. Later requests carry a captured identity precondition, so port reuse or agent replacement cannot silently retarget refresh. Authentication and preflight consume the original refresh deadline; expiry prevents a later native handoff.
 

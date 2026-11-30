@@ -302,7 +302,7 @@ def test_headless_runner_preserves_current_provider_raw_records_while_canonicali
     def _fake_run_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
         if args[:1] == ["respawn-pane"]:
             subprocess.run(
-                ["bash", "-lc", str(args[-1])],
+                ["bash", "-lc", str(args[4])],
                 cwd=tmp_path,
                 env={**os.environ, "SHELL": str(idle_shell)},
                 text=True,
@@ -367,7 +367,7 @@ def test_headless_runner_tmux_persists_process_metadata(
         tmux_calls.append(list(args))
         if args[:1] == ["respawn-pane"]:
             subprocess.Popen(
-                ["bash", "-lc", str(args[-1])],
+                ["bash", "-lc", str(args[4])],
                 cwd=tmp_path,
                 env={**os.environ, "SHELL": str(idle_shell)},
                 stdout=subprocess.DEVNULL,
@@ -445,7 +445,7 @@ def test_headless_runner_tmux_mirrors_output_to_console_and_files(
         tmux_calls.append(list(args))
         if args[:1] == ["respawn-pane"]:
             result = subprocess.run(
-                ["bash", "-lc", str(args[-1])],
+                ["bash", "-lc", str(args[4])],
                 cwd=tmp_path,
                 env={**os.environ, "SHELL": str(idle_shell)},
                 text=True,
@@ -513,7 +513,7 @@ def test_headless_runner_tmux_reuses_stable_agent_pane_across_turns(
         if args[:1] == ["respawn-pane"]:
             respawn_targets.append(args[3])
             subprocess.run(
-                ["bash", "-lc", str(args[-1])],
+                ["bash", "-lc", str(args[4])],
                 cwd=tmp_path,
                 env={**os.environ, "SHELL": str(idle_shell)},
                 text=True,
@@ -605,7 +605,7 @@ def test_headless_runner_tmux_bridge_preserves_raw_stdout_and_writes_canonical_e
             assert len(files) == 1 and files[0].stat().st_mode & 0o777 == 0o600
             assert json.loads(files[0].read_text())["FIXTURE_SECRET"] == "synthetic-bridge-secret"
             result = subprocess.run(
-                ["bash", "-lc", str(args[-1])],
+                ["bash", "-lc", str(args[4])],
                 cwd=tmp_path,
                 env={**os.environ, "SHELL": str(idle_shell)},
                 text=True,

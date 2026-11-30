@@ -48,7 +48,7 @@ For Kimi managed automation, use the Houmao prompt-mode contract: store or pass 
 
 The preferred operator/API surface is `houmao-mgr` for local workflows plus `houmao-passive-server` for API-based coordination.
 
-For pair-managed agents, the supported operator surface is the managed-agent command family on `houmao-mgr` and the matching `/houmao/agents/*` server routes. When an attached gateway is healthy, those same commands automatically gain richer live backing behavior such as gateway-owned admission, queueing, and live state projection without changing the public CLI shape.
+Managed agents expose live control through their gateway and the matching passive-server proxy. A bare launch supports same-host immediate control and one-off email.
 
 Within that pair, `houmao-mgr` is split deliberately:
 
@@ -90,9 +90,9 @@ Managed-agent memory commands live under `houmao-mgr agents single ... memory ..
 
 For managed agents, the public gateway control surface lives on `houmao-mgr agents single ... gateway ...` for selected-agent authority and `houmao-mgr agents self gateway ...` for the current managed session. `agents single ... gateway` inherits the group-level `--agent-id` or `--agent-name` selector; `agents self gateway` accepts no explicit selectors. `--pair-port` is available only on selected-agent gateway commands.
 
-For ordinary pair-native prompt submission, prefer `houmao-mgr agents single --agent-name <friendly-name> prompt --prompt "..."` for an explicit selected agent or `houmao-mgr agents self prompt --prompt "..."` inside the current managed session. On headless targets, scoped `prompt`, scoped `gateway prompt`, and scoped `turn submit` also accept request-scoped `--model` plus optional `--reasoning-level`; those overrides apply only to the current turn, use the resolved tool/model preset ladder rather than a portable `1..10` scale, and TUI-backed targets reject them explicitly.
+Use `houmao-mgr agents single --agent-name NAME control prompt --text TEXT` or `houmao-mgr agents self control prompt --text TEXT`. On supported headless backends, `--model` and `--reasoning-level` apply to the current turn. TUI targets reject execution overrides.
 
-For pair-owned mailbox follow-up, use `houmao-mgr agents single --agent-name <name> mail resolve-live|status|list|peek|read|send|post|reply|mark|move|archive ...` or `houmao-mgr agents self mail ...`. For local artifact or maintenance work that should not hit a server API authority, use `houmao-mgr project init|status`, `houmao-mgr project agents ...`, `houmao-mgr project ...`, `houmao-mgr project mailbox ...`, `houmao-mgr internals native-agent brain build ...` for direct internal native-agent builds, `houmao-mgr admin cleanup registry|runtime ...`, `houmao-mgr agents single ... cleanup ...`, and `houmao-mgr mailbox ...` for arbitrary-root mailbox administration.
+For pair-owned mailbox follow-up, use `houmao-mgr agents single --agent-name <name> email resolve-live|status|list|peek|read|send|post|reply|mark|move|archive ...` or `houmao-mgr agents self email ...`. For local artifact or maintenance work that should not hit a server API authority, use `houmao-mgr project init|status`, `houmao-mgr project agents ...`, `houmao-mgr project ...`, `houmao-mgr project mailbox ...`, `houmao-mgr internals native-agent brain build ...` for direct internal native-agent builds, `houmao-mgr admin cleanup registry|runtime ...`, `houmao-mgr agents single ... cleanup ...`, and `houmao-mgr mailbox ...` for arbitrary-root mailbox administration.
 
 For actor-pack work outside managed launch, use `houmao-mgr system-skills list|install|status|doctor|upgrade|uninstall ...`. `--home` is optional for single-target lifecycle commands: omitted `--home` resolves from the tool-native home env var first and otherwise falls back to the project-scoped default home for tool targets, while `--tool universal` resolves to `~/.agents`. External install and upgrade default to the `admin` pack; repeat `--pack admin|agent` for an explicit selection. Read-only doctor defaults to the expected `agent` pack and can also resolve a persistent home through `--agent-id` or unique `--agent-name`. Uninstall removes only selected config-owned packs, or every owned pack when `--pack` is omitted. That surface is documented in [system-skills](cli/system-skills.md).
 
@@ -102,10 +102,10 @@ For API-backed validation, run `houmao-passive-server` on `9891` and target it f
 
 ```bash
 houmao-mgr agents single --agent-id <agent-id> state --port 9891
-houmao-mgr agents single --agent-id <agent-id> turn submit --port 9891 --prompt "Summarize the latest turn."
+houmao-mgr agents single --agent-id <agent-id> control prompt --port 9891 --text "Summarize the latest turn."
 ```
 
-Passive-server gateway attach and detach remain same-host operations. `houmao-mgr agents single --agent-id <agent-id> gateway attach|detach --pair-port 9891` succeeds only when the target can be resolved to a local registry-backed runtime authority on the current host; remote passive-server HTTP attach and detach are intentionally unsupported.
+Select gateway settings at launch. Managed launches start a healthy gateway before acknowledging success. If it dies, inspect saved state or run `houmao-mgr agents single --agent-id ID relaunch`.
 
 The low-level runtime `mail` command operates on resumed mailbox-enabled sessions and supports `list`, `send`, and `reply` among its TUI-mediated mailbox prompt surfaces.
 

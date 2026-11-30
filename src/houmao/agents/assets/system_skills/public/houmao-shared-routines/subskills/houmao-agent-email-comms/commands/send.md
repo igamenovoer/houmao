@@ -13,19 +13,19 @@ Use this action for ordinary managed-agent outbound shared mailbox messages.
 
 If the caller is acting as operator and needs to leave an operator-origin note in a managed agent mailbox, use `commands/post.md` instead of ordinary `send`.
 
-Use the known recipient address for the explicit channel. If the request names a peer and omits its address, read `houmao-mgr agents single --agent-name <name> mail resolve-live`. Published contact is sufficient for addressing the message. Delivery checks registration independently of recipient readiness and gateway status.
+Use the known recipient address for the explicit channel. If the request names a peer and omits its address, read `houmao-mgr agents single --agent-name <name> email resolve-live`. Published contact is sufficient for addressing the message. Delivery checks registration independently of recipient readiness and gateway status.
 
 Run the scoped command with the sender's verified binding ID for that channel.
 
 ```bash
-houmao-mgr agents self mail send --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
+houmao-mgr agents self email send --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
   --to "$RECIPIENT" --subject "$SUBJECT" --body-content "$BODY"
 ```
 
 Report `status` and the top-level `message_ref` from this receipt. `status: verified` and `authoritative: true` confirm an acknowledged write. Choose `--print-json` on the first send if you need structured output. Use read-only `peek` for details on the sender's original channel and binding.
 
 ```bash
-houmao-mgr --print-json agents self mail peek --channel "$MAIL_CHANNEL" \
+houmao-mgr --print-json agents self email peek --channel "$MAIL_CHANNEL" \
   --expected-binding-id "$BINDING_ID" --message-ref "$RECEIPT_REF"
 ```
 

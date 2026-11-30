@@ -70,7 +70,7 @@ def start_runtime_session(
     mailbox_stalwart_management_url: str | None = None,
     mailbox_stalwart_login_identity: str | None = None,
     blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
-    gateway_auto_attach: bool = False,
+    gateway_auto_attach: bool = True,
     gateway_host: str | None = None,
     gateway_port: int | None = None,
     tmux_session_name: str | None = None,
@@ -105,8 +105,8 @@ Starts a new runtime session by:
 | `mailbox_principal_id` / `mailbox_address` | Mailbox identity overrides |
 | `mailbox_stalwart_*` | Stalwart JMAP connection parameters |
 | `blueprint_gateway_defaults` | Gateway defaults from the resolved blueprint |
-| `gateway_auto_attach` | Whether to automatically attach a gateway at launch time |
-| `gateway_host` / `gateway_port` | Host and port overrides for gateway attachment (require `gateway_auto_attach`) |
+| `gateway_auto_attach` | Select permanent managed mode by default. Explicit false selects bare mode. |
+| `gateway_host` / `gateway_port` | Listener address for a managed launch. |
 | `tmux_session_name` | Explicit tmux session name override |
 | `registry_launch_authority` | Authority identifier for agent registry registration (default: `"runtime"`) |
 
@@ -133,7 +133,7 @@ Resumes a previously started session from its persisted session manifest. The ma
 
 Read-only reconstruction reads the selected credential references and persisted launch intent. It does not run provider version probes, synthesize launch policy, normalize tmux surfaces, publish session environment, or repair missing materials. Owner-side query commands use this mode. An enclosing `execution_read_only_scope()` also suppresses implicit reconstruction effects and rejects controller mutations until that scope exits; a reconstructed controller can still service a later explicit mutation under its saved owner binding.
 
-`houmao-mgr agents self state` and `houmao-mgr agents self mail status` verify the current tmux session's manifest and identity through this read-only path. The commands use existing state even when the agent cannot write to the shared registry. Mail status uses the current self signing key for an attached gateway and reports local channel availability when the gateway is detached.
+`agents self state` and `agents self email status` verify the current manifest and generation. Managed email status requires the current gateway signer and listener. With a dead gateway, state shows saved evidence. Bare email uses the local adapter.
 
 ### Session manifest persistence
 
@@ -164,13 +164,7 @@ Stop and cleanup address the selected agent's resources. They do not kill or res
 
 Manual tmux adoption was available in earlier releases for existing provider TUIs and headless sessions. To identify an adopted session, find its `manifest_path` in the owning release's `houmao-mgr --print-json agents global list --state all` output or in its shared-registry record. Inspect the saved manifest for `agent_launch_authority.session_origin` or `launch_plan.metadata.session_origin` equal to `joined_tmux`. Either marker identifies retired adoption.
 
-Before upgrading, use the owning release on the recorded host and account to detach any active gateway:
-
-```bash
-houmao-mgr agents single --agent-id <id> gateway detach
-```
-
-Gateway detach winds down the sidecar while leaving the manually started provider running. If you also want to stop the provider, use the owning release's lifecycle controls deliberately. Its `stop` command may terminate the adopted pane. To keep the manual process and its files, leave the body running outside Houmao management. Installation alone does not stop an earlier gateway process.
+When upgrading a manually adopted provider, use its owning release to wind down any active gateway. To preserve the manually started process, keep its pane alive and start a fresh supported agent after the upgrade.
 
 The new release excludes retired sessions from active discovery and control. It preserves the existing process, tmux pointers, manifest, home, workspace, conversations, and artifacts. A known address can remain visible without live gateway coordinates, and independently authorized mailbox delivery can continue. For managed control, start a fresh agent through `houmao-mgr project agents launch`.
 
@@ -225,11 +219,11 @@ def relaunch(
 
 Relaunches a tmux-backed managed session without rebuilding the brain home. Relaunch reuses the runtime-owned session root, existing built home, persisted launch authority, and tmux window `0`. It is the runtime primitive behind `houmao-mgr agents single ... relaunch`, the narrower `houmao-mgr agents self relaunch`, and gateway-managed relaunch recovery.
 
-A successful relaunch rotates the live registry generation while retaining logical identity and execution ownership. Registry publication replaces the captured previous generation under the same runtime owner lock. Stale writers and teardown requests cannot publish or remove the replacement generation. Starting a new headless conversation also resets its native conversation turn counter; persisted native-session caches from a prior runtime generation do not select that conversation again.
+A full relaunch rotates the generation and self-signing key under the runtime owner lock. After gateway loss, ordinary relaunch can recover the original generation when it verifies the same native body and CCCC registration. Use `--full` to replace the body explicitly.
 
-Reattachment reopens the current generation's owner-private launch inputs, including one-off `--env-set` values. A managed relaunch prepares the next generation from durable settings and the saved root context, even if an exact chat is selected. A persistent value shadowed by a one-off assignment becomes effective again. Expired keys are cleared from the owning tmux session. Custom settings from the launch shell enter managed providers through persistent settings or `--env-set`. [Launch Environment](launch-plan.md#managed-launch-environment)
+A recovered generation retains its private launch inputs. A full relaunch prepares the new generation from durable settings and the saved root context, including for an exact chat continuation. One-off environment assignments expire at that boundary. [Launch Environment](launch-plan.md#managed-launch-environment)
 
-For DSH ACP, an already-attached local gateway retains the execution controller from its original generation. After relaunch, use `houmao-mgr agents single --agent-id <id> gateway detach` followed by `houmao-mgr agents single --agent-id <id> gateway attach` to submit through a gateway bound to the new generation.
+After relaunch, use `houmao-mgr agents single --agent-id ID gateway status` to verify the selected listener before submitting more work.
 
 Fresh project launch can also intentionally target a preserved home through `houmao-mgr project agents launch --reuse-home`, but that is a different lifecycle shape. Reuse-home launch rebuilds current Houmao-managed launch inputs onto one compatible preserved home, creates a new live session root and new registry authority, and does not automatically consume relaunch-only chat-session policy. Relaunch remains the supported path when the operator wants to restart the same built session/home posture rather than request a fresh launch over preserved provider-local state.
 

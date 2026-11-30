@@ -4,6 +4,8 @@ This map tracks all 61 delta scenarios in `dsh-01-add-acp-headless-backend`. Eac
 
 After the Web implementation, the combined regression gate passed 4,150 unit tests with 14 skipped and all 84 native cases, including the 17 headless predecessors. The [Web acceptance map](dsh-web-acceptance.md) records the separate seven-check real-provider Web smoke. Change 01's strict validation remains tied to its SHA-verified captured 240-spec predecessor baseline, where it has zero issues. Current-main strict comparison reports one historical full-block mismatch because change 02 added a Web qualification scenario to that shared fixture requirement. The original 61 scenarios and accepted scope remain unchanged.
 
+The scenario names and test evidence below describe this qualification run. For current gatewayed and bare runtime behavior, use the [headless integration guide](dsh-headless-integrations.md).
+
 ## Evidence Layers
 
 - **Transport:** Hermetic real-subprocess tests in `tests/unit/agents/realm_controller/test_dsh_acp_connection.py` and `test_dsh_acp_driver.py`.

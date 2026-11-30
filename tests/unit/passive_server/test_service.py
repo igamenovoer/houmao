@@ -31,7 +31,7 @@ from houmao.server.models import (
     HoumaoManagedAgentGatewayPromptControlRequest,
     HoumaoManagedAgentGatewayPromptControlResponse,
 )
-from tests.unit.passive_server.test_discovery import _make_record
+from tests.unit.passive_server.test_discovery import _make_record, _write_record
 
 
 def _make_service(tmp_path: Path) -> PassiveServerService:
@@ -165,6 +165,8 @@ class TestHealth:
 def _populate_index(svc: PassiveServerService, agents: list[DiscoveredAgent]) -> None:
     """Inject agents into the service's discovery index directly."""
 
+    for agent in agents:
+        _write_record(svc.m_config.runtime_root / "fixture-manifests", agent.record)
     svc.m_discovery.m_index.replace({a.record.agent_id: a for a in agents})
 
 
@@ -319,12 +321,14 @@ class TestGatewayClientForAgent:
     def test_returns_client_for_live_gateway(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
         agent = _agent_with_gateway()
+        _write_record(tmp_path / "fixture-manifests", agent.record)
         client = svc._gateway_client_for_agent(agent)
         assert isinstance(client, GatewayClient)
 
     def test_returns_none_when_no_gateway(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
         agent = _agent()  # no gateway
+        _write_record(tmp_path / "fixture-manifests", agent.record)
         client = svc._gateway_client_for_agent(agent)
         assert client is None
 
@@ -332,6 +336,7 @@ class TestGatewayClientForAgent:
         svc = _make_service(tmp_path)
         record = _make_record()
         agent = DiscoveredAgent(record=record, summary=_summary_from_record(record))
+        _write_record(tmp_path / "fixture-manifests", agent.record)
         client = svc._gateway_client_for_agent(agent)
         assert client is None
 
@@ -366,7 +371,7 @@ class TestGatewayStatus:
         result = svc.gateway_status("abc123")
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert "No gateway" in result[1]["detail"]
+        assert result[1]["code"] == "gateway_dead"
 
     def test_gateway_error_returns_502(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
@@ -381,7 +386,7 @@ class TestGatewayStatus:
             result = svc.gateway_status("abc123")
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert result[1]["detail"] == "Agent gateway request failed"
+        assert result[1]["code"] == "gateway_dead"
 
     def test_ambiguous_returns_409(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
@@ -429,7 +434,7 @@ class TestGatewayControlInput:
         )
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert "No gateway" in result[1]["detail"]
+        assert result[1]["code"] == "gateway_dead"
 
     def test_gateway_error_returns_502(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
@@ -449,7 +454,7 @@ class TestGatewayControlInput:
             )
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert result[1]["detail"] == "Agent gateway request failed"
+        assert result[1]["code"] == "gateway_outcome_unknown"
 
 
 class TestGatewayPromptControl:
@@ -484,7 +489,7 @@ class TestGatewayPromptControl:
         )
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert "No gateway" in result[1]["detail"]
+        assert result[1]["code"] == "gateway_dead"
 
     def test_gateway_error_returns_safe_bad_gateway(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)
@@ -514,7 +519,7 @@ class TestGatewayPromptControl:
                 HoumaoManagedAgentGatewayPromptControlRequest(prompt="hello"),
             )
         assert isinstance(result, tuple)
-        assert result == (502, {"detail": "Agent gateway request failed"})
+        assert result == (409, {"detail": "The selected gateway refused the operation."})
 
 
 class TestGatewayMailNotifier:
@@ -560,7 +565,7 @@ class TestGatewayMailNotifier:
         result = svc.gateway_mail_notifier_status("abc123", channel="offline")
         assert isinstance(result, tuple)
         assert result[0] == 502
-        assert "No gateway" in result[1]["detail"]
+        assert result[1]["code"] == "gateway_dead"
 
     def test_ambiguous_returns_409(self, tmp_path: Path) -> None:
         svc = _make_service(tmp_path)

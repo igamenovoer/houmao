@@ -43,7 +43,7 @@ Preparation builds core, plugin, and stand-in fixture wheels and downloads binar
 ```bash
 pixi run python scripts/qualification/cccc/installed.py prepare \
   --wheelhouse /external/private/cccc-wheelhouse
-pixi run python scripts/qualification/cccc/installed.py run \
+pixi run python scripts/qualification/cccc/installed.py run --interfaces \
   --wheelhouse /external/private/cccc-wheelhouse \
   --work-root /external/private/cccc-installed-run \
   --endpoint http://127.0.0.1:8849
@@ -51,9 +51,15 @@ pixi run python scripts/qualification/cccc/installed.py run \
 
 Each run requires a fresh work root. Its retained `venv/bin/python` and `venv/bin/houmao-cccc` can run the real-agent smoke. Stand-in fixtures exercise both supported gateway process modes and deterministic failures. They do not satisfy the separate real-agent acceptance gate.
 
-The current-wheel run connects to the selected CCCC service with distinct Actor grants. It verifies ordinary Chat and Mail using signed self and admin calls, verifies the connection control before and after first-key registration, and dispatches to a broader receiver with explicit settings and a seeded admin. The installed Mail CLI uses `--signer-binding` with an owner-private fixture file.
+The interface qualification launches independent sender and recipient gateways in each process mode. It checks signed manager operations and explicit direct Actor history against real receiver state. It independently compares exact UTF-8 body bytes and the full-body MD5 in plain, fancy, JSON and shell-redirection modes. Reconciliation recovers a committed write from native evidence. An inbox continuation opened before an acknowledgment and a new send preserves its original watermark. The deferred Mail checks verify ordered consumption, cursor movement and receipt lookup.
 
-The installed run requires the receiver's `chat_inbox_notices_v1` capability. Scheduled pull, push ASAP, and timed push exercise in-turn header listing, bounded body reads, and acknowledgment of selected events. The fixture releases each active turn after the runner checks that the addressed inbox drained. The runner discards an acknowledgment response, reattaches the gateway, and looks up the same event in authorized history for a fresh handle. It checks that the old handle is stale and the new one confirms the committed acknowledgment.
+The 100-Actor qualification needs the same receiver's private native daemon socket. It provisions a fresh Group and checks a request-reply broadcast, explicit recipient acknowledgments, count notice suppression, silent processed marks and one linked substantive reply.
+
+```bash
+/external/private/cccc-installed-run/venv/bin/python -I \
+  scripts/qualification/cccc/broadcast.py \
+  --endpoint http://127.0.0.1:8849 --daemon-socket /path/to/daemon/ccccd.sock
+```
 
 ## Run Two Real Coding Agents
 
@@ -69,7 +75,7 @@ Use the supported fixture configuration and select a real client and model. The 
   --case self-hosted --client kimi --agent-mode web --model Qwen/Qwen3.8-27B-FP8
 ```
 
-Keep the normal developer `PATH` so the supported launcher captures the actual client and real tmux. Invoke the installed Python by absolute path. The stand-in environment's `bin/` directory also contains a test-only tmux wrapper. The driver imports fixture utilities from the checkout and Houmao and the CCCC plugin from the installed environment. It creates distinct managed owners and Actor grants, attaches their gateways, and asks one agent to send chat. The receiver follows the count notice guide. The driver verifies its saved list, explicit read and acknowledgment results, provider notice outcome, and native reply ancestry. With Kimi Web it also records the prompt ID and byte length from the recipient's main native journal. Cleanup targets only captured agent identities and the owned Group.
+Keep the normal developer `PATH` so the supported launcher captures the actual client and real tmux. Invoke the installed Python by absolute path. The stand-in environment's `bin/` directory also contains a test-only tmux wrapper. The driver imports fixture utilities from the checkout and Houmao and the CCCC plugin from the installed environment. It creates distinct managed owners and Actor grants, selects each gateway plugin at launch, and asks one agent to send chat. The receiver follows the count notice guide. The driver verifies its saved list, explicit read and acknowledgment results, provider notice outcome, and native reply ancestry. With Kimi Web it also records the prompt ID and byte length from the recipient's main native journal. Cleanup targets only captured agent identities and the owned Group.
 
 The driver prints a sanitized result. Native agent output and detailed failure traces remain in the private work root. A failed real-client or model request is an unresolved gate, even when stand-in tests pass.
 

@@ -17,11 +17,12 @@ from houmao.agents.realm_controller.gateway_access_runtime import load_gateway_d
 from houmao.agents.realm_controller.gateway_client import GatewayClient
 from houmao.agents.realm_controller.gateway_models import (
     GatewayRequestCreateV1,
+    GatewayAcceptedRequestV1,
     GatewayRequestPayloadSubmitWorkRequestV1,
 )
 from houmao.gateway.access_models import GatewayClientBinding, GatewayOwner, GatewayTarget
 from houmao.passive_server.client import PassiveServerClient
-from houmao.passive_server.models import PassiveProofEndpoint, PassiveWorkRequestReceipt
+from houmao.passive_server.models import PassiveProofEndpoint
 from houmao.srv_ctrl.commands.agents.access import (
     _access_errors,
     _endpoint_options,
@@ -58,12 +59,17 @@ def _select_signer(source_agent_id: str | None, unsigned: bool) -> Path | None:
     return _peer_signer_path(source)
 
 
-@click.command(name="request")
+@click.command(
+    name="submit",
+    epilog="Example: houmao-mgr agents single --agent-id ID work submit --text TASK. Acceptance records the request in the target gateway queue. Inspect the receipt for subsequent delivery.",
+)
 @_endpoint_options
 @click.option("--text", required=True, help="Task text to deliver as an attributed request.")
 @click.option("--source-agent-id", help="Use the peer signer of this verified owned source.")
 @click.option("--unsigned", is_flag=True, help="Submit as an anonymous caller.")
-@click.option("--passive-url", help="Use the direct detached route at this trusted listener.")
+@click.option(
+    "--passive-url", help="Use the authenticated gateway proxy at this trusted passive listener."
+)
 def work_request_command(
     text: str,
     source_agent_id: str | None,
@@ -83,7 +89,7 @@ def work_request_command(
         )
         if passive_url is not None:
             if url is not None:
-                raise click.UsageError("Choose either --url or --passive-url.")
+                raise click.UsageError("Choose either --gateway-base-url or --passive-url.")
             receipt = _submit_passive_request(
                 passive_url,
                 payload=payload,
@@ -94,8 +100,6 @@ def work_request_command(
                 signer=_select_signer(source_agent_id, unsigned),
             )
             emit(receipt.model_dump(mode="json", exclude_none=True))
-            if receipt.outcome != "handed_off":
-                raise click.exceptions.Exit(1)
             return
 
         endpoint = _verified_endpoint(url, context_id, generation, presence, ca_bundle)
@@ -122,8 +126,8 @@ def _submit_passive_request(
     presence: str | None,
     ca_bundle: Path | None,
     signer: Path | None,
-) -> PassiveWorkRequestReceipt:
-    """Pin the passive target and listener before submitting on the detached route."""
+) -> GatewayAcceptedRequestV1:
+    """Pin the passive target and listener before forwarding to the selected gateway."""
 
     if context_id is None and generation is None:
         expected = _owner_access().target
@@ -149,9 +153,9 @@ def _submit_passive_request(
     if signer is None:
         return transport._request_model(
             "POST",
-            f"{route}/work-requests",
-            PassiveWorkRequestReceipt,
-            body=payload.model_dump(mode="json"),
+            f"{route}/gateway/work-requests",
+            GatewayAcceptedRequestV1,
+            body=payload.payload.model_dump(mode="json"),
             timeout_seconds=8.0,
         )
     binding = GatewayClientBinding(
@@ -167,4 +171,4 @@ def _submit_passive_request(
         binding=binding,
         target_incarnation=expected.incarnation,
         target_presence_id=descriptor.presence_id,
-    ).submit_detached_work_request(expected.owner.agent_id, payload)
+    ).submit_gateway_work_request(expected.owner.agent_id, payload)

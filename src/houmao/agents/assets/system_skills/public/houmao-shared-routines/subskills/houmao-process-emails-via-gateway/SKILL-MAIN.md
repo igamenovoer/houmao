@@ -32,7 +32,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 ## Actor Frame Gate
 
-This parent-scoped routine is `agent`-only under `houmao-shared-routines`. Reject `admin` frames and fail closed whenever `gateway_base_url`, explicit `offline|online` `channel`, or `expected_binding_id` is absent or replaced. Use `houmao-shared-routines->houmao-agent-email-comms` for ordinary mail outside a notifier round (or exact `/v1/mail/*` field contracts), `houmao-shared-routines->houmao-agent-gateway` for notifier/reminder administration outside the round, and `houmao-shared-routines->houmao-adv-usage-pattern` for multi-round loop design.
+This parent-scoped routine is `agent`-only under `houmao-shared-routines`. Reject `admin` frames and fail closed whenever `gateway_base_url`, explicit `offline|online` `channel`, or `expected_binding_id` is absent or replaced. Use `houmao-shared-routines->houmao-agent-email-comms` for ordinary mail outside a notifier round (or exact `/v1/email/*` field contracts), `houmao-shared-routines->houmao-agent-gateway` for notifier/reminder administration outside the round, and `houmao-shared-routines->houmao-adv-usage-pattern` for multi-round loop design.
 
 ## Subcommands
 
@@ -48,7 +48,7 @@ Explain that `process-round` validates prompt-supplied `gateway_base_url`, `chan
 ## Guardrails
 
 - DO NOT guess or rediscover a missing `gateway_base_url`, `channel`, or `expected_binding_id` (never call `resolve-live` to patch a broken notifier prompt or infer `channel` from `canonical_mail_identity`).
-- DO NOT continue against a replaced or mismatched mailbox binding, cross `offline`/`online` channels, pass removed `include_body` to `/v1/mail/{channel}/list`, or drain unbounded cursor pages.
+- DO NOT continue against a replaced or mismatched mailbox binding, cross `offline`/`online` channels, pass removed `include_body` to `/v1/email/{channel}/messages`, or drain unbounded cursor pages.
 - DO NOT abandon stalled open-mail continuation work for newer unrelated mail, or archive unfinished, deferred, reply-pending, or authorization-denied (`mail.reply` / `mail.attachment.owner_file`) messages.
 - DO NOT use `repeat` reminders or `interval_seconds` for reply hardening, rerank existing reminders, send duplicate hardening replies, or leave unfired hardening reminders active after normal reply succeeds.
 - DO NOT poll, sleep, or re-list mail after completing the current round.

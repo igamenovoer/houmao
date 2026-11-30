@@ -11,7 +11,7 @@ houmao-passive-server serve --port 9891
 
 ## What Replaced It
 
-`houmao-mgr` remains the primary local management CLI for project overlays, managed agent launch, gateway attach, mailbox workflows, credentials, cleanup, and system-skill installation.
+Use `houmao-mgr` for project overlays, agent launch and recovery, mailbox workflows, credentials, cleanup, and system skills.
 
 `houmao-passive-server` is the maintained server/API authority. It discovers running agents from the shared registry, observes local tmux-backed agents, proxies to attached gateways, exposes mailbox and memory proxy routes, and can own native headless agents with durable turn records.
 
@@ -36,9 +36,9 @@ Use these replacements for current workflows:
 |---|---|
 | Start the server API | `houmao-passive-server serve --port 9891` |
 | Launch a local managed agent | `houmao-mgr project agents launch ...` |
-| Attach or inspect a gateway on the owning host | `houmao-mgr agents single ... gateway ...` or `houmao-mgr agents self gateway ...` |
+| Inspect a live gateway or recover the agent | `agents single --agent-id ID gateway status` or `agents single --agent-id ID relaunch` |
 | Inspect or prompt through a server API authority | `houmao-mgr agents single ... state|prompt|mail|turn ... --port 9891` or passive-server `/houmao/agents/*` routes |
-| Manage passive-server-owned headless turns | `houmao-mgr agents single ... turn ... --port 9891` or `/houmao/agents/{agent_ref}/turns` |
+| Inspect a saved headless turn | `houmao-mgr agents single --agent-id ID turn status TURN_ID --port 9891` or `GET /houmao/agents/{agent_ref}/turns/{turn_id}` |
 | Recognize old server filesystem artifacts | [Retired Houmao Server Filesystem Notes](system-files/houmao-server.md) |
 
 ## Current References

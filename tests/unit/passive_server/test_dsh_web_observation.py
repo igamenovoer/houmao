@@ -222,6 +222,7 @@ def test_web_passive_routes_share_native_detail_without_terminal_fields(
     )
     observer.m_entries.extend(reversed(native.history().entries))
     observer.m_reconciled = True
+    monkeypatch.setattr(service, "_persisted_gateway_detail", lambda _: None)
     service.m_observation.m_web_observers["owner"] = observer
     monkeypatch.setattr(service, "_managed_gateway_summary", lambda _: None)
     monkeypatch.setattr(service.m_headless, "resolve_managed_matches", lambda _: [])

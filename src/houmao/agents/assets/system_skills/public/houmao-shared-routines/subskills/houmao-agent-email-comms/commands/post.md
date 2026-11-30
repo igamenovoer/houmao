@@ -14,14 +14,14 @@ Use this action when the caller is acting as operator and needs to deliver one o
 Select the agent and current binding explicitly.
 
 ```bash
-houmao-mgr agents single --agent-id "$AGENT_ID" mail post --channel "$MAIL_CHANNEL" \
+houmao-mgr agents single --agent-id "$AGENT_ID" email post --channel "$MAIL_CHANNEL" \
   --expected-binding-id "$BINDING_ID" --subject "$SUBJECT" --body-content "$BODY"
 ```
 
 Report the first receipt's status and top-level `message_ref`. The receipt's `address` and `binding_id` identify the selected recipient mailbox. Its `sender_address` identifies the operator. Use the recipient's original scope to inspect the posted message, even if the recipient has since archived it.
 
 ```bash
-houmao-mgr --print-json agents single --agent-id "$AGENT_ID" mail peek \
+houmao-mgr --print-json agents single --agent-id "$AGENT_ID" email peek \
   --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" --message-ref "$POST_REF"
 ```
 

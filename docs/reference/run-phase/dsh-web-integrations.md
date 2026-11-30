@@ -18,7 +18,7 @@ A passive observer first tries a fresh gateway observation with the exact curren
 
 Ordinary plugin events, CCCC chat deliveries, mailbox reminders, and scheduled prompt reminders use `ready_only`. Native insertion rechecks the deadline, caller lifetime, exact execution incarnation, true idle claim, pending inbox, and human interaction waits after asynchronous preparation. A browser request that wins this race closes ordinary admission. Refusal retains no gateway retry or native follow-up input for that delivery.
 
-For Web agents, ordinary `POST /v1/requests` prompt calls also wait for native insertion acknowledgement. Their durable rows contain operation and execution metadata in `observing` state, with no executable prompt payload. Those rows never enter the gateway queue worker. A gateway restart marks unfinished observations failed or uncertain and performs no resend. Interrupt requests act immediately on the captured native turn instead of entering a delayed cancellation queue.
+Use `POST /v1/control/prompt` for verbatim Web input. A native pending receipt identifies the operation admitted by DSH. Use `--dispatch queued` only where the gateway advertises durable queue support.
 
 A completed gateway observation requires a successful native terminal result. Failed or interrupted native work and failed controller observation produce a failed operation row. Native receipts retain the actual outcome independently, including when controller publication fails after native completion.
 
@@ -48,6 +48,6 @@ The provider invalidates native skill discovery. DSH shares this cache across it
 
 Raw keys, terminal capture, terminal parser snapshots, terminal history, terminal tracking, and TUI timing options are unsupported for Web agents. Use semantic prompt/interrupt operations and the Web state/history routes. A healthy supervisor pane cannot replace unavailable native control.
 
-Gateway detach leaves the owned host and browser session running. Managed stop shuts down the owned host. Attaching a gateway or reconnecting an observer preserves the existing binding. Explicit relaunch may restore the native conversation under new host/agent incarnations; old operations keep their original outcomes and are not replayed. Status, attach/detach publication, and passive refresh preserve newer manifest state written by another controller.
+A managed Web agent requires a live gateway for continued control. Stop shuts down its owned host. A full relaunch creates a new incarnation. A new authorized observer can reconnect to the existing live gateway.
 
 When a source reports unavailable, inspect the token-free origin and current binding, then use the supported explicit lifecycle or credential-reconnection operation. Reconciliation reads receipts/history without resending input. An uncertain admission remains uncertain until native metadata resolves it. The first release does not adopt manually launched Web Hosts or use browser automation for production control.

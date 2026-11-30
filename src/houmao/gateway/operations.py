@@ -5,15 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import hashlib
 import json
+from urllib.parse import parse_qsl
 
 from houmao.agents.realm_controller.gateway_models import (
     GatewayPromptControlRequestV1,
     GatewayReminderCreateBatchV1,
     GatewayReminderDefinitionV1,
     GatewayReminderPutV1,
-    GatewayRequestCreateV1,
     GatewayRequestPayloadSubmitPromptV1,
 )
+from houmao.mailbox.models import GatewayMailListRequestV1
 from houmao.gateway._access_storage import GatewayAccessError
 from houmao.gateway.access_models import MANAGED_SELF_PATH, parse_access_document
 from houmao.gateway.authorization_catalog import DEFAULT_FALLBACK_SET, DEFAULT_GROUP_SET
@@ -83,6 +84,7 @@ class GatewayOperation:
     permission: Permission | None
     selector: str | None = None
     channel: str | None = None
+    additional_permissions: tuple[Permission, ...] = ()
 
     @property
     def transport_public(self) -> bool:
@@ -105,27 +107,42 @@ class GatewayOperation:
     def bind_channel(self, channel: str | None) -> GatewayOperation:
         """Carry the matched mailbox channel without reading the route template again."""
 
-        return replace(self, channel=channel) if self.selector == "mail" else self
+        return replace(self, channel=channel) if self.selector in {"mail", "email-list"} else self
 
-    def permissions(self, body: bytes) -> tuple[Permission, ...]:
+    def validate_admitted_input(self, body: bytes, query: str) -> None:
+        """Validate email filters and reject a body only after verifying the list grant."""
+
+        if self.selector == "email-list":
+            if body:
+                raise GatewayAccessError(422, "email_list_body")
+            try:
+                GatewayMailListRequestV1.from_query(query)
+            except ValueError:
+                raise GatewayAccessError(422, "invalid_email_query") from None
+
+    def permissions(self, body: bytes, *, query: str = "") -> tuple[Permission, ...]:
         """Select all declared effects using the exact admitted raw body."""
 
-        if self.selector in {"queue", "prompt"}:
+        if self.selector == "prompt":
             try:
-                if self.selector == "queue":
-                    request = parse_access_document(GatewayRequestCreateV1, body)
-                    if request.kind == "submit_work_request":
-                        return (WORK_REQUEST,)
-                    if not isinstance(request.payload, GatewayRequestPayloadSubmitPromptV1):
-                        return (INTERRUPT,)
-                    payload: GatewayRequestPayloadSubmitPromptV1 | GatewayPromptControlRequestV1 = (
-                        request.payload
-                    )
-                else:
-                    payload = parse_access_document(GatewayPromptControlRequestV1, body)
+                payload = parse_access_document(GatewayPromptControlRequestV1, body)
             except ValueError:
                 raise GatewayAccessError(422, "invalid_operation") from None
             return prompt_permissions(payload)
+        if self.selector == "email-list":
+            if self.channel not in {"offline", "online"}:
+                raise GatewayAccessError(422, "invalid_email_query")
+            bindings = [
+                value
+                for name, value in parse_qsl(query, keep_blank_values=True)
+                if name == "expected_binding_id"
+            ]
+            query_binding = bindings[0] if len(bindings) == 1 else ""
+            return (
+                Permission(
+                    resource=mailbox_resource(self.channel, query_binding), action="mail.list"
+                ),
+            )
         if self.selector == "mail":
             assert self.permission is not None
             document = _operation_object(body)
@@ -168,7 +185,9 @@ class GatewayOperation:
                     )
                 )
             )
-        return (self.permission,) if self.permission is not None else ()
+        return (
+            (self.permission, *self.additional_permissions) if self.permission is not None else ()
+        )
 
 
 def mailbox_resource(channel: str, binding_id: str) -> str:
@@ -241,6 +260,25 @@ def supports_mail_permission(permission: Permission) -> bool:
     )
 
 
+def email_query_error(code: str) -> dict[str, object]:
+    """Render one safe correction for both admitted email listing interfaces."""
+
+    message = "Use GET with the binding ID and read_state=unread in the query. Use --read-state unread in the manager."
+    return {
+        "error": {
+            "code": code,
+            "operation": "email.list",
+            "message": message,
+            "dispatch_outcome": "not_sent",
+        },
+        "detail": [{"loc": ["body" if code == "email_list_body" else "query"], "msg": message}],
+        "hint": {
+            "accepted_fields": list(GatewayMailListRequestV1.model_fields),
+            "example": {"read_state": "unread"},
+        },
+    }
+
+
 def _operation_object(body: bytes) -> dict[str, object]:
     """Reject ambiguous JSON before choosing an operation's required effects."""
 
@@ -285,7 +323,7 @@ _operations = (
     ("GET", "/v1/memory/memo", "memory:memo", "memory.memo.read"),
     ("PUT", "/v1/memory/memo", "memory:memo", "memory.memo.write"),
     ("POST", "/v1/memory/memo/append", "memory:memo", "memory.memo.append"),
-    ("GET", "/v1/mail/status", "mailbox", "mail.status.read"),
+    ("GET", "/v1/email/status", "mailbox", "mail.status.read"),
     ("POST", "/v1/mail/{channel}/policy/apply", "policy", "admin.mail-policy.apply"),
     ("GET", "/v1/plugins", "plugins", "plugin.list"),
     ("GET", "/v1/native-home", "native", "native.observe"),
@@ -366,17 +404,25 @@ CORE_OPERATIONS = {
         for name in ("tree", "resolve", "read", "write", "append", "delete")
     },
     **{
-        ("POST", f"/v1/mail/{{channel}}/{name}"): GatewayOperation(
-            f"/v1/mail/{{channel}}/{name}",
+        ("POST", f"/v1/email/{{channel}}/{name}"): GatewayOperation(
+            f"/v1/email/{{channel}}/{name}",
             Permission(resource="mailbox", action=f"mail.{name}"),
             selector="mail",
         )
         for name in MAIL_ACTIONS
+        if name != "list"
     },
+    ("GET", "/v1/email/{channel}/messages"): GatewayOperation(
+        "/v1/email/{channel}/messages",
+        Permission(resource="mailbox", action="mail.list"),
+        selector="email-list",
+    ),
+    ("GET", "/v1/capabilities"): _op("/v1/capabilities", "agent", "agent.capabilities.read"),
     ("GET", "/v1/status"): GatewayOperation("/v1/status", STATUS),
-    ("POST", "/v1/messages"): GatewayOperation("/v1/messages", PUBLIC_NOTICE),
+    ("POST", "/v1/public/notices"): GatewayOperation("/v1/public/notices", PUBLIC_NOTICE),
     ("POST", "/v1/public/prompt"): GatewayOperation("/v1/public/prompt", PUBLIC_PROMPT),
-    ("POST", "/v1/requests"): GatewayOperation("/v1/requests", None, selector="queue"),
+    ("POST", "/v1/work-requests"): GatewayOperation("/v1/work-requests", WORK_REQUEST),
+    ("POST", "/v1/control/interrupt"): GatewayOperation("/v1/control/interrupt", INTERRUPT),
     ("POST", "/v1/control/prompt"): GatewayOperation(
         "/v1/control/prompt", PROMPT, selector="prompt"
     ),

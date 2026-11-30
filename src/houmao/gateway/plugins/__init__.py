@@ -7,6 +7,7 @@ from houmao.gateway.plugins.attestation import (
     plugin_request_caller,
     verify_plugin_attestation,
 )
+from houmao.gateway.plugins.commands import CommandContribution, CommandInput, ManagedCommand
 from houmao.gateway.plugins.configuration import load_plugin_configuration
 from houmao.gateway.plugins.contracts import (
     GatewayPlugin,
@@ -49,6 +50,9 @@ __all__ = [
     "PLUGIN_ATTESTATION_NAMESPACE",
     "PLUGIN_ENTRY_POINT_GROUP",
     "PLUGIN_SDK_VERSION",
+    "CommandContribution",
+    "CommandInput",
+    "ManagedCommand",
     "GatewayPlugin",
     "GatewayPluginConfiguration",
     "GatewayPluginStatusResponse",

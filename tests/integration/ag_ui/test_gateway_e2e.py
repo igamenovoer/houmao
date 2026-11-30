@@ -51,6 +51,7 @@ from houmao.agents.realm_controller.registry_models import (
     RegistryTerminalV2,
 )
 from houmao.agents.realm_controller.registry_storage import publish_managed_agent_record
+from houmao.agents.realm_controller.run_modes import GatewayBackendCapabilities
 from houmao.execution.context import observed_local_binding
 from houmao.gateway.access import GatewayLaunchSeed
 from houmao.gateway.authorization_models import Credential, Permission, Principal, ScopedGrant
@@ -226,7 +227,11 @@ def _start_gateway_harness(
     def _build_fake_adapter(
         *,
         attach_contract: GatewayAttachContractV1,
+        capabilities: GatewayBackendCapabilities,
     ) -> _FakeHeadlessGatewayAdapter:
+        """Substitute deterministic turn execution for the selected headless backend."""
+
+        assert capabilities.mode == "headless"
         adapter = _FakeHeadlessGatewayAdapter(
             attach_contract=attach_contract,
             artifact_factory=artifact_factory,

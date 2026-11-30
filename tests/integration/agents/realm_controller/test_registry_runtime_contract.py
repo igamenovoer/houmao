@@ -294,26 +294,21 @@ def test_required_publication_withdraws_only_failed_generation(
     assert (request["working_directory"].parent / "home/operator-data").read_text() == "keep home\n"
 
 
-def test_optional_attach_failure_keeps_committed_runtime(
+def test_gateway_failure_withdraws_runtime(
     isolated_startup: tuple[TmuxServer, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Return a live runtime when an optional gateway operation raises."""
+    """Gateway readiness is part of the same transaction as native startup."""
 
     server, request = isolated_startup
 
-    def fail_attach(*args: object, **kwargs: object) -> None:
-        raise OSError("injected optional attach failure")
+    def fail_start(*args: object, **kwargs: object) -> None:
+        raise OSError("injected gateway failure")
 
-    monkeypatch.setattr(runtime.RuntimeSessionController, "attach_gateway", fail_attach)
-    controller = runtime.start_runtime_session(**request, gateway_auto_attach=True)
-
-    assert controller.gateway_auto_attach_error == "injected optional attach failure"
-    found = resolve_live_agent_record("startup-agent")
-    assert found is not None
-    assert found.runtime.manifest_path == str(controller.manifest_path)
-    assert server.list_sessions() == {"sentinel", "launch-attempt"}
-    assert controller.interrupt().status == "ok"
-    assert controller.stop(force_cleanup=True).status == "ok"
+    monkeypatch.setattr(runtime.RuntimeSessionController, "_start_gateway", fail_start)
+    with pytest.raises(OSError, match="injected gateway failure"):
+        runtime.start_runtime_session(**request)
+    assert resolve_live_agent_record("startup-agent") is None
+    assert server.list_sessions() == {"sentinel"}
 
 
 def test_incomplete_rollback_reports_failure_and_retains_manifest(

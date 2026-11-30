@@ -16,7 +16,7 @@ def test_mail_recovery_requires_a_dedicated_loopback_endpoint(tmp_path: Path) ->
     wheelhouse = tmp_path / "wheelhouse"
     wheelhouse.mkdir()
     for name in (
-        "houmao-3.0.0rc8-py3-none-any.whl",
+        "houmao-3.1.0-py3-none-any.whl",
         "houmao_cccc-0.3.0-py3-none-any.whl",
         "houmao_gateway_qualification_fixtures-0.1.0-py3-none-any.whl",
     ):
@@ -89,6 +89,7 @@ def test_installed_mail_reconnect_preserves_body_and_ordered_consumption(tmp_pat
     for mode in report["modes"]:
         for evidence in (
             "mail_reconnect_preserved_body",
+            "mail_reconnect_preserved_chat_event",
             "stale_controller_reconnect_preserved",
             "mail_cli",
             "mail_deferred",

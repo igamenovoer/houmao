@@ -48,7 +48,7 @@ When a supervisor wakeup reviews due rows:
 
 | Channel | Command / Surface | When to Prefer |
 | --- | --- | --- |
-| Attributed work request | `houmao-mgr agents single ... request --text <task>` | Preferred peer-to-peer handoff under default `agent-requester` policy (automatically signed by current managed session when `--source-agent-id` and `--unsigned` are omitted). |
-| Direct queued prompt | `houmao-mgr agents single ... prompt` | Operator-grade turn injection when caller holds `agent-operator` authority and wants `ready-only` / `if-no-pending` / `always` gateway prompt admission. |
-| Houmao mailbox | `houmao-mgr agents self mail send\|reply` (`/v1/mail/{channel}/*`) | Durable receipt, final-result, and ack envelopes (`schema_version: 3`, pinned `expected_binding_id`). |
-| `houmao-cccc` group chat | `houmao-cccc chat send\|inbox\|details\|ack\|reply\|deliveries` (`/v1/plugins/{instance}/*`) | Managed send resolves its token from the selected instance. Count notices guide the recipient to list, read, and mark a message as read by handle. Reuse the operation ID to reconcile a send or reply. Direct profiles get one handle per item from `chat pull`. |
+| Attributed work request | `houmao-mgr agents single ... work submit --text <task>` | Preferred peer-to-peer handoff under default `agent-requester` policy (automatically signed by current managed session when `--source-agent-id` and `--unsigned` are omitted). |
+| Direct queued prompt | `houmao-mgr agents single ... control prompt` | Operator-grade turn injection when caller holds `agent-operator` authority and wants `ready-only` / `if-no-pending` / `always` gateway prompt admission. |
+| Houmao mailbox | `houmao-mgr agents self email send\|reply` (`/v1/email/{channel}/*`) | Durable receipt, final-result, and ack envelopes (`schema_version: 3`, pinned `expected_binding_id`). |
+| CCCC group chat | `houmao-mgr agents self chat` | Use `inbox` for unread previews, `get-body HANDLE` for the exact message and `reply HANDLE --text TEXT` for a substantive answer. Use `houmao-mgr agents self operations reconcile OPERATION_ID` after an uncertain send. |

@@ -1,6 +1,6 @@
 # `single-agent-gateway-wakeup-headless/`
 
-Supported runnable demo for the modern single-agent `houmao-mgr project easy` headless gateway wake-up workflow.
+Supported runnable demo for the single-agent `houmao-mgr project agents launch` headless gateway wake-up workflow.
 
 It shows the maintained headless flow from project creation through gateway notifier wake-up:
 
@@ -9,7 +9,7 @@ It shows the maintained headless flow from project creation through gateway noti
 3. redirect Houmao overlay state into `outputs/overlay/` with `HOUMAO_PROJECT_OVERLAY_DIR` so runtime, jobs, mailbox, and project-easy state stay demo-local
 4. preserve reusable overlay-backed specialist/auth/setup state across fresh runs while resetting run-local project, mailbox, runtime, jobs, logs, deliveries, and evidence
 5. import the local Claude or Codex fixture auth bundle into that overlay and create or reuse one project-easy specialist
-6. initialize the project mailbox, register the agent and operator addresses, launch one headless instance through `houmao-mgr project agents launch --mode headless`, attach a live gateway in a separate watchable tmux window, and enable mail-notifier polling
+6. initialize the project mailbox, register the agent and operator addresses, launch one headless instance through `houmao-mgr project agents launch --mode headless`, start its gateway in a separate watchable tmux window, and enable mail-notifier polling
 7. inject one filesystem-backed operator message
 8. verify gateway notifier evidence, managed-agent headless last-turn or turn-artifact evidence, deterministic artifact creation under `project/tmp/`, actor-scoped unread completion, and structural project-mailbox visibility
 
@@ -65,7 +65,7 @@ scripts/demo/single-agent-gateway-wakeup-headless/run_demo.sh verify --demo-outp
 scripts/demo/single-agent-gateway-wakeup-headless/run_demo.sh stop --demo-output-dir /external/single-agent-gateway-wakeup-headless --parameters /external/single-agent-gateway-wakeup-headless-parameters.json
 ```
 
-During stepwise `start`, the demo keeps the managed agent in the demo-owned headless tmux session and attaches the gateway in a separate foreground auxiliary tmux window. `attach` re-enters that live tmux session for inspection, and `watch-gateway` reuses persisted gateway window metadata and live gateway status to print the gateway console without manual tmux discovery.
+During stepwise `start`, the demo keeps the managed agent in the demo-owned headless tmux session and launches its gateway in a separate foreground auxiliary tmux window. `attach` re-enters that live tmux session for inspection, and `watch-gateway` reuses persisted gateway window metadata and live gateway status to print the gateway console without manual tmux discovery.
 
 Additional stepwise controls:
 
@@ -77,7 +77,7 @@ scripts/demo/single-agent-gateway-wakeup-headless/run_demo.sh send --demo-output
 scripts/demo/single-agent-gateway-wakeup-headless/run_demo.sh ag-ui-smoke --demo-output-dir /external/single-agent-gateway-wakeup-headless --parameters /external/single-agent-gateway-wakeup-headless-parameters.json --abort-after-run-start
 ```
 
-The AG-UI text smoke belongs in this demo pack because the pack already owns the maintained headless launch, gateway attach, isolated output root, fixture auth-bundle import, and cleanup flow. `ag-ui-smoke` posts AG-UI `RunAgentInput` JSON to the live per-agent gateway `POST /v1/ag-ui/runs` route, records stream events and durable gateway request state under `outputs/evidence/`, and verifies that stream abort does not enqueue an interrupt request when `--abort-after-run-start` is used.
+The AG-UI text smoke belongs in this demo pack because the pack already owns the maintained headless launch, gateway startup, isolated output root, fixture auth-bundle import, and cleanup flow. `ag-ui-smoke` posts AG-UI `RunAgentInput` JSON to the live per-agent gateway `POST /v1/ag-ui/runs` route, records stream events and durable gateway request state under `outputs/evidence/`, and verifies that stream abort does not enqueue an interrupt request when `--abort-after-run-start` is used.
 
 Matrix run across all supported tools:
 
@@ -92,7 +92,7 @@ Success means all of the following:
 - gateway notifier evidence shows unread work was detected and processed
 - managed-agent headless detail reports a successful completed last turn and durable turn-artifact evidence is present
 - the agent created the requested file under `outputs/project/tmp/single-agent-gateway-wakeup-headless/`
-- `houmao-mgr agents mail check --unread-only` reached zero actionable unread messages
+- `houmao-mgr agents single --agent-name NAME email list --channel offline --read-state unread` reached zero actionable unread messages
 - `houmao-mgr project mailbox messages list|get` corroborated the delivered message structurally
 
 The demo does **not** depend on parser-owned TUI posture. Headless runtime detail and durable turn artifacts are the canonical execution evidence for this pack.
@@ -103,11 +103,11 @@ The stepwise controls are for live observation and experimentation only. `inspec
 
 - fixture auth bundle missing or incomplete
 - project-easy specialist launch posture is not unattended
-- gateway attach succeeds but notifier enable races; the demo retries a bounded number of times
+- the gateway starts but notifier enable races; the demo retries a bounded number of times
 - the headless session never becomes available for gateway work
 - gateway wake-up never records a successful completed headless turn
 - the agent does not create the requested output file with the expected deterministic content
-- `agents mail check --unread-only` never reaches zero
+- `agents single --agent-name NAME email list --channel offline --read-state unread` never reaches zero
 - a fresh run finds an active prior session that has not been stopped yet
 
 Prepared inputs supply both credentials and the selected setup/model. Import runs in-process, and credential diagnostics redact key values. The demo copies the prepared setup through the existing tool surface before specialist creation; credential-owned env remains separate from runtime env. New live credential imports reject checkout-local output roots.

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sys
 
 import click
 
 from houmao.agents.realm_controller.errors import BrainLaunchRuntimeError
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from houmao.version import get_version
 
 from .ag_ui_authoring import ag_ui_authoring_group
@@ -18,7 +20,7 @@ from .invocation import (
     add_nested_output_options,
     discover_invocation,
     show_discovered_help,
-    show_json_usage_error,
+    show_usage_error,
 )
 from .mailbox import mailbox_group
 from .manual import manual_group
@@ -91,13 +93,42 @@ def main(argv: list[str] | None = None) -> int:
             obj={"output": OutputContext(style=invocation.style)},
         )
     except click.UsageError as exc:
-        if invocation is not None and invocation.style == "json":
-            show_json_usage_error(exc, invocation)
+        if invocation is not None:
+            show_usage_error(exc, invocation)
         else:
             exc.show()
         return exc.exit_code
     except click.ClickException as exc:
-        exc.show()
+        code = exc.message.partition(":")[0]
+        if exc.message == GATEWAY_LIFECYCLE_GUIDANCE:
+            code = "retired_operation"
+        corrections = {
+            "gateway_outcome_unknown": "Inspect the original operation or saved evidence before taking another action.",
+            "gateway_dead": "Inspect saved state, usage or turn logs, or relaunch the agent.",
+            "gateway_required": "Bare agents support immediate same-host control and one-off email. Launch without --no-gateway for gateway services.",
+            "retired_operation": GATEWAY_LIFECYCLE_GUIDANCE,
+            "invalid_gateway_url": "Use --gateway-base-url https://HOST/PREFIX and select --instance NAME separately.",
+        }
+        if invocation is not None and invocation.style == "json" and code in corrections:
+            path = [ctx.info_name for ctx in invocation.contexts if ctx.info_name]
+            click.echo(
+                json.dumps(
+                    {
+                        "error": {
+                            "code": code,
+                            "command_path": path,
+                            "dispatch_outcome": "unknown"
+                            if code == "gateway_outcome_unknown"
+                            else "not_sent",
+                            "message": corrections[code],
+                            "help_command": " ".join((*path, "--help")),
+                        }
+                    }
+                ),
+                err=True,
+            )
+        else:
+            exc.show()
         return exc.exit_code
     except BrainLaunchRuntimeError as exc:
         rendered = click.ClickException(str(exc))
@@ -107,8 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         click.echo("Aborted!", err=True)
         return 1
     except SystemExit as exc:
-        code = exc.code
-        return int(code) if isinstance(code, int) else 1
+        exit_status = exc.code
+        return int(exit_status) if isinstance(exit_status, int) else 1
     except Exception as exc:
         rendered = _render_uncaught_exception(exc)
         rendered.show()

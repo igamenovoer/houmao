@@ -118,11 +118,12 @@ class ServiceOwner:
             self.m_config.manifest_path, self.m_config.generation_id, request_id, "service"
         )
 
-    def _check_input(self, claim: OwnerPromptClaim, caller_pid: int, turn_dir: Path) -> None:
-        """Bind caller kernel identity, expiry, and the live registry reservation."""
+    def _check_input(self, claim: OwnerPromptClaim, caller_pid: int, turn_dir: Path) -> bool:
+        """Verify caller and generation, returning whether a gateway reservation applies."""
 
         from houmao.agents.realm_controller.runtime import require_active_managed_control_manifest
 
+        require_claim = True
         guard = turn_dir / ".dispatch-permission.json"
         try:
             proof = json.loads(read_service_record(guard))
@@ -133,7 +134,6 @@ class ServiceOwner:
                 and proof.get("manifest_path") == str(claim.manifest_path)
                 and proof.get("registry_generation_id") == claim.generation_id
                 and headless_dispatch_permission_allowed(guard)
-                and claim.active()
             )
             if valid:
                 config = self.m_config
@@ -142,8 +142,10 @@ class ServiceOwner:
                     generation_id=config.generation_id,
                     agent_id=config.agent_id,
                 )
+                require_claim = authority.gateway_mode == "managed"
                 valid = (
-                    authority.runtime.session_id == config.runtime_session_id
+                    (not require_claim or claim.active())
+                    and authority.runtime.session_id == config.runtime_session_id
                     and authority.backend == config.backend
                     and authority.mode == "service"
                     and authority.backend_state.get("service_incarnation")
@@ -156,6 +158,7 @@ class ServiceOwner:
             valid = False
         if not valid or self.m_stopping.is_set():
             raise BackendExecutionError("Service input permission is unavailable or revoked")
+        return require_claim
 
     def _prompt(
         self, request: ServiceRequest, *, caller_pid: int, emit: Callable[[dict[str, Any]], None]
@@ -168,7 +171,7 @@ class ServiceOwner:
         turn_dir = service_turn_dir(self.m_config.manifest_path, request_id)
         record = turn_dir / "service-request.json"
         with self.m_lock:
-            self._check_input(claim, caller_pid, turn_dir)
+            require_claim = self._check_input(claim, caller_pid, turn_dir)
             if (
                 self.m_active is not None
                 or self.m_cancelling is not None
@@ -226,7 +229,7 @@ class ServiceOwner:
                     ),
                     record,
                 )
-                if first:
+                if first and require_claim:
                     claim.handoff()
             if first:
                 emit({"handoff": True})
@@ -277,7 +280,8 @@ class ServiceOwner:
             self.m_last = terminal
             self.m_unresolved = outcome == "uncertain"
             self.observe(persist=True)
-            claim.finish(outcome, evidence="service_native" if outcome != "uncertain" else None)
+            if require_claim:
+                claim.finish(outcome, evidence="service_native" if outcome != "uncertain" else None)
         return terminal
 
     def _require_active(self, request_id: str) -> ServiceRequestSnapshot:

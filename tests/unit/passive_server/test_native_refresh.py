@@ -31,7 +31,7 @@ from houmao.passive_server.client import PassiveServerClient
 from houmao.passive_server.config import PassiveServerConfig
 from houmao.passive_server.discovery import DiscoveredAgent, _summary_from_record
 from houmao.passive_server.service import PassiveServerService
-from tests.unit.passive_server.test_discovery import _make_record
+from tests.unit.passive_server.test_discovery import _make_record, _write_record
 
 
 def _agent(
@@ -64,6 +64,8 @@ def _service(tmp_path: Path, agents: list[DiscoveredAgent]) -> PassiveServerServ
     service = PassiveServerService(
         config=PassiveServerConfig(runtime_root=tmp_path, registry_root=tmp_path / "registry")
     )
+    for agent in agents:
+        _write_record(tmp_path / "fixture-manifests", agent.record)
     service.m_discovery.m_index.replace({agent.record.agent_id: agent for agent in agents})
     return service
 

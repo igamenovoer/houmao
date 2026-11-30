@@ -281,6 +281,7 @@ from houmao.agents.realm_controller.hermes_self import (
 from houmao.agents.realm_controller.startup_rollback import (
     current_runtime_startup,
     runtime_startup_scope,
+    stop_owned_startup_child,
 )
 from houmao.agents.realm_controller.managed_control import (
     ManagedControlCapabilitiesV1,
@@ -323,6 +324,8 @@ from .manifest import (
 )
 from .models import (
     BackendKind,
+    GATEWAY_LIFECYCLE_GUIDANCE,
+    GatewayMode,
     CaoParsingMode,
     GatewayControlResult,
     HeadlessTurnSessionSelection,
@@ -613,6 +616,9 @@ def _execution_bound_controller(
                 or not owner_operation_guard_exists(controller.manifest_path)
             ):
                 return operation(controller, *args, **kwargs)
+            if controller.gateway_mode == "bare":
+                with _owner_operation_gate(controller.manifest_path, shared=True):
+                    return operation(controller, *args, **kwargs)
             recovery = operation.__name__ == "stop" and kwargs.get("force_cleanup") is True
             with guard_owner_operation(
                 controller.manifest_path, generation, recover_lost_maintenance=recovery
@@ -730,7 +736,7 @@ class RuntimeSessionController:
     parsing_mode: CaoParsingMode | None = None
     gateway_root: Path | None = None
     gateway_attach_path: Path | None = None
-    gateway_auto_attach_error: str | None = None
+    gateway_mode: GatewayMode = "managed"
     gateway_host: str | None = None
     gateway_port: int | None = None
     registry_generation_id: str | None = None
@@ -1032,6 +1038,8 @@ class RuntimeSessionController:
                 refresh_registry=refresh_registry,
                 operator=self.backend_session.m_dispatch_control is None,
             )
+        previous_body = None
+        recovery_paths = None
         if isinstance(self.backend_session, ManagedServiceSession):
             if session_selection is not None:
                 raise SessionManifestError(
@@ -1043,6 +1051,14 @@ class RuntimeSessionController:
                 execution_model=execution_model,
             )
         elif isinstance(self.backend_session, HeadlessInteractiveSession):
+            if self.gateway_mode == "managed":
+                from houmao.agents.realm_controller.gateway_relaunch import (
+                    headless_turn_predecessor,
+                )
+
+                recovery_paths = gateway_paths_from_manifest_path(self.manifest_path)
+                if recovery_paths is not None:
+                    previous_body = headless_turn_predecessor(self, recovery_paths)
             events = self.backend_session.send_prompt(
                 prompt,
                 turn_artifact_dir_name=turn_artifact_dir_name,
@@ -1071,6 +1087,21 @@ class RuntimeSessionController:
                         "Immediate dispatch execution identity is no longer current"
                     )
         self.persist_manifest(refresh_registry=refresh_registry)
+        if (
+            previous_body is not None
+            and recovery_paths is not None
+            and isinstance(self.backend_session, HeadlessInteractiveSession)
+        ):
+            from houmao.agents.realm_controller.gateway_relaunch import (
+                record_headless_turn_successor,
+            )
+
+            run_result = self.backend_session.m_last_run_result
+            if run_result and run_result.pane_process:
+                with _gateway_lifecycle_lock(self.manifest_path):
+                    record_headless_turn_successor(
+                        self, recovery_paths, previous_body, run_result.pane_process
+                    )
         return events
 
     def _resolve_headless_execution_model(
@@ -1199,9 +1230,9 @@ class RuntimeSessionController:
 
         self._reset_operation_warnings()
         last_tmux_session_name = _tmux_session_name_for_controller(self)
-        if self._is_tmux_backed():
+        if self._is_tmux_backed() and self.gateway_mode == "managed":
             try:
-                detach_result = self.detach_gateway()
+                detach_result = self._stop_gateway()
             except GatewayDiscoveryError:
                 detach_result = None
             except (OSError, SessionManifestError) as exc:
@@ -1589,10 +1620,15 @@ class RuntimeSessionController:
         self,
         *,
         chat_session: RelaunchChatSessionSelection | None = None,
+        full: bool = False,
     ) -> SessionControlResult:
         """Relaunch the tmux-backed managed-agent surface without rebuilding the home."""
 
         self._reset_operation_warnings()
+        if self.gateway_mode == "managed" and not full and chat_session is None:
+            recovery = self._recover_original_gateway()
+            if recovery is not None:
+                return recovery
         try:
             effective_chat_session = _resolve_relaunch_chat_session_selection(
                 controller=self,
@@ -1687,7 +1723,7 @@ class RuntimeSessionController:
                 return SessionControlResult(status="error", action="relaunch", detail=str(exc))
         else:
             self.persist_manifest()
-        return result
+        return self._finish_gateway_relaunch(result)
 
     @_execution_bound_controller
     def revive_stopped_session(
@@ -1792,6 +1828,48 @@ class RuntimeSessionController:
             )
 
         self.persist_manifest()
+        return self._finish_gateway_relaunch(result)
+
+    def _recover_original_gateway(self) -> SessionControlResult | None:
+        """Recover a dead listener only under verified original body and provider authority."""
+
+        from houmao.agents.realm_controller.gateway_relaunch import verify_gateway_recovery
+
+        paths = _require_gateway_paths_for_controller(self)
+        if not (paths.gateway_root / "relaunch-continuity.json").is_file():
+            return None
+        with _gateway_lifecycle_lock(self.manifest_path):
+            _validate_controller_generation(self)
+            if _live_gateway_for_plugin_attach(controller=self, paths=paths) is not None:
+                return None
+            if not verify_gateway_recovery(self, paths):
+                return None
+            result = _attach_gateway_for_controller(
+                self,
+                host_override=None,
+                port_override=None,
+                execution_mode_override=None,
+                tui_tracking_timing_overrides=None,
+            )
+            if result.status != "ok":
+                return SessionControlResult(status="error", action="relaunch", detail=result.detail)
+            self.gateway_host, self.gateway_port = result.gateway_host, result.gateway_port
+            self.refresh_shared_registry_record()
+            return SessionControlResult(
+                status="ok",
+                action="relaunch",
+                detail="Gateway recovered with the verified original body, generation and registration.",
+            )
+
+    def _finish_gateway_relaunch(self, result: SessionControlResult) -> SessionControlResult:
+        """Start the successor generation's required listener after publishing its authority."""
+
+        if self.gateway_mode == "managed":
+            gateway = self._start_gateway()
+            if gateway.status != "ok":
+                return SessionControlResult(
+                    status="error", action="relaunch", detail=gateway.detail
+                )
         return result
 
     @_execution_bound_controller
@@ -1807,6 +1885,7 @@ class RuntimeSessionController:
                 role_name=self.role_name,
                 brain_manifest_path=self.brain_manifest_path,
                 backend_state=backend_state,
+                gateway_mode=self.gateway_mode,
                 agent_name=self.agent_identity,
                 agent_id=self.agent_id,
                 tmux_session_name=self.tmux_session_name,
@@ -1895,21 +1974,24 @@ class RuntimeSessionController:
         session_id = _runtime_session_id_from_manifest_path(self.manifest_path)
         if session_id is None:
             return
-        paths = ensure_gateway_capability(
-            GatewayCapabilityPublication(
-                manifest_path=self.manifest_path,
-                backend=payload.backend,
-                tool=payload.tool,
-                session_id=session_id,
-                tmux_session_name=session_name,
-                working_directory=Path(payload.working_directory),
-                backend_state=cast(GatewayJsonObject, payload.backend_state),
-                agent_def_dir=Path(payload.runtime.agent_def_dir)
-                if payload.runtime.agent_def_dir is not None
-                else None,
-                blueprint_gateway_defaults=blueprint_gateway_defaults,
+        if payload.gateway_mode == "managed":
+            paths = ensure_gateway_capability(
+                GatewayCapabilityPublication(
+                    manifest_path=self.manifest_path,
+                    backend=payload.backend,
+                    tool=payload.tool,
+                    session_id=session_id,
+                    tmux_session_name=session_name,
+                    working_directory=Path(payload.working_directory),
+                    backend_state=cast(GatewayJsonObject, payload.backend_state),
+                    agent_def_dir=Path(payload.runtime.agent_def_dir)
+                    if payload.runtime.agent_def_dir is not None
+                    else None,
+                    blueprint_gateway_defaults=blueprint_gateway_defaults,
+                )
             )
-        )
+            self.gateway_root = paths.gateway_root
+            self.gateway_attach_path = paths.attach_path
         detached_hermes = (
             isinstance(self.backend_session, HermesTuiSession)
             and self.backend_session.terminal_attachment() == "detached"
@@ -1940,12 +2022,10 @@ class RuntimeSessionController:
                     )
                 except TmuxCommandError:
                     pass
-        self.gateway_root = paths.gateway_root
-        self.gateway_attach_path = paths.attach_path
         self.refresh_shared_registry_record()
 
     @_execution_bound_controller
-    def attach_gateway(
+    def _start_gateway(
         self,
         *,
         host_override: str | None = None,
@@ -1956,8 +2036,10 @@ class RuntimeSessionController:
         plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
         access_config: GatewayDeployment | None = None,
     ) -> GatewayControlResult:
-        """Start a live gateway instance for the addressed session."""
+        """Start the gateway as part of managed launch or relaunch."""
 
+        if self.gateway_mode != "managed":
+            raise SessionManifestError(GATEWAY_LIFECYCLE_GUIDANCE)
         with _gateway_lifecycle_lock(self.manifest_path):
             _validate_controller_generation(self)
             result = _attach_gateway_for_controller(
@@ -1972,11 +2054,14 @@ class RuntimeSessionController:
             )
             if result.status == "ok":
                 self.refresh_shared_registry_record()
+                from houmao.agents.realm_controller.gateway_relaunch import record_gateway_birth
+
+                record_gateway_birth(self, _require_gateway_paths_for_controller(self))
             return result
 
     @_execution_bound_controller
-    def detach_gateway(self) -> GatewayControlResult:
-        """Stop a live gateway instance while preserving attachability metadata."""
+    def _stop_gateway(self) -> GatewayControlResult:
+        """Stop the gateway as part of agent teardown."""
 
         with _gateway_lifecycle_lock(self.manifest_path):
             _validate_controller_generation(self)
@@ -2231,7 +2316,7 @@ def start_runtime_session(
     headless_display_style: HeadlessDisplayStyle | None = None,
     headless_display_detail: HeadlessDisplayDetail | None = None,
     blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
-    gateway_auto_attach: bool = False,
+    gateway_auto_attach: bool = True,
     gateway_host: str | None = None,
     gateway_port: int | None = None,
     gateway_execution_mode_override: GatewayCurrentExecutionMode | None = None,
@@ -2648,6 +2733,7 @@ def start_runtime_session(
         startup_warnings=startup_warnings,
         parsing_mode=resolved_parsing_mode,
         registry_generation_id=registry_generation_id,
+        gateway_mode="managed" if gateway_auto_attach else "bare",
         gateway_admin_seed=gateway_admin_seed,
         registry_launch_authority=registry_launch_authority,
         agent_launch_authority=None,
@@ -2660,25 +2746,20 @@ def start_runtime_session(
     )
     if publish_external_startup is not None:
         publish_external_startup(controller)
-    startup.commit()
     if gateway_auto_attach:
-        try:
-            attach_result = controller.attach_gateway(
-                host_override=gateway_host,
-                port_override=gateway_port,
-                execution_mode_override=gateway_execution_mode_override,
-                tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
-                plugin_config=gateway_plugins,
-                access_config=gateway_access_config,
-            )
-        except (OSError, ValueError, RuntimeError) as exc:
-            controller.gateway_auto_attach_error = str(exc) or type(exc).__name__
-            return controller
+        attach_result = controller._start_gateway(
+            host_override=gateway_host,
+            port_override=gateway_port,
+            execution_mode_override=gateway_execution_mode_override,
+            tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+            plugin_config=gateway_plugins,
+            access_config=gateway_access_config,
+        )
         if attach_result.status == "error":
-            controller.gateway_auto_attach_error = attach_result.detail
-        else:
-            controller.gateway_host = attach_result.gateway_host
-            controller.gateway_port = attach_result.gateway_port
+            raise SessionManifestError(f"Gateway startup failed: {attach_result.detail}")
+        controller.gateway_host = attach_result.gateway_host
+        controller.gateway_port = attach_result.gateway_port
+    startup.commit()
     return controller
 
 
@@ -2964,6 +3045,7 @@ def _resume_runtime_session_controller(
             else None
         ),
         registry_generation_id=registry_generation_id,
+        gateway_mode=manifest_payload.gateway_mode,
         gateway_admin_seed=manifest_payload.gateway_admin_seed,
         registry_launch_authority=manifest_payload.registry_launch_authority,
         agent_launch_authority=manifest_payload.agent_launch_authority,
@@ -3726,6 +3808,27 @@ def _provision_relaunch_gateway_generation(
     binding = controller.execution_binding
     if binding is None or controller.agent_id is None:
         raise SessionManifestError("Gateway generation requires managed execution authority.")
+    if controller.gateway_mode == "managed":
+        paths = gateway_paths_from_manifest_path(controller.manifest_path)
+        if paths is not None:
+            with _gateway_lifecycle_lock(controller.manifest_path):
+                _validate_controller_generation(controller)
+                instance = (
+                    load_gateway_current_instance(paths.current_instance_path)
+                    if paths.current_instance_path.exists()
+                    else None
+                )
+                pid = read_pid_file(paths.pid_path)
+                if (
+                    pid is not None
+                    and is_pid_running(pid)
+                    and (instance is None or instance.pid != pid)
+                ):
+                    raise SessionManifestError("Cannot verify the predecessor gateway process.")
+                if instance is not None:
+                    retired = _detach_gateway_for_controller(controller)
+                    if retired.status != "ok":
+                        raise SessionManifestError(retired.detail)
     provision_gateway_generation(
         binding=binding,
         agent_id=controller.agent_id,
@@ -6313,6 +6416,9 @@ def _start_gateway_process(
         text=True,
     )
     log_stream.close()
+    startup = current_runtime_startup()
+    if startup is not None:
+        startup.add("background gateway", lambda: stop_owned_startup_child(process))
     deadline = time.monotonic() + 10.0
     try:
         endpoint = _wait_for_gateway_endpoint(

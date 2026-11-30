@@ -18,7 +18,11 @@ from houmao.agents.realm_controller.manifest import (
     write_session_manifest,
 )
 from houmao.agents.realm_controller.models import LaunchPlan, RoleInjectionPlan
-from houmao.agents.realm_controller.native_surface import NativeSurfaceV1, TerminalNativeSurfaceV1
+from houmao.agents.realm_controller.native_surface import (
+    NativeSurfaceV1,
+    TerminalNativeSurfaceV1,
+    WebNativeSurfaceV1,
+)
 from houmao.owned_paths import HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR
 from houmao.passive_server.config import PassiveServerConfig
 from houmao.passive_server.discovery import (
@@ -205,12 +209,33 @@ def _write_record(
     agent_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = agent_dir / "manifest.json"
     record.runtime.manifest_path = str(manifest_path)
+    session_id = f"session-{record.agent_id}"
+    state: dict[str, object] = {}
+    surface = record.native_surface
+    if isinstance(surface, WebNativeSurfaceV1):
+        state = {
+            "origin": surface.origin,
+            "browser_url": surface.origin,
+            "web_identity": {
+                "protocol_version": 1,
+                "agent_id": record.agent_id,
+                "runtime_session_id": session_id,
+                "generation": record.generation_id,
+                "native_session_id": surface.native_session_id,
+                "host_incarnation": "fixture-host",
+                "agent_incarnation": "fixture-agent",
+            },
+        }
+    elif isinstance(surface, TerminalNativeSurfaceV1):
+        state = {"tmux_pane_id": surface.pane_id}
     plan = LaunchPlan(
         backend=record.identity.backend,
         tool=record.identity.tool,
         executable="claude",
         args=["-p"],
         working_directory=agent_dir,
+        execution_binding=record.execution_binding,
+        native_surface_kind=surface.kind if surface else None,
         home_env_var="CLAUDE_CONFIG_DIR",
         home_path=agent_dir / "home",
         env={},
@@ -236,7 +261,8 @@ def _write_record(
                 launch_plan=plan,
                 role_name="demo",
                 brain_manifest_path=agent_dir / "brain.json",
-                backend_state={},
+                backend_state=state,
+                session_id=session_id,
                 agent_id=record.agent_id,
                 agent_name=record.agent_name,
                 tmux_session_name=record.terminal.session_name,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
+
 from houmao.mailbox.online_models import (
     OnlineAttachRequest,
     OnlineControlRequest,
@@ -10,6 +12,7 @@ from houmao.mailbox.online_models import (
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -22,6 +25,8 @@ from houmao.mailbox.models import MailChannel
 from houmao.agents.realm_controller.gateway_models import (
     GatewayAcceptedRequestV1,
     GatewayControlInputRequestV1,
+    GatewayInterruptControlRequestV1,
+    GatewayRequestPayloadSubmitWorkRequestV1,
     GatewayControlInputResultV1,
     GatewayHeadlessControlStateV1,
     GatewayMailActionResponseV1,
@@ -99,15 +104,9 @@ from houmao.passive_server.models import (
     PassiveCurrentInstance,
     PassiveHeadlessLaunchRequest,
     PassiveHeadlessLaunchResponse,
-    PassiveHeadlessTurnAcceptedResponse,
     PassiveHeadlessTurnEventsResponse,
-    PassiveHeadlessTurnRequest,
     PassiveHeadlessTurnStatusResponse,
     PassiveHealthResponse,
-    PassiveNotImplementedResponse,
-    PassivePromptRequest,
-    PassiveRequestAcceptedResponse,
-    PassiveWorkRequestReceipt,
     PassiveShutdownResponse,
 )
 from houmao.passive_server.service import PassiveServerService
@@ -446,11 +445,22 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/gateway/requests")
+    @app.post("/houmao/agents/{agent_ref}/gateway/work-requests")
     def gateway_create_request(
-        agent_ref: str, payload: GatewayRequestCreateV1
+        agent_ref: str, payload: GatewayRequestPayloadSubmitWorkRequestV1
     ) -> GatewayAcceptedRequestV1:
-        result = resolved_service.gateway_create_request(agent_ref, payload)
+        result = resolved_service.gateway_create_request(
+            agent_ref, GatewayRequestCreateV1(kind="submit_work_request", payload=payload)
+        )
+        if isinstance(result, tuple):
+            return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
+        return result
+
+    @app.post("/houmao/agents/{agent_ref}/gateway/control/interrupt")
+    def gateway_control_interrupt(
+        agent_ref: str, payload: GatewayInterruptControlRequestV1
+    ) -> GatewayAcceptedRequestV1:
+        result = resolved_service.gateway_control_interrupt(agent_ref, payload)
         if isinstance(result, tuple):
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
@@ -459,7 +469,7 @@ def create_app(
     def gateway_control_prompt(
         agent_ref: str,
         payload: HoumaoManagedAgentGatewayPromptControlRequest,
-    ) -> HoumaoManagedAgentGatewayPromptControlResponse:
+    ) -> HoumaoManagedAgentGatewayPromptControlResponse | GatewayAcceptedRequestV1:
         result = resolved_service.gateway_control_prompt(agent_ref, payload)
         if isinstance(result, tuple):
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
@@ -474,29 +484,12 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/gateway/attach")
-    def gateway_attach(agent_ref: str) -> PassiveNotImplementedResponse:
-        return JSONResponse(  # type: ignore[return-value]
-            status_code=501,
-            content=PassiveNotImplementedResponse(
-                detail=(
-                    "Gateway attach is not supported by houmao-passive-server. "
-                    f"Use: houmao-mgr agents single --agent-id {agent_ref} gateway attach"
-                ),
-            ).model_dump(mode="json"),
-        )
+    @app.post("/houmao/agents/{agent_ref}/gateway/attach", include_in_schema=False)
+    @app.post("/houmao/agents/{agent_ref}/gateway/detach", include_in_schema=False)
+    def retired_gateway_lifecycle(agent_ref: str) -> JSONResponse:
+        """Return migration guidance without resolving or changing the agent."""
 
-    @app.post("/houmao/agents/{agent_ref}/gateway/detach")
-    def gateway_detach(agent_ref: str) -> PassiveNotImplementedResponse:
-        return JSONResponse(  # type: ignore[return-value]
-            status_code=501,
-            content=PassiveNotImplementedResponse(
-                detail=(
-                    "Gateway detach is not supported by houmao-passive-server. "
-                    f"Use: houmao-mgr agents single --agent-id {agent_ref} gateway detach"
-                ),
-            ).model_dump(mode="json"),
-        )
+        return JSONResponse(status_code=410, content={"detail": GATEWAY_LIFECYCLE_GUIDANCE})
 
     @app.get("/houmao/agents/{agent_ref}/gateway/mail-notifier/{channel}")
     def gateway_mail_notifier_status(
@@ -622,17 +615,17 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.get("/houmao/agents/{agent_ref}/mail/status")
+    @app.get("/houmao/agents/{agent_ref}/email/status")
     def gateway_mail_status(agent_ref: str) -> GatewayMailStatusV1:
         result = resolved_service.gateway_mail_status(agent_ref)
         if isinstance(result, tuple):
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/list")
+    @app.get("/houmao/agents/{agent_ref}/email/{channel}/messages")
     def gateway_mail_list(
         agent_ref: str,
-        payload: GatewayMailListRequestV1,
+        payload: Annotated[GatewayMailListRequestV1, Query()],
         *,
         channel: MailChannel,
     ) -> GatewayMailListResponseV1:
@@ -641,7 +634,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/peek")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/peek")
     def gateway_mail_peek(
         agent_ref: str,
         payload: GatewayMailMessageRequestV1,
@@ -653,7 +646,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/read")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/read")
     def gateway_mail_read(
         agent_ref: str,
         payload: GatewayMailMessageRequestV1,
@@ -665,7 +658,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/send")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/send")
     def gateway_mail_send(
         agent_ref: str,
         payload: GatewayMailSendRequestV1,
@@ -677,7 +670,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/post")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/post")
     def gateway_mail_post(
         agent_ref: str,
         payload: GatewayMailPostRequestV1,
@@ -689,7 +682,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/reply")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/reply")
     def gateway_mail_reply(
         agent_ref: str,
         payload: GatewayMailReplyRequestV1,
@@ -701,7 +694,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/mark")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/mark")
     def gateway_mail_mark(
         agent_ref: str,
         payload: GatewayMailMarkRequestV1,
@@ -713,7 +706,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/move")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/move")
     def gateway_mail_move(
         agent_ref: str,
         payload: GatewayMailMoveRequestV1,
@@ -725,7 +718,7 @@ def create_app(
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result
 
-    @app.post("/houmao/agents/{agent_ref}/mail/{channel}/archive")
+    @app.post("/houmao/agents/{agent_ref}/email/{channel}/archive")
     def gateway_mail_archive(
         agent_ref: str,
         payload: GatewayMailArchiveRequestV1,
@@ -792,32 +785,24 @@ def create_app(
 
     # -- request submission routes (Tier 6) -----------------------------------
 
-    @app.post("/houmao/agents/{agent_ref}/work-requests", response_model=PassiveWorkRequestReceipt)
-    def submit_work_request(
-        payload: GatewayRequestCreateV1,
-    ) -> Response | PassiveWorkRequestReceipt:
-        """Submit attributed work through the explicitly selected detached owner route."""
+    @app.post("/houmao/agents/{agent_ref}/work-requests", include_in_schema=False)
+    @app.post("/houmao/agents/{agent_ref}/requests", include_in_schema=False)
+    @app.post("/houmao/agents/{agent_ref}/interrupt", include_in_schema=False)
+    @app.post("/houmao/agents/{agent_ref}/gateway/requests", include_in_schema=False)
+    @app.post("/houmao/agents/{agent_ref}/turns", include_in_schema=False)
+    def retired_submission(agent_ref: str) -> JSONResponse:
+        """Give non-executing guidance for the former detached submission paths."""
 
-        result = resolved_service.submit_work_request(payload)
-        if isinstance(result, tuple):
-            return JSONResponse(status_code=result[0], content=result[1])
-        return result
-
-    @app.post("/houmao/agents/{agent_ref}/requests")
-    def submit_request(
-        agent_ref: str, payload: PassivePromptRequest
-    ) -> PassiveRequestAcceptedResponse:
-        result = resolved_service.submit_request(agent_ref, payload)
-        if isinstance(result, tuple):
-            return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
-        return result
-
-    @app.post("/houmao/agents/{agent_ref}/interrupt")
-    def interrupt_agent(agent_ref: str) -> PassiveAgentActionResponse:
-        result = resolved_service.interrupt_agent(agent_ref)
-        if isinstance(result, tuple):
-            return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
-        return result
+        return JSONResponse(
+            status_code=410,
+            content={
+                "error": {
+                    "code": "retired_operation",
+                    "dispatch_outcome": "not_sent",
+                    "message": "Use /gateway/work-requests or /gateway/control/prompt or /gateway/control/interrupt.",
+                }
+            },
+        )
 
     @app.post("/houmao/agents/{agent_ref}/stop")
     def stop_agent(agent_ref: str) -> PassiveAgentActionResponse:
@@ -833,15 +818,6 @@ def create_app(
         payload: PassiveHeadlessLaunchRequest,
     ) -> PassiveHeadlessLaunchResponse:
         result = resolved_service.launch_headless(payload)
-        if isinstance(result, tuple):
-            return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
-        return result
-
-    @app.post("/houmao/agents/{agent_ref}/turns")
-    def submit_turn(
-        agent_ref: str, payload: PassiveHeadlessTurnRequest
-    ) -> PassiveHeadlessTurnAcceptedResponse:
-        result = resolved_service.submit_turn(agent_ref, payload)
         if isinstance(result, tuple):
             return JSONResponse(status_code=result[0], content=result[1])  # type: ignore[return-value]
         return result

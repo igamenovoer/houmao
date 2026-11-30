@@ -16,7 +16,7 @@ metadata:
 
 Use this page for the selected offline binding, whose transport is `filesystem` locally or `registry` remotely. The registry host owns the filesystem store and durable membership. Agent hosts may have disjoint filesystems; registration never implies that a remote store path is locally readable.
 
-Use the ordinary action pages against `/v1/mail/offline/...` at the exact gateway URL. When no gateway is attached, use `houmao-mgr agents self mail <action> --channel offline --expected-binding-id <binding_id>`, or the explicit selected-agent equivalent. Keep the same channel and binding through replies and archive.
+Use the ordinary action pages against `/v1/email/offline/...` at the exact gateway URL. For a manifest with `gateway_mode: bare`, use `houmao-mgr agents self email <action> --channel offline --expected-binding-id <binding_id>`, or the explicit selected-agent equivalent. Keep the same channel and binding through replies and archive.
 
 Ordinary workflows do not read SQLite, scrape tmux variables, reconstruct paths from references, or edit message projections. For deliberate host-local maintenance with an explicit root, switch to `houmao-shared-routines->houmao-mailbox-mgr`. The [layout reference](../filesystem-layout.md) describes storage, not an alternative remote access protocol.
 

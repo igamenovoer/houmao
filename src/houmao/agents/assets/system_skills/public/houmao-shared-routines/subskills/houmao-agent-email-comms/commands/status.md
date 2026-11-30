@@ -11,10 +11,10 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 Use mailbox status when you need to confirm mailbox identity, current transport, or live gateway availability before taking action.
 
-Use the scoped mail command. In an attached session it signs through the current managed generation.
+Use the scoped email command. In an attached session it signs through the current managed generation.
 
 ```bash
-houmao-mgr agents self mail status
+houmao-mgr agents self email status
 ```
 
 Treat the returned mailbox identity and transport fields as the current supported state for this turn.

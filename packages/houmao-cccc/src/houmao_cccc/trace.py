@@ -209,6 +209,12 @@ class MessageTrace:
             "evidence_kind": evidence_kind,
             "arguments_sha256": fingerprint,
         }
+        if operation in {"send", "reply"} and arguments is not None:
+            # serde_json's default Map sorts keys and serializes literal UTF-8.
+            native = json.dumps(
+                arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+            metadata["receiver_fingerprint"] = sha256(native).hexdigest()
         if arguments is not None and isinstance(body := arguments.get("text"), str):
             try:
                 metadata["content_sha256"] = sha256(body.encode("utf-8")).hexdigest()
@@ -231,6 +237,19 @@ class MessageTrace:
             connection.execute(
                 "DELETE FROM traces WHERE created_at < ?", (now - self.m_retention_seconds,)
             )
+            if operation in {"send", "reply"}:
+                original = connection.execute(
+                    "SELECT operation, metadata FROM traces WHERE operation_id = ? AND operation IN ('send', 'reply')",
+                    (operation_id,),
+                ).fetchone()
+                if original is not None:
+                    facts = JSON_OBJECT.validate_json(original["metadata"])
+                    if facts.get("caller") != metadata["caller"] or any(
+                        facts.get(k) != v for k, v in self.m_scope.items()
+                    ):
+                        raise ProviderError("operation_forbidden", 403)
+                    if original["operation"] != operation:
+                        raise ProviderError("operation_conflict", 409)
             result = connection.execute(
                 """
                 INSERT INTO traces (operation, operation_id, event_id, metadata, input_digest, created_at)
@@ -245,6 +264,29 @@ class MessageTrace:
             if row["input_digest"] != fingerprint:
                 raise ProviderError("operation_conflict", 409)
             return TraceIntent(row["row_id"], result.rowcount == 1)
+
+    def lookup(
+        self, operation_id: str, caller: PluginCaller
+    ) -> tuple[TraceIntent, dict[str, JsonValue], str | None] | None:
+        """Look up a write only under its original caller, owner, and Actor generation."""
+
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT row_id, metadata, event_id, observed_at FROM traces WHERE operation_id = ? AND operation IN ('send', 'reply')",
+                (operation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            facts = JSON_OBJECT.validate_json(row["metadata"])
+            if facts.get("caller") != asdict(caller) or any(
+                facts.get(k) != v for k, v in self.m_scope.items()
+            ):
+                raise ProviderError("operation_forbidden", 403)
+            return (
+                TraceIntent(row["row_id"], False),
+                facts,
+                row["event_id"] if row["observed_at"] is not None else None,
+            )
 
     def abandon_historical(self, intent: TraceIntent) -> None:
         """Remove an unconfirmed intent when the provider already had the operation."""
@@ -299,6 +341,10 @@ class MessageTrace:
                 """,
                 (event_id, fingerprint, now, _canonical(metadata), intent.row_id),
             )
+        self._sign_pending(intent.row_id)
+
+    def sign_committed(self, intent: TraceIntent) -> None:
+        """Finalize a previously persisted native outcome without another provider write."""
         self._sign_pending(intent.row_id)
 
     def _sign_pending(self, row_id: int) -> None:

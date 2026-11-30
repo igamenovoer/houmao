@@ -24,13 +24,13 @@ Prefer the pair-managed `/houmao/agents/*` routes when they satisfy the task. Us
 
 ## Ordinary Prompt
 
-- `POST /houmao/agents/{agent_ref}/requests`
+- `POST /houmao/agents/{agent_ref}/gateway/control/prompt`
 
-Use `/requests` for ordinary managed-agent prompting. Use the gateway control routes for explicit gateway behavior.
+Set `dispatch` to `immediate` for native control or `queued` for durable admission.
 
 ## Transport-Neutral Interrupt
 
-- `POST /houmao/agents/{agent_ref}/requests`
+- `POST /houmao/agents/{agent_ref}/gateway/control/interrupt`
 
 Use this route family for the normal managed-agent interrupt surface across both TUI and headless transports.
 For TUI-backed managed agents, ordinary interrupt means one best-effort `Escape` delivery through the resolved managed-agent control path, even when tracked TUI state currently looks idle.
@@ -39,13 +39,13 @@ Do not switch to raw `send-keys` merely to get the normal TUI interrupt behavior
 
 ## Explicit Gateway Queue And Direct Gateway Control
 
-- `POST /houmao/agents/{agent_ref}/gateway/requests`
+- `POST /houmao/agents/{agent_ref}/gateway/work-requests`
 - `POST /houmao/agents/{agent_ref}/gateway/control/prompt`
 - `POST /houmao/agents/{agent_ref}/gateway/control/send-keys`
 - `GET /houmao/agents/{agent_ref}/gateway/control/headless/state`
 - `POST /houmao/agents/{agent_ref}/gateway/control/headless/next-prompt-session`
 
-Use `/gateway/requests` for queued gateway work. Use `/gateway/control/*` for immediate gateway-owned control behavior such as prompt control, raw key delivery, or headless next-prompt-session selection.
+Submit attributed tasks to `/gateway/work-requests`. Use `/gateway/control/prompt` or `/gateway/control/interrupt` with an explicit dispatch policy for operator control.
 
 ## Gateway-Owned TUI Inspection
 

@@ -47,11 +47,11 @@ Houmao registers or reuses the native DSH Workspace for the resolved `--workdir`
 
 Use `houmao-mgr agents single --agent-id ID relaunch --chat-session-mode exact --chat-session-id SESSION_ID` to reopen the recorded conversation in the same Workspace. With `--chat-session-mode new`, relaunch creates one replacement session in that Workspace and retains the existing conversations as native history. In-place session reset also places its replacement in the same Workspace.
 
-The first release starts Houmao-owned local hosts. A manually started DSH host cannot be adopted, even if it has a compatible companion or matching workspace. Refusal leaves that host untouched. A verified connection to an existing Houmao-owned host may reconnect or reattach a gateway while retaining the exact native session and live incarnation. Read-only status, detail, and history do not start a stopped host or activate a cold native agent.
+A supported launch establishes ownership of a local DSH host. The manager verifies its saved binding for observation and control. Read-only status, detail, and history preserve a stopped or cold native host.
 
 Public Web surface metadata contains `kind: web`, a token-free `origin`, and the exact `native_session_id`. Process supervision metadata remains separate. A logical runtime identity can survive explicit relaunch, but the host and agent incarnation change. Stale credentials or incarnation tokens cannot authorize the replacement.
 
-Use the recorded managed ID for `houmao-mgr agents single --agent-id ID state` and `gateway status`. Reconnecting or reattaching through that saved owned authority verifies the existing host binding. Only a supported Houmao launch establishes ownership of a managed Web host.
+Use the recorded managed ID for `houmao-mgr agents single --agent-id ID state` and `gateway status`. A managed agent with an unavailable gateway reports saved evidence until relaunch.
 
 ## Browser Entry and Exact Session Selection
 

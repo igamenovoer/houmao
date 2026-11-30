@@ -39,6 +39,7 @@ from houmao.agents.loop_graph.packets import (
     validate_pairwise_v2_packets,
 )
 
+from .agents.access import signed_peer_request
 from .ag_ui_authoring import ag_ui_authoring_group
 from .native_agent import native_agent_group
 from .executor import executor_group
@@ -67,6 +68,14 @@ def _help(summary: str, *examples: str) -> str:
 @click.group(name="internals")
 def internals_group() -> None:
     """Internal Houmao utility commands for agents and maintainers."""
+
+
+@internals_group.group(name="gateway")
+def gateway_group() -> None:
+    """Use the gateway HTTP interface with explicit target and signing authority."""
+
+
+gateway_group.add_command(signed_peer_request)
 
 
 @internals_group.group(name="config-drafts")

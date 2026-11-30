@@ -1,6 +1,6 @@
 # `single-agent-mail-wakeup/`
 
-Supported runnable demo for the modern single-agent `houmao-mgr project easy` gateway wake-up workflow.
+Supported runnable demo for the single-agent `houmao-mgr project agents launch` gateway wake-up workflow.
 
 It shows the maintained TUI flow from project creation through gateway notifier wake-up:
 
@@ -9,9 +9,9 @@ It shows the maintained TUI flow from project creation through gateway notifier 
 3. redirect Houmao overlay state into `outputs/overlay/` with `HOUMAO_PROJECT_OVERLAY_DIR` so runtime, jobs, and mailbox state stay demo-local under that overlay
 4. preserve reusable project-easy specialist state under that overlay across fresh runs
 5. import the local Claude or Codex fixture auth bundle into that overlay and create or reuse one project-easy specialist
-6. initialize the project mailbox, register the agent and operator addresses, attach a live gateway, and enable mail-notifier polling
+6. initialize the project mailbox, register the agent and operator addresses, launch its gateway, and enable mail-notifier polling
 7. inject one filesystem-backed operator message
-8. verify artifact creation under `project/tmp/`, actor-scoped unread completion through `agents mail check --unread-only`, and structural project-mailbox visibility
+8. verify artifact creation under `project/tmp/`, actor-scoped unread completion through `agents single --agent-name NAME email list --channel offline --read-state unread`, and structural project-mailbox visibility
 
 ## Supported Lanes
 
@@ -66,7 +66,7 @@ scripts/demo/single-agent-mail-wakeup/run_demo.sh verify --demo-output-dir /exte
 scripts/demo/single-agent-mail-wakeup/run_demo.sh stop --demo-output-dir /external/single-agent-mail-wakeup --parameters /external/single-agent-mail-wakeup-parameters.json
 ```
 
-During stepwise `start`, the demo attaches the gateway in a foreground auxiliary tmux window while leaving the agent TUI in the primary agent window. `attach` re-enters the live agent session, and `watch-gateway` prints the gateway console by polling that auxiliary tmux window so the operator does not need to inspect tmux window metadata manually.
+During stepwise `start`, the demo launches the gateway in a foreground auxiliary tmux window while leaving the agent TUI in the primary agent window. `attach` re-enters the live agent session, and `watch-gateway` prints the gateway console by polling that auxiliary tmux window so the operator does not need to inspect tmux window metadata manually.
 
 Additional stepwise controls:
 
@@ -89,7 +89,7 @@ Success means all of the following:
 
 - gateway notifier evidence shows unread work was detected and processed
 - the agent created the requested file under `outputs/project/tmp/single-agent-mail-wakeup/`
-- `houmao-mgr agents mail check --unread-only` reached zero actionable unread messages
+- `houmao-mgr agents single --agent-name NAME email list --channel offline --read-state unread` reached zero actionable unread messages
 - `houmao-mgr project mailbox messages list|get` corroborated the delivered message structurally
 
 The demo does **not** treat project-mailbox `read` state as authoritative. Structural project-mailbox inspection is used only for canonical identity, folder, projection path, canonical path, sender, recipients, subject, body, and attachments.
@@ -100,10 +100,10 @@ The new stepwise controls are for live observation and experimentation only. `in
 
 - fixture auth bundle missing or incomplete
 - project-easy specialist launch posture is not unattended
-- gateway attach succeeds but notifier enable races; the demo retries a bounded number of times
+- the gateway starts but notifier enable races; the demo retries a bounded number of times
 - gateway wake-up never occurs
 - the agent does not create the requested output file with the expected deterministic content
-- `agents mail check --unread-only` never reaches zero
+- `agents single --agent-name NAME email list --channel offline --read-state unread` never reaches zero
 - a fresh run finds an active prior session that has not been stopped yet
 
 Prepared inputs supply both credentials and the selected setup/model. Import runs in-process, and credential diagnostics redact key values. The demo copies the prepared setup through the existing tool surface before specialist creation; credential-owned env remains separate from runtime env. New live credential imports reject checkout-local output roots.

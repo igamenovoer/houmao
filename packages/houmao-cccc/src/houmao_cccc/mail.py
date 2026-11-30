@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from houmao.gateway.plugins import plugin_route_action
 from houmao_cccc.client import ProviderError
+from houmao_cccc.results import RESULTS
 from houmao_cccc.references import ReferenceError
 
 if TYPE_CHECKING:
@@ -268,13 +269,25 @@ class MailService:
             ("/mail/cursor", service.cursor, ["GET"], "cursor.read"),
             ("/mail/send", service.send, ["POST"], "send"),
             ("/mail/reply", service.reply, ["POST"], "reply"),
-            ("/mail/read", service.read, ["POST"], "read"),
+            ("/mail/consume", service.read, ["POST"], "read"),
+            ("/mail/history", service.history, ["GET"], "history.read"),
             ("/mail/reads/{operation_id}", service.receipt, ["GET"], "receipt.read"),
         ):
             service.m_router.add_api_route(
                 path,
                 endpoint,
                 methods=methods,
+                response_model=RESULTS[
+                    "cccc-mail."
+                    + {
+                        "status.read": "status",
+                        "cursor.read": "cursor",
+                        "receipt.read": "receipt",
+                        "read": "consume",
+                        "history.read": "history",
+                    }.get(action, action)
+                ],
+                response_model_exclude_unset=True,
                 openapi_extra=plugin_route_action(f"plugin.cccc.mail.{action}"),
             )
         for operation in ("archive", "move", "mark", "attachments", "submission", "mark-unread"):
@@ -500,6 +513,23 @@ class MailService:
             "consumed": False,
         }
 
+    async def history(
+        self,
+        request: Request,
+        limit: int | None = Query(default=None, ge=1, le=100),
+        max_bytes: int | None = Query(default=None, ge=1, le=1048576),
+        cursor: str | None = Query(default=None, max_length=8192),
+    ) -> dict[str, JsonValue]:
+        """Read only Actor-visible deferred history without advancing the receiver cursor."""
+
+        self._require()
+        inbox = self._plugin().m_inbox
+        assert inbox is not None
+        try:
+            return await inbox.page(request, "deferred", limit, max_bytes, cursor)
+        except ProviderError as exc:
+            raise self._error(exc) from None
+
     async def cursor(self, request: Request) -> dict[str, JsonValue]:
         """Inspect the current authoritative boundary without initiating a new read."""
 
@@ -621,9 +651,13 @@ class MailService:
             if not isinstance(identifier, str):
                 raise ValueError("Missing native Mail event identity")
             _identifier(identifier)
-            projected = self._plugin()._stored_result(result, operation_id)
-            projected.update(self._identity())
-            return projected
+            if result.get("stored") is not True:
+                raise ProviderError("invalid_provider_response", outcome="unknown")
+            return {
+                "status": "stored",
+                "operation_id": operation_id,
+                "event_ref": self._plugin()._references().encode("event", {"event_id": identifier}),
+            }
         except (ValueError, ReferenceError):
             raise self._error(
                 ProviderError("invalid_provider_response", outcome="unknown"), operation_id

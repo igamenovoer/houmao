@@ -34,7 +34,7 @@ from .boundary_models import (
     format_pydantic_error,
 )
 from .errors import RetiredJoinedSessionError, SessionManifestError
-from .models import LaunchPlan, SessionManifestHandle
+from .models import GatewayMode, LaunchPlan, SessionManifestHandle
 from houmao.agents.mailbox_runtime_models import MailboxChannel, MailboxResolvedConfig
 from houmao.agents.realm_controller.native_surface import (
     TerminalNativeSurfaceV1,
@@ -55,6 +55,7 @@ class SessionManifestRequest:
     role_name: str
     brain_manifest_path: Path
     backend_state: dict[str, Any]
+    gateway_mode: GatewayMode = "managed"
     agent_name: str | None = None
     agent_id: str | None = None
     tmux_session_name: str | None = None
@@ -140,6 +141,7 @@ def build_session_manifest_payload(request: SessionManifestRequest) -> dict[str,
     payload: dict[str, Any] = {
         "schema_version": SESSION_MANIFEST_SCHEMA_VERSION,
         "backend": request.launch_plan.backend,
+        "gateway_mode": request.gateway_mode,
         "mode": request.launch_plan.mode,
         "tool": request.launch_plan.tool,
         "role_name": request.role_name,
@@ -521,6 +523,8 @@ def _require_same_manifest_owner(current: dict[str, Any], proposed: dict[str, An
 
     if current.get("agent_id") != proposed.get("agent_id"):
         raise MailboxBindingConflict("manifest agent_id differs from current authority")
+    if current.get("gateway_mode", "managed") != proposed.get("gateway_mode", "managed"):
+        raise SessionManifestError("The session gateway_mode is immutable.")
 
 
 def _write_session_manifest_locked(path: Path, payload: dict[str, Any]) -> SessionManifestHandle:

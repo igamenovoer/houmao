@@ -73,7 +73,7 @@ from houmao.server.models import (
     HoumaoTrackedTurn,
     HoumaoStabilityMetadata,
 )
-from tests.unit.passive_server.test_discovery import _make_record
+from tests.unit.passive_server.test_discovery import _make_record, _write_record
 from tests.unit.passive_server.test_headless_service import (
     _FakeHeadlessBackendSession,
     _FakeRuntimeController,
@@ -227,6 +227,9 @@ def _make_agent_client(tmp_path: object, agents: list[DiscoveredAgent]) -> TestC
         registry_root=Path(str(tmp_path)) / "registry",
     )
     svc = PassiveServerService(config=config)
+    for agent in agents:
+        if agent.record.runtime.manifest_path == "/tmp/manifest.json":
+            _write_record(Path(str(tmp_path)) / "fixture-manifests", agent.record)
     svc.m_discovery.m_index.replace({a.record.agent_id: a for a in agents})
     app = create_app(config=config, service=svc)
 
@@ -815,8 +818,8 @@ class TestGatewayTuiEndpoint:
 # ---------------------------------------------------------------------------
 
 
-class TestGatewayCreateRequestEndpoint:
-    """POST /houmao/agents/{agent_ref}/gateway/requests."""
+class TestGatewayWorkRequestEndpoint:
+    """POST /houmao/agents/{agent_ref}/gateway/work-requests."""
 
     def test_returns_200_with_mocked_client(self, tmp_path: object) -> None:
         agent = _agent_with_gateway()
@@ -826,12 +829,8 @@ class TestGatewayCreateRequestEndpoint:
             patch.object(GatewayClient, "create_request", return_value=_stub_accepted_request()),
         ):
             resp = client.post(
-                "/houmao/agents/abc123/gateway/requests",
-                json={
-                    "schema_version": 1,
-                    "kind": "submit_prompt",
-                    "payload": {"prompt": "hello"},
-                },
+                "/houmao/agents/abc123/gateway/work-requests",
+                json={"text": "hello"},
             )
         assert resp.status_code == 200
 
@@ -839,12 +838,8 @@ class TestGatewayCreateRequestEndpoint:
         client = _make_agent_client(tmp_path, [])
         with client:
             resp = client.post(
-                "/houmao/agents/unknown/gateway/requests",
-                json={
-                    "schema_version": 1,
-                    "kind": "submit_prompt",
-                    "payload": {"prompt": "hello"},
-                },
+                "/houmao/agents/unknown/gateway/work-requests",
+                json={"text": "hello"},
             )
         assert resp.status_code == 404
 
@@ -852,12 +847,8 @@ class TestGatewayCreateRequestEndpoint:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
             resp = client.post(
-                "/houmao/agents/abc123/gateway/requests",
-                json={
-                    "schema_version": 1,
-                    "kind": "submit_prompt",
-                    "payload": {"prompt": "hello"},
-                },
+                "/houmao/agents/abc123/gateway/work-requests",
+                json={"text": "hello"},
             )
         assert resp.status_code == 502
 
@@ -967,8 +958,8 @@ class TestGatewayPromptControlEndpoint:
                 "/houmao/agents/abc123/gateway/control/prompt",
                 json={"schema_version": 2, "prompt": "hello"},
             )
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Agent gateway request failed"}
+        assert resp.status_code == 409
+        assert resp.json() == {"detail": "The selected gateway refused the operation."}
 
     def test_pending_refusal_omits_provider_details(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [_agent_with_gateway()])
@@ -1002,8 +993,8 @@ class TestGatewayPromptControlEndpoint:
                 },
             )
 
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "Agent gateway request failed"}
+        assert resp.status_code == 409
+        assert resp.json() == {"detail": "The selected gateway refused the operation."}
 
 
 # ---------------------------------------------------------------------------
@@ -1299,7 +1290,7 @@ class TestGatewayReminderEndpoints:
                     "deliver_at_utc": "2026-04-09T12:00:00+00:00",
                 },
             )
-        assert resp.status_code == 502
+        assert resp.status_code == 409
 
 
 # ---------------------------------------------------------------------------
@@ -1308,25 +1299,25 @@ class TestGatewayReminderEndpoints:
 
 
 class TestGatewayMailStatusEndpoint:
-    """GET /houmao/agents/{agent_ref}/mail/status."""
+    """GET /houmao/agents/{agent_ref}/email/status."""
 
     def test_returns_200_with_mocked_client(self, tmp_path: object) -> None:
         agent = _agent_with_gateway()
         client = _make_agent_client(tmp_path, [agent])
         with client, patch.object(GatewayClient, "mail_status", return_value=_stub_mail_status()):
-            resp = client.get("/houmao/agents/abc123/mail/status")
+            resp = client.get("/houmao/agents/abc123/email/status")
         assert resp.status_code == 200
 
     def test_not_found_returns_404(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [])
         with client:
-            resp = client.get("/houmao/agents/unknown/mail/status")
+            resp = client.get("/houmao/agents/unknown/email/status")
         assert resp.status_code == 404
 
     def test_no_gateway_returns_502(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
-            resp = client.get("/houmao/agents/abc123/mail/status")
+            resp = client.get("/houmao/agents/abc123/email/status")
         assert resp.status_code == 502
 
 
@@ -1345,27 +1336,27 @@ class TestGatewayMailListEndpoint:
             client,
             patch.object(GatewayClient, "list_mail", return_value=_stub_mail_list_response()),
         ):
-            resp = client.post(
-                "/houmao/agents/abc123/mail/offline/list",
-                json={"schema_version": 3, "expected_binding_id": "binding-offline"},
+            resp = client.get(
+                "/houmao/agents/abc123/email/offline/messages",
+                params={"schema_version": 3, "expected_binding_id": "binding-offline"},
             )
         assert resp.status_code == 200
 
     def test_not_found_returns_404(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [])
         with client:
-            resp = client.post(
-                "/houmao/agents/unknown/mail/offline/list",
-                json={"schema_version": 3, "expected_binding_id": "binding-offline"},
+            resp = client.get(
+                "/houmao/agents/unknown/email/offline/messages",
+                params={"schema_version": 3, "expected_binding_id": "binding-offline"},
             )
         assert resp.status_code == 404
 
     def test_no_gateway_returns_502(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
-            resp = client.post(
-                "/houmao/agents/abc123/mail/offline/list",
-                json={"schema_version": 3, "expected_binding_id": "binding-offline"},
+            resp = client.get(
+                "/houmao/agents/abc123/email/offline/messages",
+                params={"schema_version": 3, "expected_binding_id": "binding-offline"},
             )
         assert resp.status_code == 502
 
@@ -1388,7 +1379,7 @@ class TestGatewayMailSendEndpoint:
             ),
         ):
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/send",
+                "/houmao/agents/abc123/email/offline/send",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1403,7 +1394,7 @@ class TestGatewayMailSendEndpoint:
         client = _make_agent_client(tmp_path, [])
         with client:
             resp = client.post(
-                "/houmao/agents/unknown/mail/offline/send",
+                "/houmao/agents/unknown/email/offline/send",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1418,7 +1409,7 @@ class TestGatewayMailSendEndpoint:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/send",
+                "/houmao/agents/abc123/email/offline/send",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1448,7 +1439,7 @@ class TestGatewayMailPostEndpoint:
             ),
         ):
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/post",
+                "/houmao/agents/abc123/email/offline/post",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1475,7 +1466,7 @@ class TestGatewayMailPostEndpoint:
             ),
         ):
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/post",
+                "/houmao/agents/abc123/email/offline/post",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1483,13 +1474,13 @@ class TestGatewayMailPostEndpoint:
                     "body_content": "Hello",
                 },
             )
-        assert resp.status_code == 502
+        assert resp.status_code == 422
 
     def test_no_gateway_returns_502(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/post",
+                "/houmao/agents/abc123/email/offline/post",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1518,7 +1509,7 @@ class TestGatewayMailReplyEndpoint:
             ),
         ):
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/reply",
+                "/houmao/agents/abc123/email/offline/reply",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1532,7 +1523,7 @@ class TestGatewayMailReplyEndpoint:
         client = _make_agent_client(tmp_path, [])
         with client:
             resp = client.post(
-                "/houmao/agents/unknown/mail/offline/reply",
+                "/houmao/agents/unknown/email/offline/reply",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1546,7 +1537,7 @@ class TestGatewayMailReplyEndpoint:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
             resp = client.post(
-                "/houmao/agents/abc123/mail/offline/reply",
+                "/houmao/agents/abc123/email/offline/reply",
                 json={
                     "schema_version": 3,
                     "expected_binding_id": "binding-offline",
@@ -1567,6 +1558,7 @@ def _make_agent_client_with_observer(
     agents: list[DiscoveredAgent],
     *,
     reconcile: bool = True,
+    gateway_live: bool = True,
 ) -> TestClient:
     """Build a test client pre-populated with agents and reconciled observers."""
 
@@ -1576,6 +1568,9 @@ def _make_agent_client_with_observer(
         registry_root=Path(str(tmp_path)) / "registry",
     )
     svc = PassiveServerService(config=config)
+    if gateway_live:
+        # The native observer tests supply an independently healthy listener.
+        svc._persisted_gateway_detail = Mock(return_value=None)
     svc.m_discovery.m_index.replace({a.record.agent_id: a for a in agents})
     if reconcile and agents:
         svc.m_observation._reconcile_observers(svc.m_discovery.index.list_all())
@@ -1612,6 +1607,7 @@ def _make_managed_headless_client(tmp_path: object) -> tuple[TestClient, str]:
         registry_root=Path(str(tmp_path)) / "registry",
     )
     svc = PassiveServerService(config=config)
+    svc._persisted_gateway_detail = Mock(return_value=None)
 
     def _send_prompt(prompt: str, *, turn_artifact_dir_name: str | None) -> list[SessionEvent]:
         del prompt
@@ -2050,11 +2046,13 @@ class TestManagedCompatibilityRoutes:
             tmp_path, [_agent(agent_id="abc123", backend="claude_headless")]
         )
 
+        record = client.app.state.passive_service.m_discovery.index.get_by_id("abc123").record
+        Path(record.runtime.manifest_path).unlink()
         with client:
             resp = client.get("/houmao/agents/abc123/managed-state/detail")
 
         assert resp.status_code == 503
-        assert resp.json()["detail"] == "Verified native runtime observation is unavailable"
+        assert resp.json()["detail"] == "Selected manifest authority is unavailable."
 
 
 def _seed_discovered_owner(
@@ -2137,7 +2135,7 @@ def _seed_discovered_owner(
         execution_scope=nullcontext,
     )
     resume = Mock(return_value=controller)
-    monkeypatch.setattr("houmao.passive_server.service.resume_runtime_session", resume)
+    monkeypatch.setattr("houmao.agents.realm_controller.runtime.resume_runtime_session", resume)
     return DiscoveredAgent(record=record, summary=_summary_from_record(record)), controller, resume
 
 
@@ -2154,8 +2152,7 @@ def test_manager_owned_headless_reads_exact_artifacts_without_terminal_observati
     turn.mkdir(parents=True)
     if exit_evidence:
         (turn / "exitcode").write_text("0\n", encoding="utf-8")
-    monkeypatch.setattr("houmao.passive_server.service.tmux_session_exists", lambda **_: True)
-    client = _make_agent_client_with_observer(tmp_path, [agent])
+    client = _make_agent_client_with_observer(tmp_path, [agent], gateway_live=False)
     service = client.app.state.passive_service
     assert service.m_observation.get_observer(agent.record.agent_id) is None
 
@@ -2171,7 +2168,7 @@ def test_manager_owned_headless_reads_exact_artifacts_without_terminal_observati
             assert state.control.native_session_id == "native-thread"
             assert state.control.last_request_id == "owner-request"
             assert state.control.last_outcome == ("completed" if exit_evidence else "uncertain")
-            assert state.control.can_accept_prompt_now is exit_evidence
+            assert state.control.can_accept_prompt_now is not True
             assert state.last_turn.result == ("success" if exit_evidence else "unknown")
         for suffix in ("state/detail", "managed-state/detail"):
             response = client.get(f"/houmao/agents/abc123/{suffix}")
@@ -2180,9 +2177,8 @@ def test_manager_owned_headless_reads_exact_artifacts_without_terminal_observati
             assert isinstance(detail, HoumaoManagedAgentHeadlessDetailView)
             assert detail.last_turn_returncode == (0 if exit_evidence else None)
             assert "parsed_surface" not in response.json()["detail"]
-    assert resume.call_count == 4
-    assert all(call.kwargs["read_only"] is True for call in resume.call_args_list)
-    assert controller.require_managed_control_owner.call_count == 8
+    resume.assert_not_called()
+    controller.require_managed_control_owner.assert_not_called()
 
 
 @pytest.mark.parametrize("tool", ["codex", "kimi"])
@@ -2212,6 +2208,10 @@ def test_service_lost_connection_keeps_owner_and_native_evidence_separate(
     assert service.m_observation.get_observer(agent.record.agent_id) is None
     assert service.m_observation.get_web_observer(agent.record.agent_id) is None
 
+    gateway_status = _stub_gateway_status().model_copy(update={"service": observation})
+    service._gateway_client_for_agent = Mock(
+        return_value=Mock(status=Mock(return_value=gateway_status))
+    )
     with client:
         for suffix in ("state", "managed-state"):
             response = client.get(f"/houmao/agents/abc123/{suffix}")
@@ -2232,8 +2232,8 @@ def test_service_lost_connection_keeps_owner_and_native_evidence_separate(
             assert isinstance(detail, HoumaoManagedAgentServiceDetailView)
             assert detail.state == observation
             assert "parsed_surface" not in response.json()["detail"]
-    assert all(call.kwargs["read_only"] is True for call in resume.call_args_list)
-    assert controller.observe_managed_service.call_count == 4
+    resume.assert_not_called()
+    controller.observe_managed_service.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2241,159 +2241,19 @@ def test_service_lost_connection_keeps_owner_and_native_evidence_separate(
 # ---------------------------------------------------------------------------
 
 
-class TestGatewayAttachStub:
-    """POST /houmao/agents/{agent_ref}/gateway/attach → 501."""
+@pytest.mark.parametrize("operation", ["gateway/attach", "gateway/detach", "requests", "interrupt"])
+def test_retired_actions_identify_canonical_control_or_launch(
+    tmp_path: Path, operation: str
+) -> None:
+    """Reject retired control before target selection even when given private input."""
 
-    def test_returns_501(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            resp = client.post("/houmao/agents/abc123/gateway/attach")
-        assert resp.status_code == 501
-
-    def test_detail_mentions_houmao_mgr(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            body = client.post("/houmao/agents/abc123/gateway/attach").json()
-        assert "houmao-mgr" in body["detail"]
-
-    def test_detail_includes_agent_ref(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            body = client.post("/houmao/agents/abc123/gateway/attach").json()
-        assert "abc123" in body["detail"]
-
-
-class TestGatewayDetachStub:
-    """POST /houmao/agents/{agent_ref}/gateway/detach → 501."""
-
-    def test_returns_501(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            resp = client.post("/houmao/agents/abc123/gateway/detach")
-        assert resp.status_code == 501
-
-    def test_detail_mentions_houmao_mgr(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            body = client.post("/houmao/agents/abc123/gateway/detach").json()
-        assert "houmao-mgr" in body["detail"]
-
-
-# ---------------------------------------------------------------------------
-# Request submission endpoint (Tier 6)
-# ---------------------------------------------------------------------------
-
-
-class TestSubmitRequestEndpoint:
-    """POST /houmao/agents/{agent_ref}/requests."""
-
-    def test_not_found_returns_404(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [])
-        with client:
-            resp = client.post("/houmao/agents/nonexistent/requests", json={"prompt": "hello"})
-        assert resp.status_code == 404
-
-    def test_no_gateway_returns_502(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            resp = client.post("/houmao/agents/abc123/requests", json={"prompt": "hello"})
-        assert resp.status_code == 502
-        assert "gateway" in resp.json()["detail"].lower()
-
-    def test_gateway_mediated_success(self, tmp_path: object) -> None:
-        agent = _agent_with_gateway()
-        client = _make_agent_client(tmp_path, [agent])
-        mock_result = GatewayAcceptedRequestV1(
-            request_id="req-42",
-            request_kind="submit_prompt",
-            state="accepted",
-            accepted_at_utc="2026-01-01T00:00:00Z",
-            queue_depth=1,
-            managed_agent_instance_epoch=1,
+    with _make_agent_client(tmp_path, []) as client:
+        response = client.post(
+            f"/houmao/agents/unknown/{operation}", json={"prompt": "private-text"}
         )
-        with client:
-            with patch.object(GatewayClient, "create_request", return_value=mock_result):
-                resp = client.post("/houmao/agents/abc123/requests", json={"prompt": "hello"})
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["status"] == "ok"
-        assert body["request_id"] == "req-42"
-
-    def test_gateway_error_returns_502(self, tmp_path: object) -> None:
-        agent = _agent_with_gateway()
-        client = _make_agent_client(tmp_path, [agent])
-        with client:
-            with patch.object(
-                GatewayClient,
-                "create_request",
-                side_effect=GatewayHttpError(
-                    method="POST",
-                    url="/v1/requests",
-                    status_code=500,
-                    detail="internal",
-                ),
-            ):
-                resp = client.post("/houmao/agents/abc123/requests", json={"prompt": "hello"})
-        assert resp.status_code == 502
-
-    def test_empty_prompt_rejected(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            resp = client.post("/houmao/agents/abc123/requests", json={"prompt": "   "})
-        assert resp.status_code == 422
-
-    def test_ambiguous_agent_returns_409(self, tmp_path: object) -> None:
-        a1 = _agent(agent_id="a1", agent_name="HOUMAO-alpha", session_name="s1")
-        a2 = _agent(agent_id="a2", agent_name="HOUMAO-alpha", session_name="s2")
-        client = _make_agent_client(tmp_path, [a1, a2])
-        with client:
-            resp = client.post("/houmao/agents/alpha/requests", json={"prompt": "hello"})
-        assert resp.status_code == 409
-
-
-# ---------------------------------------------------------------------------
-# Interrupt endpoint (Tier 6)
-# ---------------------------------------------------------------------------
-
-
-class TestInterruptEndpoint:
-    """POST /houmao/agents/{agent_ref}/interrupt."""
-
-    def test_not_found_returns_404(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [])
-        with client:
-            resp = client.post("/houmao/agents/nonexistent/interrupt")
-        assert resp.status_code == 404
-
-    def test_no_gateway_not_managed_returns_502(self, tmp_path: object) -> None:
-        client = _make_agent_client(tmp_path, [_agent()])
-        with client:
-            resp = client.post("/houmao/agents/abc123/interrupt")
-        assert resp.status_code == 502
-
-    def test_gateway_mediated_success(self, tmp_path: object) -> None:
-        agent = _agent_with_gateway()
-        client = _make_agent_client(tmp_path, [agent])
-        mock_result = GatewayAcceptedRequestV1(
-            request_id="req-int-1",
-            request_kind="submit_prompt",
-            state="accepted",
-            accepted_at_utc="2026-01-01T00:00:00Z",
-            queue_depth=0,
-            managed_agent_instance_epoch=1,
-        )
-        with client:
-            with patch.object(GatewayClient, "create_request", return_value=mock_result):
-                resp = client.post("/houmao/agents/abc123/interrupt")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["status"] == "ok"
-        assert body["agent_id"] == "abc123"
-
-
-# ---------------------------------------------------------------------------
-# Stop endpoint (Tier 6)
-# ---------------------------------------------------------------------------
+    assert response.status_code == 410
+    assert "private-text" not in response.text
+    assert "gateway" in response.text.lower()
 
 
 class TestStopEndpoint:
@@ -2472,8 +2332,8 @@ class TestHeadlessTurnEndpoints:
         client = _make_agent_client(tmp_path, [_agent()])
         with client:
             resp = client.post("/houmao/agents/abc123/turns", json={"prompt": "hello"})
-        assert resp.status_code == 400
-        assert "not a managed headless" in resp.json()["detail"]
+        assert resp.status_code == 410
+        assert "gateway" in resp.text
 
     def test_turn_status_non_managed_returns_400(self, tmp_path: object) -> None:
         client = _make_agent_client(tmp_path, [_agent()])
@@ -2497,7 +2357,7 @@ class TestHeadlessTurnEndpoints:
         client = _make_agent_client(tmp_path, [])
         with client:
             resp = client.post("/houmao/agents/nonexistent/turns", json={"prompt": "hello"})
-        assert resp.status_code == 404
+        assert resp.status_code == 410
 
 
 def test_mail_proxy_refuses_scope_conflict_without_channel_retry(
@@ -2515,21 +2375,21 @@ def test_mail_proxy_refuses_scope_conflict_without_channel_retry(
             "peek_mail",
             side_effect=GatewayHttpError(
                 method="POST",
-                url="http://127.0.0.1:9901/v1/mail/offline/peek",
+                url="http://127.0.0.1:9901/v1/email/offline/peek",
                 status_code=409,
                 detail=json.dumps(detail),
             ),
         ) as forwarded,
     ):
         response = client.post(
-            "/houmao/agents/abc123/mail/offline/peek",
+            "/houmao/agents/abc123/email/offline/peek",
             json={
                 "expected_binding_id": "offline-binding",
                 "message_ref": "houmao-mail:foreign-reference",
             },
         )
-    assert response.status_code == 502
-    assert response.json() == {"detail": "Agent gateway request failed"}
+    assert response.status_code == 409
+    assert response.json()["detail"]["error_code"] == "mail_scope_conflict"
     assert forwarded.call_count == 1
     assert forwarded.call_args.kwargs["channel"] == "offline"
     assert forwarded.call_args.args[0].expected_binding_id == "offline-binding"
@@ -2572,7 +2432,7 @@ def test_complete_channel_mail_proxy_preserves_online_targeting(
     client = _make_agent_client(tmp_path, [_agent_with_gateway()])
     with client, patch.object(GatewayClient, method, return_value=result) as forwarded:
         response = client.post(
-            f"/houmao/agents/abc123/mail/online/{operation}",
+            f"/houmao/agents/abc123/email/online/{operation}",
             json={
                 "expected_binding_id": "online-binding",
                 **fields,
@@ -2587,7 +2447,10 @@ def test_complete_channel_mail_proxy_preserves_online_targeting(
 
 def test_mail_proxy_refuses_stale_cursor_without_retry(tmp_path: Path) -> None:
     """Return the gateway's stale-page status and payload without recasting it as an outage."""
-    detail = {"code": "stale_mail_cursor", "message": "Query state changed; start a fresh page"}
+    detail = {
+        "error_code": "stale_mail_cursor",
+        "message": "Query state changed; start a fresh page",
+    }
     client = _make_agent_client(tmp_path, [_agent_with_gateway()])
     with (
         client,
@@ -2596,22 +2459,22 @@ def test_mail_proxy_refuses_stale_cursor_without_retry(tmp_path: Path) -> None:
             "list_mail",
             side_effect=GatewayHttpError(
                 method="POST",
-                url="http://127.0.0.1:9901/v1/mail/online/list",
+                url="http://127.0.0.1:9901/v1/email/online/messages",
                 status_code=409,
                 detail=json.dumps(detail),
             ),
         ) as forwarded,
     ):
-        response = client.post(
-            "/houmao/agents/abc123/mail/online/list",
-            json={
+        response = client.get(
+            "/houmao/agents/abc123/email/online/messages",
+            params={
                 "schema_version": 3,
                 "expected_binding_id": "binding-online",
                 "limit": 7,
                 "cursor": "opaque-cursor",
             },
         )
-    assert response.status_code == 502
-    assert response.json() == {"detail": "Agent gateway request failed"}
+    assert response.status_code == 409
+    assert response.json()["detail"]["error_code"] == "stale_mail_cursor"
     assert forwarded.call_args.args[0].cursor == "opaque-cursor"
     assert forwarded.call_args.kwargs["channel"] == "online"

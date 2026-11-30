@@ -30,7 +30,7 @@ from houmao.owned_paths import HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR
 from houmao.server.models import (
     HoumaoManagedAgentIdentity,
     HoumaoManagedAgentLastTurnView,
-    HoumaoManagedAgentRequestAcceptedResponse,
+    HoumaoManagedAgentGatewayPromptControlResponse,
     HoumaoManagedAgentStateResponse,
     HoumaoManagedAgentTurnView,
     HoumaoManagedAgentMailStatusResponse,
@@ -168,19 +168,12 @@ class _FakePairClient:
         self.calls.append(("state", (agent_ref,)))
         return _state_response(self.identity)
 
-    def submit_managed_agent_request(
-        self,
-        agent_ref: str,
-        request_model: object,
-    ) -> HoumaoManagedAgentRequestAcceptedResponse:
-        self.calls.append(("submit", (agent_ref, request_model)))
-        return HoumaoManagedAgentRequestAcceptedResponse(
-            success=True,
-            tracked_agent_id="remote-tracked",
-            request_id="req-1",
-            request_kind="submit_prompt",
-            disposition="accepted",
-            detail="accepted",
+    def control_managed_agent_gateway_prompt(
+        self, agent_ref: str, request_model: object
+    ) -> HoumaoManagedAgentGatewayPromptControlResponse:
+        self.calls.append(("prompt", (agent_ref, request_model)))
+        return HoumaoManagedAgentGatewayPromptControlResponse(
+            admission_policy="ready_only", detail="accepted"
         )
 
     def get_managed_agent_gateway_status(self, agent_ref: str) -> GatewayStatusV1:
@@ -228,12 +221,12 @@ def test_external_target_routes_state_prompt_gateway_and_mail_to_remote_pair(
     assert state.tracked_agent_id == record.external_agent_id
     assert state.identity.agent_name == "remote-a"
     assert state.identity.remote_pair_api_base_url == "http://127.0.0.1:9899"
-    assert prompt_result.request_kind == "submit_prompt"
+    assert prompt_result.action == "submit_prompt"
     assert status.attach_identity == "remote-ref"
     assert mail_result["execution_path"] == "gateway_backed"
     assert [name for name, _ in fake_client.calls] == [
         "state",
-        "submit",
+        "prompt",
         "gateway_status",
         "mail_status",
     ]

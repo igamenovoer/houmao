@@ -20,7 +20,6 @@ import pytest
 from houmao.agents.realm_controller.errors import GatewayHttpError
 from houmao.agents.realm_controller.gateway_client import GatewayClient
 from houmao.agents.realm_controller.registry_models import RegistryGatewayV1
-from houmao.agents.realm_controller.runtime import _gateway_lifecycle_lock
 from houmao.agents.realm_controller.usage_models import UsagePage
 from houmao.cao.rest_client import CaoApiError
 from houmao.execution.context import observed_local_binding
@@ -44,7 +43,6 @@ from houmao.gateway.authorization_models import (
     AuthorizationDecision,
     DefaultFallbackRequest,
     Permission,
-    ScopedGrant,
 )
 from houmao.gateway.authorization_store import AuthorizationStore
 from houmao.gateway.deployment import GatewayEndpointDescriptor
@@ -64,7 +62,7 @@ from houmao.passive_server.app import create_app
 from houmao.passive_server.client import PassiveServerClient
 from houmao.passive_server.config import PassiveServerConfig
 from houmao.passive_server.discovery import DiscoveredAgent, _summary_from_record
-from houmao.passive_server.models import PassiveAgentActionResponse, PassiveWorkRequestReceipt
+from houmao.passive_server.models import PassiveAgentActionResponse
 from houmao.passive_server.service import PassiveServerService
 from houmao.server.managed_agents import ManagedHeadlessAuthorityRecord
 from houmao.server.models import HoumaoManagedAgentGatewayInternalHeadlessPromptRequest
@@ -172,7 +170,10 @@ def target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Target:
     manifest_path = config.runtime_root / "agent" / "manifest.json"
     record = _make_record(agent_id="protected-agent", agent_name="HOUMAO-protected")
     record.execution_binding = execution
-    record.runtime.manifest_path = str(manifest_path)
+    from tests.unit.passive_server.test_discovery import _write_record
+
+    _write_record(tmp_path / "fixture-manifests", record)
+    manifest_path = Path(record.runtime.manifest_path)
     record.gateway = RegistryGatewayV1(
         host="127.0.0.1", port=43000, state_path="/owner/state.json", protocol_version="v1"
     )
@@ -278,15 +279,14 @@ def test_retained_policy_survives_missing_discovery_and_checks_before_validation
     )
     usage = UsagePage(runtime_session_id="fixture-runtime")
     monkeypatch.setattr(target.service.m_headless, "get_usage", lambda *_args, **_kwargs: usage)
-    assert target.client.post(f"{target.base}/gateway/detach").status_code == 501
+    assert target.client.post(f"{target.base}/gateway/detach").status_code == 410
     assert target.client.get(f"{target.base}/usage").json() == usage.model_dump(mode="json")
     artifact = f"{target.base}/turns/one/artifacts/stdout"
     assert target.client.get(artifact).text == "artifact"
     signer = Ed25519PrivateKey.generate()
     _enroll(target, signer)
     rejected = target.client.post(f"{target.base}/turns", json={"prompt": "private input"})
-    assert rejected.status_code == 401
-    assert f"{target.base}/auth/challenge" in rejected.headers["WWW-Authenticate"]
+    assert rejected.status_code == 410
     assert target.client.get(artifact).status_code == 401
     assert len(calls) == 1
     assert target.client.get(f"{target.base}/usage").status_code == 401
@@ -295,12 +295,7 @@ def test_retained_policy_survives_missing_discovery_and_checks_before_validation
         target.client.get(artifact, headers=target.sign(artifact, admin=signer)).text == "artifact"
     )
     attach = f"{target.base}/gateway/attach"
-    assert (
-        target.client.post(
-            attach, headers=target.sign(attach, method="POST", admin=signer)
-        ).status_code
-        == 501
-    )
+    assert target.client.post(attach).status_code == 410
 
 
 def test_missing_initialized_policy_remains_closed(target: _Target) -> None:
@@ -310,7 +305,7 @@ def test_missing_initialized_policy_remains_closed(target: _Target) -> None:
     documents = tuple(target.runtime.private_root.rglob("authorization.sqlite3"))
     assert len(documents) == 1
     documents[0].unlink()
-    assert target.client.post(f"{target.base}/gateway/detach").status_code == 503
+    assert target.client.post(f"{target.base}/gateway/detach").status_code == 410
     assert target.client.get(f"{target.base}/usage").status_code == 503
 
 
@@ -356,7 +351,7 @@ def test_signed_proxy_relays_translated_operation_once(
         parts = urlsplit(url)
         headers = {name.lower(): value for name, value in request_obj.header_items()}
         assert CHALLENGE_HEADER.lower() not in headers and SIGNATURE_HEADER.lower() not in headers
-        assert b'"kind": "submit_prompt"' in request_obj.data
+        assert json.loads(request_obj.data)["dispatch"] == "queued"
         binding = GatewayRequestBinding.from_request(
             method, parts.path, parts.query, request_obj.data
         )
@@ -376,8 +371,8 @@ def test_signed_proxy_relays_translated_operation_once(
         )
 
     monkeypatch.setattr(GatewayClient, "_open_request", receive)
-    path = f"{target.admin_base}/requests"
-    body = b'{"prompt":"translated"}'
+    path = f"{target.admin_base}/gateway/control/prompt"
+    body = b'{"prompt":"translated","dispatch":"queued"}'
     proof = target.sign(path, method="POST", body=body, admin=signer)
     response = target.client.post(
         path, content=body, headers={**proof, "Content-Type": "application/json"}
@@ -385,7 +380,7 @@ def test_signed_proxy_relays_translated_operation_once(
     assert response.status_code == 200, response.text
     assert len(received) == 1
     request, grant, token = received[0]
-    assert request.path == "/v1/requests"
+    assert request.path == "/v1/control/prompt"
     assert grant.actor.key_id == _admin_entry(signer).key_id
     assert grant.basis == "admin"
     assert grant.listener_id == target.receiver.listener_id
@@ -480,7 +475,9 @@ def test_anonymous_proxy_rechecks_open_epoch_at_gateway(
         pytest.fail("Downstream admission accepted stale anonymous relay")
 
     monkeypatch.setattr(GatewayClient, "_open_request", receive)
-    response = target.client.post(f"{target.admin_base}/requests", json={"prompt": "fixture"})
+    response = target.client.post(
+        f"{target.admin_base}/gateway/control/prompt", json={"prompt": "fixture"}
+    )
     assert response.status_code == 401
     assert response.headers["WWW-Authenticate"].endswith(f'{target.admin_base}/auth/challenge"')
     assert "untrusted" not in response.text
@@ -499,14 +496,13 @@ def test_queue_proxy_distinguishes_prompt_and_interrupt_for_scoped_callers(
     enroll_fixture_caller(
         SimpleNamespace(m_access_runtime=target.runtime), key, permissions=(action,)
     )
-    path = f"{target.admin_base}/gateway/requests"
     reached = []
 
     def receive(_client: GatewayClient, *, request_obj: Request, method: str, url: str) -> bytes:
         """Admit the downstream queue operation based on the received body."""
 
         parts = urlsplit(url)
-        assert parts.path == "/v1/requests"
+        assert parts.path == f"/v1/control/{'interrupt' if action == INTERRUPT else 'prompt'}"
         headers = {name.lower(): value for name, value in request_obj.header_items()}
         body = request_obj.data or b""
         grant = consume_gateway_relay(
@@ -528,10 +524,11 @@ def test_queue_proxy_distinguishes_prompt_and_interrupt_for_scoped_callers(
         """Prove the exact queue request for one prompt or interrupt."""
 
         body = (
-            b'{"kind":"interrupt","payload":{}}'
+            b'{"dispatch":"queued"}'
             if permission == INTERRUPT
-            else b'{"kind":"submit_prompt","payload":{"prompt":"fixture"}}'
+            else b'{"prompt":"fixture","dispatch":"queued"}'
         )
+        path = f"{target.admin_base}/gateway/control/{'interrupt' if permission == INTERRUPT else 'prompt'}"
         proof = target.sign(path, method="POST", body=body, admin=signer)
         return target.client.post(
             path, content=body, headers={**proof, "Content-Type": "application/json"}
@@ -543,104 +540,30 @@ def test_queue_proxy_distinguishes_prompt_and_interrupt_for_scoped_callers(
     assert reached == [(action,)]
 
 
-def test_detached_work_route_uses_retained_requester_and_refuses_transition(
-    target: _Target, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "name",
+    [
+        "work-requests",
+        "requests",
+        "turns",
+        "interrupt",
+        "gateway/requests",
+        "gateway/attach",
+        "gateway/detach",
+    ],
+)
+def test_retired_direct_control_refuses_before_lookup_or_dispatch(
+    target: _Target, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    """Keep one route and proof choice while accepting verified or unsigned tasks."""
+    """Retired routes never resolve a target, admit a worker, or dispatch native input."""
 
-    admin = Ed25519PrivateKey.generate()
-    _enroll(target, admin)
-    signer = Ed25519PrivateKey.generate()
-    peer = _admin_entry(signer).model_copy(update={"principal": "work-peer"})
-    enroll_fixture_caller(SimpleNamespace(m_access_runtime=target.runtime), peer, permissions=())
-    manifest_path = Path(target.record.record.runtime.manifest_path)
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    instance = manifest_path.parent / "current-instance.json"
-    target.record.record.gateway = None
-    received: list[dict[str, object]] = []
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Retired direct route reached target selection")
 
-    def handoff(tracked: str, prompt: str, *, authorize_handoff) -> PassiveWorkRequestReceipt:
-        """Exercise the final retained-policy check before capturing literal input."""
-
-        assert tracked == target.tracked_ref
-        request_id = f"request-{len(received)}"
-        authorize_handoff(request_id)
-        received.append(json.loads(prompt.split("\n", 1)[1]))
-        return PassiveWorkRequestReceipt(request_id=request_id, outcome="handed_off")
-
-    monkeypatch.setattr(
-        "houmao.passive_server.service.gateway_paths_from_manifest_path",
-        lambda _manifest: SimpleNamespace(current_instance_path=instance),
-    )
-    monkeypatch.setattr(target.service.m_headless, "access_body_is_live", lambda *_a, **_k: True)
-    monkeypatch.setattr(target.service.m_headless, "submit_work_request", handoff)
-    path = f"{target.base}/work-requests"
-    body = b'{"kind":"submit_work_request","payload":{"text":"/compact"}}'
-
-    def send(*, signed: bool = False):
-        """Send the same typed payload with the selected proof only."""
-
-        headers = target.sign(path, method="POST", body=body, admin=signer) if signed else {}
-        return target.client.post(
-            path,
-            content=body,
-            headers={
-                **headers,
-                "Content-Type": "application/json",
-            },
-        )
-
-    assert send(signed=True).json()["outcome"] == "handed_off"
-    assert received[-1] == {
-        "requester": {"provenance": "verified", "principal_id": "work-peer"},
-        "text": "/compact",
-    }
-    assert send().json()["outcome"] == "handed_off"
-    assert received[-1]["requester"] == {"provenance": "anonymous"}
-    target.store.update(
-        lambda state: state.model_copy(
-            update={"grants": (ScopedGrant(principal_id="work-peer", permission=STATUS),)}
-        ),
-        actor="owner",
-        action="test.detached_observer",
-    )
-    setting = f"{target.base}/admin/principals/work-peer/default-fallback"
-    change = b'{"enabled":false}'
-    assert target.client.put(setting, content=change).status_code == 401
-    stale = b'{"enabled":false,"expected_listener_id":"replaced"}'
-    assert (
-        target.client.put(
-            setting,
-            content=stale,
-            headers=target.sign(setting, method="PUT", body=stale, admin=admin),
-        ).status_code
-        == 409
-    )
-    changed = target.client.put(
-        setting,
-        content=change,
-        headers=target.sign(setting, method="PUT", body=change, admin=admin),
-    )
-    assert changed.status_code == 200, changed.text
-    assert changed.json()["enabled"] is False
-    assert send(signed=True).status_code == 403
-    assert send().json()["outcome"] == "handed_off"
-    assert target.client.post(f"{target.base}/turns", json={"prompt": "Direct"}).status_code == 401
-    assert (
-        target.client.post(
-            f"{target.admin_base}/gateway/requests",
-            content=body,
-            headers={"Content-Type": "application/json"},
-        ).status_code
-        == 502
-    )
-    with _gateway_lifecycle_lock(manifest_path):
-        refused = send()
-        assert refused.status_code == 409 and refused.json()["error_code"] == "gateway_transition"
-    instance.touch()
-    refused = send()
-    assert refused.status_code == 409 and refused.json()["code"] == "gateway_attached"
-    assert len(received) == 3
+    monkeypatch.setattr(target.service, "resolve_access_target", unexpected)
+    response = target.client.post(f"{target.base}/{name}", json={"prompt": "private input"})
+    assert response.status_code == 410
+    assert "private input" not in response.text
 
 
 @pytest.mark.parametrize(
@@ -792,7 +715,7 @@ def test_invalid_supplied_proof_denies_open_access_before_gateway(
 
     monkeypatch.setattr(GatewayClient, "describe_endpoint", unexpected)
     response = target.client.post(
-        f"{target.admin_base}/requests",
+        f"{target.admin_base}/gateway/control/prompt",
         json={"prompt": "fixture"},
         headers={CHALLENGE_HEADER: "stale", SIGNATURE_HEADER: "invalid"},
     )
@@ -824,7 +747,7 @@ def test_backing_grant_is_independent_of_roster_and_scoped_to_backing_routes(
     assert target.client.post(path).status_code == 403
     assert (
         target.client.post(f"{target.base}/interrupt", headers={BACKING_HEADER: token}).status_code
-        == 403
+        == 410
     )
     _enroll(target, Ed25519PrivateKey.generate())
     response = target.client.post(path, headers={BACKING_HEADER: token})

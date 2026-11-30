@@ -8,7 +8,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from houmao.agents.realm_controller.gateway_models import GatewayTuiTrackingTimingOverridesV1
+from houmao.agents.realm_controller.gateway_models import (
+    GatewayChatSessionSelectorV1,
+    GatewayPromptAdmissionPolicy,
+    GatewayTuiTrackingTimingOverridesV1,
+)
 from houmao.agents.realm_controller.models import RelaunchChatSessionSelection
 from houmao.execution.models import ExecutionOperation, ExecutionRequestV1
 from houmao.execution.tmux_selection import TmuxServerSelector
@@ -47,10 +51,18 @@ class NoArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
-class PromptArguments(NoArguments):
+class InterruptArguments(NoArguments):
+    """Select the immediate or queued control path."""
+
+    dispatch: Literal["immediate", "queued"] = "immediate"
+
+
+class PromptArguments(InterruptArguments):
     """Provider prompt and optional model overrides."""
 
     prompt: str = Field(min_length=1)
+    admission_policy: GatewayPromptAdmissionPolicy | None = None
+    chat_session: GatewayChatSessionSelectorV1 | None = None
     model: str | None = None
     reasoning_level: int | None = Field(default=None, ge=0)
 
@@ -65,6 +77,7 @@ class RelaunchArguments(NoArguments):
     """Choose a provider chat session for relaunch."""
 
     chat_session: RelaunchChatSessionSelection | None = None
+    full: bool = False
 
 
 class GatewayAttachArguments(NoArguments):
@@ -118,7 +131,7 @@ _CONTROL_OPERATIONS: dict[ExecutionOperation, _ControlOperation] = {
     "status": _OBSERVE,
     "refresh_check": _OBSERVE,
     "gateway_status": _OBSERVE,
-    "interrupt": _ControlOperation(),
+    "interrupt": _ControlOperation(InterruptArguments),
     "stop": _ControlOperation(),
     "gateway_detach": _ControlOperation(),
     "prompt": _ControlOperation(PromptArguments),

@@ -8,7 +8,7 @@ from pydantic import JsonValue
 
 _GUIDANCE = {
     "refresh_handle": "Select the original visible event in history and use its fresh handle.",
-    "reconcile": "Check the original outcome or repeat the same idempotent operation.",
+    "reconcile": "Check the outcome using the original operation ID.",
     "retry_same": "Retry the unchanged request under the same identity.",
     "stop": "Correct the request or check the selected authority.",
 }

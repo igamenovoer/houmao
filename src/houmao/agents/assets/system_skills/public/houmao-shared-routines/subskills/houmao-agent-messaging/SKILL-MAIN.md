@@ -33,7 +33,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 ## Actor Frame Gate
 
-This parent-scoped routine loads only through `houmao-shared-routines` and requires an immutable `admin` or verified `agent` frame; missing or mismatched frames fail closed. Never infer target identity from the enclosing pane or promote a peer-messaging `agent` caller into `admin`. Route ordinary `/v1/mail/*` operations after contact resolution to `houmao-shared-routines->houmao-agent-email-comms`, notifier rounds to `houmao-shared-routines->houmao-process-emails-via-gateway`, gateway lifecycle/reminders/`houmao-cccc` plugin attach to `houmao-shared-routines->houmao-agent-gateway`, and policy/key grants to `houmao-shared-routines->houmao-agent-access`.
+This parent-scoped routine loads only through `houmao-shared-routines` and requires an immutable `admin` or verified `agent` frame; missing or mismatched frames fail closed. Never infer target identity from the enclosing pane or promote a peer-messaging `agent` caller into `admin`. Route ordinary `/v1/email/*` operations after contact resolution to `houmao-shared-routines->houmao-agent-email-comms`, notifier rounds to `houmao-shared-routines->houmao-process-emails-via-gateway`, gateway lifecycle/reminders/`houmao-cccc` plugin attach to `houmao-shared-routines->houmao-agent-gateway`, and policy/key grants to `houmao-shared-routines->houmao-agent-access`.
 
 ## Subcommands
 
@@ -52,7 +52,7 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 ## Channel Separation and `houmao-cccc` Boundary (`Help`)
 
 - **`request` vs `prompt`**: `request` wraps and attributes task text under the target's standing instructions (`agent-requester` default; `/clear` arrives as quoted text), whereas `prompt` injects a direct turn (requires `agent.prompt.direct`, available through `agent-operator` or an applicable exact grant).
-- **`houmao-cccc` group chat** uses the selected CCCC plugin instance. A managed notice gives an unread count and command guide. Use `houmao-cccc chat inbox`, `chat details --handle HANDLE`, `chat ack --handle HANDLE`, and `chat reply --handle HANDLE --operation-id REPLY_ID --text TEXT`. Use the handle from the inbox to mark one addressed copy as read. Direct Actor profiles get a handle for each message from `chat pull`. Check your Send with `chat deliveries --handle HANDLE --recipient ACTOR`. Use `chat mark-processed --handle HANDLE` to report handling when the progress adapter is configured. Native Houmao `request`, `prompt`, and `/v1/mail/*` have their own scopes.
+- **CCCC group chat** uses `houmao-mgr agents self chat` on a selected Actor instance. Read addressed previews with `chat inbox`, obtain exact content with `chat get-body HANDLE`, and use `chat mark-read HANDLE` to acknowledge a copy silently. A reply addresses the original author. Inspect recipient evidence with `chat progress HANDLE --recipient ACTOR`. An explicitly selected direct Actor profile uses its own pull lease.
 
 Explicit `help` explains these channels read-only.
 

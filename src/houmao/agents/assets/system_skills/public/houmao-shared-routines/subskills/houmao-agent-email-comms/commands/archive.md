@@ -16,7 +16,7 @@ Check the selected channel's current `mail status` before changing placement. Wh
 Run the scoped command after the processing and any required reply succeed.
 
 ```bash
-houmao-mgr agents self mail archive --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" --message-ref "$MESSAGE_REF"
+houmao-mgr agents self email archive --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" --message-ref "$MESSAGE_REF"
 ```
 
 Reply marks the parent message answered. Archive closes the processed inbox work.

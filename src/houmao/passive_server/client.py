@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import TypeVar, cast
 from urllib import error, parse, request
-import uuid
 
 from pydantic import BaseModel, ValidationError
 
@@ -14,6 +13,7 @@ from houmao.mailbox.models import MailChannel
 from houmao.agents.realm_controller.errors import GatewayHttpError
 from houmao.agents.realm_controller.gateway_client import GatewayClient
 from houmao.agents.realm_controller.gateway_models import (
+    GatewayAcceptedRequestV1,
     GatewayControlInputRequestV1,
     GatewayControlInputResultV1,
     GatewayHeadlessControlStateV1,
@@ -69,14 +69,9 @@ from houmao.passive_server.models import (
     PassiveProofEndpoint,
     PassiveHeadlessLaunchRequest,
     PassiveHeadlessLaunchResponse,
-    PassiveHeadlessTurnAcceptedResponse,
     PassiveHeadlessTurnEventsResponse,
-    PassiveHeadlessTurnRequest,
     PassiveHeadlessTurnStatusResponse,
-    PassivePromptRequest,
-    PassiveRequestAcceptedResponse,
     PassiveShutdownResponse,
-    PassiveWorkRequestReceipt,
 )
 from houmao.server._http_transport import (
     RootResponseFormat,
@@ -111,7 +106,6 @@ from houmao.server.models import (
     HoumaoManagedAgentRequestAcceptedResponse,
     HoumaoManagedAgentRequestEnvelope,
     HoumaoManagedAgentStateResponse,
-    HoumaoManagedAgentSubmitPromptRequest,
 )
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
@@ -434,17 +428,17 @@ class PassiveServerClient(ManagedPairOperations):
             params=params,
         )
 
-    def submit_detached_work_request(
+    def submit_gateway_work_request(
         self, agent_ref: str, payload: GatewayRequestCreateV1
-    ) -> PassiveWorkRequestReceipt:
-        """Submit one wrapped request to the direct detached passive route."""
+    ) -> GatewayAcceptedRequestV1:
+        """Forward attributed work through the selected agent's gateway."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/work-requests",
-            PassiveWorkRequestReceipt,
-            json_body=payload.model_dump(mode="json"),
+            f"/houmao/agents/{escaped}/gateway/work-requests",
+            GatewayAcceptedRequestV1,
+            json_body=payload.payload.model_dump(mode="json"),
         )
 
     def submit_managed_agent_request(
@@ -452,49 +446,10 @@ class PassiveServerClient(ManagedPairOperations):
         agent_ref: str,
         request_model: HoumaoManagedAgentRequestEnvelope,
     ) -> HoumaoManagedAgentRequestAcceptedResponse:
-        """Normalize passive prompt and interrupt delivery into the managed request model."""
+        """Reject the retired detached submission API before any request."""
 
-        identity = self.get_managed_agent(agent_ref)
-        if isinstance(request_model, HoumaoManagedAgentSubmitPromptRequest):
-            if identity.transport == "headless":
-                accepted = self.submit_headless_turn(
-                    agent_ref,
-                    HoumaoHeadlessTurnRequest(prompt=request_model.prompt),
-                )
-                return HoumaoManagedAgentRequestAcceptedResponse(
-                    success=True,
-                    tracked_agent_id=accepted.tracked_agent_id,
-                    request_id=f"headless-turn:{accepted.turn_id}",
-                    request_kind="submit_prompt",
-                    disposition="accepted",
-                    detail=accepted.detail,
-                    headless_turn_id=accepted.turn_id,
-                    headless_turn_index=accepted.turn_index,
-                )
-            escaped = parse.quote(agent_ref, safe="")
-            passive_accepted = self._request_root_model(
-                "POST",
-                f"/houmao/agents/{escaped}/requests",
-                PassiveRequestAcceptedResponse,
-                json_body=PassivePromptRequest(prompt=request_model.prompt).model_dump(mode="json"),
-            )
-            return HoumaoManagedAgentRequestAcceptedResponse(
-                success=True,
-                tracked_agent_id=identity.tracked_agent_id,
-                request_id=passive_accepted.request_id,
-                request_kind="submit_prompt",
-                disposition="accepted",
-                detail=passive_accepted.detail,
-            )
-
-        action = self.interrupt_managed_agent(agent_ref)
-        return HoumaoManagedAgentRequestAcceptedResponse(
-            success=action.success,
-            tracked_agent_id=action.tracked_agent_id,
-            request_id=self._generated_request_id(prefix="interrupt"),
-            request_kind="interrupt",
-            disposition="accepted",
-            detail=action.detail,
+        raise ValueError(
+            "Use the selected gateway's control prompt or control interrupt operation."
         )
 
     def stop_managed_agent(self, agent_ref: str) -> HoumaoManagedAgentActionResponse:
@@ -516,20 +471,9 @@ class PassiveServerClient(ManagedPairOperations):
         )
 
     def interrupt_managed_agent(self, agent_ref: str) -> HoumaoManagedAgentActionResponse:
-        """Call passive interrupt and normalize into the shared action response."""
+        """Reject the retired detached interrupt API before any request."""
 
-        identity = self.get_managed_agent(agent_ref)
-        escaped = parse.quote(agent_ref, safe="")
-        response = self._request_root_model(
-            "POST",
-            f"/houmao/agents/{escaped}/interrupt",
-            PassiveAgentActionResponse,
-        )
-        return HoumaoManagedAgentActionResponse(
-            success=True,
-            tracked_agent_id=identity.tracked_agent_id,
-            detail=response.detail,
-        )
+        raise ValueError("Use the selected gateway's control interrupt operation.")
 
     def get_managed_agent_gateway_status(self, agent_ref: str) -> GatewayStatusV1:
         """Call passive gateway status for one managed agent."""
@@ -621,15 +565,9 @@ class PassiveServerClient(ManagedPairOperations):
         agent_ref: str,
         request_model: HoumaoManagedAgentGatewayRequestCreate,
     ) -> HoumaoManagedAgentGatewayRequestAcceptedResponse:
-        """Call passive gateway request submission for one managed agent."""
+        """Reject the retired generic request resource before any request."""
 
-        escaped = parse.quote(agent_ref, safe="")
-        return self._request_root_model(
-            "POST",
-            f"/houmao/agents/{escaped}/gateway/requests",
-            HoumaoManagedAgentGatewayRequestAcceptedResponse,
-            json_body=request_model.model_dump(mode="json"),
-        )
+        raise ValueError("Use the selected gateway's work submit or control operation.")
 
     def control_managed_agent_gateway_prompt(
         self,
@@ -840,7 +778,7 @@ class PassiveServerClient(ManagedPairOperations):
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "GET",
-            f"/houmao/agents/{escaped}/mail/status",
+            f"/houmao/agents/{escaped}/email/status",
             HoumaoManagedAgentMailStatusResponse,
         )
 
@@ -855,10 +793,9 @@ class PassiveServerClient(ManagedPairOperations):
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
-            "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/list",
+            "GET",
+            f"/houmao/agents/{escaped}/email/{channel}/messages?{request_model.to_query()}",
             HoumaoManagedAgentMailListResponse,
-            json_body=request_model.model_dump(mode="json"),
         )
 
     def send_managed_agent_mail(
@@ -873,7 +810,7 @@ class PassiveServerClient(ManagedPairOperations):
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/send",
+            f"/houmao/agents/{escaped}/email/{channel}/send",
             HoumaoManagedAgentMailActionResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -890,7 +827,7 @@ class PassiveServerClient(ManagedPairOperations):
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/post",
+            f"/houmao/agents/{escaped}/email/{channel}/post",
             HoumaoManagedAgentMailActionResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -907,7 +844,7 @@ class PassiveServerClient(ManagedPairOperations):
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/reply",
+            f"/houmao/agents/{escaped}/email/{channel}/reply",
             HoumaoManagedAgentMailActionResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -917,27 +854,9 @@ class PassiveServerClient(ManagedPairOperations):
         agent_ref: str,
         request_model: HoumaoHeadlessTurnRequest,
     ) -> HoumaoHeadlessTurnAcceptedResponse:
-        """Call passive headless turn submission and normalize the response."""
+        """Reject the retired detached submission path before any request."""
 
-        escaped = parse.quote(agent_ref, safe="")
-        accepted = self._request_root_model(
-            "POST",
-            f"/houmao/agents/{escaped}/turns",
-            PassiveHeadlessTurnAcceptedResponse,
-            json_body=PassiveHeadlessTurnRequest(
-                prompt=request_model.prompt,
-                chat_session=request_model.chat_session,
-                execution=request_model.execution,
-            ).model_dump(mode="json"),
-        )
-        return HoumaoHeadlessTurnAcceptedResponse(
-            success=True,
-            tracked_agent_id=accepted.tracked_agent_id,
-            turn_id=accepted.turn_id,
-            turn_index=accepted.turn_index,
-            status=accepted.turn_status,
-            detail=accepted.detail,
-        )
+        raise ValueError("Use the selected gateway's control prompt operation for a headless turn.")
 
     def launch_passive_headless_agent(
         self,
@@ -1019,11 +938,6 @@ class PassiveServerClient(ManagedPairOperations):
             raw_text=True,
         )
         return cast(str, payload)
-
-    def _generated_request_id(self, *, prefix: str) -> str:
-        """Return one client-generated managed request id."""
-
-        return f"passive-{prefix}-{uuid.uuid4().hex[:12]}"
 
 
 def _signed_passive_refusal(

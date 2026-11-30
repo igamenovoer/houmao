@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +78,7 @@ def test_hermes_aliases_present_native_state_and_keep_pane_handoff(
     assert service.m_observation.get_observer("agent") is None
     tracker.assert_not_called()
     monkeypatch.setattr(service.m_headless, "resolve_managed_matches", lambda _: [])
-    monkeypatch.setattr("houmao.passive_server.service.require_registry_mode_authority", Mock())
+    monkeypatch.setattr(service, "_persisted_gateway_detail", lambda _: None)
     native = ManagedControlObservationV1(
         source="tui_native",
         freshness="current",
@@ -92,18 +91,21 @@ def test_hermes_aliases_present_native_state_and_keep_pane_handoff(
         terminal_attachment="detached",
     )
     manifest = SimpleNamespace(
+        gateway_mode="managed",
         agent_id="agent",
         registry_generation_id="generation",
         runtime=SimpleNamespace(execution_binding=None, session_id="runtime-session"),
     )
-    runtime = Mock(
-        return_value=SimpleNamespace(
-            execution_scope=nullcontext,
-            require_managed_control_owner=lambda: manifest,
-            observe_managed_tui=lambda: native,
-        )
+    from tests.unit.passive_server.test_app_contracts import _stub_gateway_status
+
+    monkeypatch.setattr(
+        "houmao.passive_server.service.load_registry_mode_authority", lambda _: manifest
     )
-    monkeypatch.setattr("houmao.passive_server.service.resume_runtime_session", runtime)
+    gateway = Mock()
+    gateway.status.side_effect = lambda: _stub_gateway_status().model_copy(
+        update={"observation": native}
+    )
+    monkeypatch.setattr(service, "_gateway_client_for_agent", lambda _: gateway)
     client = AdmittedPassiveClient(create_app(service=service, config=config))
     base = "/houmao/agents/agent"
     for route in ("state", "managed-state"):
@@ -120,7 +122,7 @@ def test_hermes_aliases_present_native_state_and_keep_pane_handoff(
         assert detail["identity"]["native_surface"]["pane_id"] == "%2"
         assert detail["identity"]["runtime_session_id"] == "runtime-session"
         assert detail["detail"] == {"transport": "native_tui", "state": native.model_dump()}
-    assert runtime.call_args.kwargs["read_only"] is True
+    gateway.status.assert_called()
     for route in ("history", "managed-history", "gateway/tui/state", "gateway/tui/history"):
         assert client.get(f"{base}/{route}").status_code == 501
     assert client.post(f"{base}/gateway/tui/note-prompt", json={"prompt": "hi"}).status_code == 501
@@ -140,7 +142,7 @@ def test_hermes_aliases_present_native_state_and_keep_pane_handoff(
     pending = client.get(f"{base}/state/detail").json()
     assert pending["detail"]["state"] == native.model_dump()
 
-    manifest.registry_generation_id = "unexpected-generation"
+    gateway.status.side_effect = OSError("listener stopped")
     unavailable = client.get(f"{base}/state/detail").json()
     assert unavailable["summary_state"]["availability"] == "unavailable"
     assert unavailable["identity"]["runtime_session_id"] is None

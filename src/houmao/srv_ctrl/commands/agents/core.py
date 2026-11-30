@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from houmao.agents.realm_controller.gateway_access_runtime import load_gateway_admin_seed
 from houmao.gateway.access import GatewayLaunchSeed
+from houmao.gateway.deployment import GatewayDeployment
+from houmao.gateway.agent_commands import bare_commands
+from houmao.gateway.plugins import GatewayPluginConfiguration
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -152,6 +155,11 @@ from houmao.agents.realm_controller.errors import (
     RuntimeStartupRollbackError,
     SessionManifestError,
 )
+from houmao.agents.realm_controller.gateway_models import (
+    GatewayChatSessionSelectorMode,
+    GatewayChatSessionSelectorV1,
+    GatewayPromptAdmissionPolicy,
+)
 from houmao.agents.realm_controller.models import (
     RelaunchChatSessionSelection,
 )
@@ -200,6 +208,7 @@ from .scopes import clone_scoped_command_tree
 from .self_identity import identity_from_manifest
 from .turn import turn_group
 from .workspace import memory_group
+from houmao.srv_ctrl.commands.agents.plugin_commands import install_managed_commands
 from .instance_state import admin_instance_state_group, self_instance_state_group
 from ..common import (
     ManagedAgentScopeContext,
@@ -229,6 +238,7 @@ from ..renderers.agents import (
     render_launch_completion_plain,
 )
 from ..managed_agents import (
+    GatewayPromptControlCliError,
     ManagedAgentTarget,
     _require_live_local_controller,
     interrupt_managed_agent,
@@ -326,7 +336,6 @@ class LocalManagedAgentLaunchCompletion:
 
     manifest: SessionManifestPayloadV4
     payload: dict[str, Any]
-    gateway_auto_attach_error: str | None
 
 
 @dataclass(frozen=True)
@@ -1013,8 +1022,10 @@ def launch_managed_agent_locally(
     headless_display_style: HeadlessDisplayStyle,
     headless_display_detail: HeadlessDisplayDetail,
     launch_env_overrides: dict[str, str] | None = None,
-    gateway_auto_attach: bool = False,
+    gateway_auto_attach: bool = True,
     gateway_admin_seed: GatewayLaunchSeed | None = None,
+    gateway_plugins: GatewayPluginConfiguration | None = None,
+    gateway_access_config: GatewayDeployment | None = None,
     gateway_host: str | None = None,
     gateway_port: int | None = None,
     gateway_execution_mode: GatewayCurrentExecutionMode | None = None,
@@ -1415,6 +1426,8 @@ def launch_managed_agent_locally(
             launch_env_overrides=effective_launch_env_overrides,
             gateway_auto_attach=gateway_auto_attach,
             gateway_admin_seed=gateway_admin_seed,
+            gateway_plugins=gateway_plugins,
+            gateway_access_config=gateway_access_config,
             gateway_host=gateway_host,
             gateway_port=gateway_port,
             gateway_execution_mode_override=(
@@ -1437,7 +1450,7 @@ def launch_managed_agent_locally(
             else None,
         )
         acquired_hermes_build = None
-        if launch_profile_mail_notifier_appendix_text is not None:
+        if gateway_auto_attach and launch_profile_mail_notifier_appendix_text is not None:
             _seed_launch_profile_mail_notifier_appendix(
                 controller=controller,
                 appendix_text=launch_profile_mail_notifier_appendix_text,
@@ -1542,6 +1555,7 @@ def build_local_launch_completion(
         "agent_id": controller.agent_id or "unknown",
         "tool": manifest.tool,
         "mode": manifest.mode,
+        "gateway_mode": manifest.gateway_mode,
         "backend": manifest.backend,
         "native_surface": surface.model_dump(mode="json") if surface is not None else None,
         "tmux_session_name": controller.tmux_session_name or session_name or "unknown",
@@ -1577,9 +1591,10 @@ def build_local_launch_completion(
         payload["gateway_execution_mode"] = gateway_status.execution_mode
         if gateway_status.gateway_tmux_window_index is not None:
             payload["gateway_tmux_window_index"] = gateway_status.gateway_tmux_window_index
-    gateway_auto_attach_error = getattr(controller, "gateway_auto_attach_error", None)
-    if gateway_auto_attach_error is not None:
-        payload["gateway_auto_attach_error"] = gateway_auto_attach_error
+    if manifest.gateway_mode == "bare":
+        payload["gateway_detail"] = (
+            "Bare session with same-host control. Gateway authorization, queues, and CCCC require a gatewayed launch."
+        )
 
     socket_path = manifest.tmux.socket_path if manifest.tmux is not None else None
     allow_start = manifest.tmux is None or manifest.tmux.server_allow_start is not False
@@ -1597,9 +1612,7 @@ def build_local_launch_completion(
     else:
         payload["control_command"] = f"houmao-mgr agents single --agent-id {manifest.agent_id}"
 
-    return LocalManagedAgentLaunchCompletion(
-        manifest=manifest, payload=payload, gateway_auto_attach_error=gateway_auto_attach_error
-    )
+    return LocalManagedAgentLaunchCompletion(manifest=manifest, payload=payload)
 
 
 def render_local_launch_completion(*, completion: LocalManagedAgentLaunchCompletion) -> None:
@@ -1628,8 +1641,6 @@ def render_local_launch_completion(*, completion: LocalManagedAgentLaunchComplet
             raise click.ClickException(
                 f"Managed agent launch succeeded, but tmux handoff failed: {exc}"
             ) from exc
-    if completion.gateway_auto_attach_error is not None:
-        raise SystemExit(2)
 
 
 def emit_local_launch_completion(
@@ -1721,6 +1732,56 @@ def agents_self_group(ctx: click.Context) -> None:
     )
 
 
+@agents_self_group.command(name="capabilities")
+@click.option("--limit", type=click.IntRange(1, 100), default=50, show_default=True)
+@click.option("--cursor", help="Continue a page from this caller and gateway.")
+def self_capabilities(limit: int, cursor: str | None) -> None:
+    """List authorized live operations, or the local operations of a bare session."""
+
+    manifest = resolve_self_manifest()
+    if manifest.payload.gateway_mode == "bare":
+        emit(
+            {
+                "gateway_mode": "bare",
+                "operations": [
+                    {
+                        "operation_id": op.operation_id,
+                        "command": op.example,
+                        "placement": op.placement,
+                    }
+                    for op in bare_commands()
+                ],
+                "unavailable": [
+                    "chat",
+                    "cccc-mail",
+                    "inbound work",
+                    "files",
+                    "memory",
+                    "reminders",
+                    "mail-notifier",
+                ],
+                "next_cursor": None,
+            }
+        )
+        return
+    from houmao.srv_ctrl.commands.managed_agents import _require_live_gateway_client_for_controller
+
+    client = _require_live_gateway_client_for_controller(manifest)
+    emit(client.capabilities(limit=limit, cursor=cursor))
+
+
+@agents_self_group.command(name="usage")
+@click.option("--after", help="Continue after this usage observation.")
+@click.option("--limit", type=click.IntRange(1, 100), default=100, show_default=True)
+def self_usage(after: str | None, limit: int) -> None:
+    """Inspect model usage recorded by this agent's gateway."""
+
+    from houmao.srv_ctrl.commands.managed_agents import _require_live_gateway_client_for_controller
+
+    client = _require_live_gateway_client_for_controller(resolve_self_manifest())
+    emit(client.get_usage(after=after, limit=limit))
+
+
 @agents_self_group.command(name="identity")
 def self_identity_agent_command() -> None:
     """Show the current managed agent's verified manifest identity."""
@@ -1734,7 +1795,7 @@ def self_identity_agent_command() -> None:
 
 @agents_self_group.command(name="state")
 def self_state_agent_command() -> None:
-    """Show the operational summary for the current managed tmux session."""
+    """Show current agent state. After gateway loss, inspect recorded evidence. Bare sessions report local state."""
 
     target = resolve_current_session_managed_agent_target()
     emit(
@@ -1789,6 +1850,11 @@ def self_interrupt_agent_command() -> None:
 
 @agents_self_group.command(name="relaunch")
 @click.option(
+    "--full",
+    is_flag=True,
+    help="Replace the body and allocate a fresh generation and self-signing key.",
+)
+@click.option(
     "--chat-session-mode",
     type=click.Choice(_RELAUNCH_CHAT_SESSION_MODES),
     default=None,
@@ -1803,6 +1869,7 @@ def self_interrupt_agent_command() -> None:
     help="Provider chat-session id to resume when --chat-session-mode exact is selected.",
 )
 def self_relaunch_agent_command(
+    full: bool,
     chat_session_mode: str | None,
     chat_session_id: str | None,
 ) -> None:
@@ -1812,17 +1879,19 @@ def self_relaunch_agent_command(
         mode=chat_session_mode,
         session_id=chat_session_id,
     )
-    _emit_current_session_relaunch(relaunch_chat_session)
+    _emit_current_session_relaunch(relaunch_chat_session, full=full)
 
 
-def _emit_current_session_relaunch(selection: RelaunchChatSessionSelection | None) -> None:
+def _emit_current_session_relaunch(
+    selection: RelaunchChatSessionSelection | None, *, full: bool = False
+) -> None:
     """Relaunch the verified current session using saved launch authority."""
 
     target = resolve_current_session_managed_agent_target()
     controller = _require_live_local_controller(target, operation="relaunch the current agent")
     result = (
-        controller.relaunch(chat_session=selection)
-        if selection is not None
+        controller.relaunch(chat_session=selection, full=full)
+        if selection is not None or full
         else controller.relaunch()
     )
     emit(
@@ -1920,6 +1989,8 @@ def _emit_current_session_relaunch(selection: RelaunchChatSessionSelection | Non
     is_flag=True,
     help="Restart on one compatible stopped preserved home for the resolved managed identity.",
 )
+@click.option("--no-gateway", is_flag=True, help="Launch a permanently bare session.")
+@click.option("--gateway-background", is_flag=True, help="Start the gateway in the background.")
 @managed_launch_force_option
 def launch_agents_command(
     agents: str | None,
@@ -1940,6 +2011,8 @@ def launch_agents_command(
     provider: str | None,
     reuse_home: bool,
     force_mode: str | None,
+    no_gateway: bool = False,
+    gateway_background: bool = False,
     gateway_admin_seed_path: Path | None = None,
     tool_params: str | None = None,
 ) -> None:
@@ -1992,7 +2065,9 @@ def launch_agents_command(
     launch_profile_registered_skill_names: tuple[str, ...] = ()
     launch_profile_private_skills: tuple[Any, ...] = ()
     launch_profile_system_skill_policy: SystemSkillSelectionPolicy | None = None
-    gateway_auto_attach = False
+    if no_gateway and (gateway_background or gateway_admin_seed_path is not None):
+        raise click.ClickException("--no-gateway conflicts with gateway launch options.")
+    gateway_auto_attach = not no_gateway
     gateway_host = None
     gateway_port = None
     direct_model_config = normalize_model_config(
@@ -2126,14 +2201,9 @@ def launch_agents_command(
         except ValueError as exc:
             raise click.ClickException(str(exc)) from None
         resolved_mode = mode if mode is not None else stored_mode
-        if posture_payload.get("gateway_port") is not None:
-            gateway_auto_attach = True
+        if gateway_auto_attach and posture_payload.get("gateway_port") is not None:
             gateway_host = str(posture_payload.get("gateway_host") or "127.0.0.1")
             gateway_port = int(posture_payload["gateway_port"])
-        elif posture_payload.get("gateway_auto_attach") is False:
-            gateway_auto_attach = False
-            gateway_host = None
-            gateway_port = None
 
         resolved_source_working_directory = overlay.project_root
         resolved_source_agent_def_dir = materialize_project_agent_catalog_projection(overlay)
@@ -2168,6 +2238,7 @@ def launch_agents_command(
         headless_display_style=headless_display_style,
         headless_display_detail=headless_display_detail,
         gateway_auto_attach=gateway_auto_attach,
+        gateway_execution_mode="detached_process" if gateway_background else None,
         gateway_admin_seed=gateway_admin_seed,
         gateway_host=gateway_host,
         gateway_port=gateway_port,
@@ -2425,6 +2496,11 @@ def stop_agent_command(port: int | None, agent_id: str | None, agent_name: str |
 
 
 @agents_group.command(name="relaunch")
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Replace the body and allocate a fresh generation and self-signing key.",
+)
 @pair_port_option(help_text="Houmao server port override for explicit relaunch")
 @click.option(
     "--chat-session-mode",
@@ -2442,6 +2518,7 @@ def stop_agent_command(port: int | None, agent_id: str | None, agent_name: str |
 )
 @managed_agent_selector_options
 def relaunch_agent_command(
+    full: bool,
     port: int | None,
     chat_session_mode: str | None,
     chat_session_id: str | None,
@@ -2464,7 +2541,7 @@ def relaunch_agent_command(
             raise click.ClickException(
                 "`--port` is only supported with an explicit `--agent-id` or `--agent-name` relaunch target."
             )
-        _emit_current_session_relaunch(relaunch_chat_session)
+        _emit_current_session_relaunch(relaunch_chat_session, full=full)
         return
 
     target = resolve_relaunch_managed_agent_target(
@@ -2473,8 +2550,8 @@ def relaunch_agent_command(
         port=port,
     )
     response = (
-        relaunch_managed_agent(target, relaunch_chat_session=relaunch_chat_session)
-        if relaunch_chat_session is not None
+        relaunch_managed_agent(target, relaunch_chat_session=relaunch_chat_session, full=full)
+        if relaunch_chat_session is not None or full
         else relaunch_managed_agent(target)
     )
     emit(response)
@@ -2534,6 +2611,114 @@ def _self_gateway_injections() -> Mapping[str, Any]:
     }
 
 
+@click.group(name="control")
+def control_group() -> None:
+    """Send verbatim operator input to the selected agent."""
+
+
+@control_group.command(name="prompt")
+@click.option("--text", help="Verbatim prompt text. Omit to read from stdin.")
+@click.option(
+    "--dispatch", type=click.Choice(("immediate", "queued")), default="immediate", show_default=True
+)
+@click.option(
+    "--admission-policy",
+    type=click.Choice(("ready-only", "if-no-pending", "always")),
+    help="Select the gateway readiness policy. The gateway defaults to ready-only.",
+)
+@click.option(
+    "--chat-session-mode",
+    type=click.Choice(("auto", "new", "current", "tool_last_or_new", "exact")),
+)
+@click.option("--chat-session-id", help="Provider session ID for exact selection.")
+@click.option("--model", help="Request-scoped headless model.")
+@click.option(
+    "--reasoning-level", type=click.IntRange(min=0), help="Request-scoped reasoning preset."
+)
+@pair_port_option()
+def control_prompt_command(
+    text: str | None,
+    dispatch: Literal["immediate", "queued"],
+    admission_policy: str | None,
+    chat_session_mode: GatewayChatSessionSelectorMode | None,
+    chat_session_id: str | None,
+    model: str | None,
+    reasoning_level: int | None,
+    port: int | None,
+) -> None:
+    """Submit a prompt and return its gateway, native, or bare local receipt."""
+
+    if (chat_session_mode == "exact") != (chat_session_id is not None):
+        raise click.UsageError(
+            "--chat-session-id and --chat-session-mode exact must be used together."
+        )
+    selector = (
+        GatewayChatSessionSelectorV1(mode=chat_session_mode, id=chat_session_id)
+        if chat_session_mode
+        else None
+    )
+    target = resolve_managed_agent_target(agent_id=None, agent_name=None, port=port)
+    try:
+        receipt = prompt_managed_agent(
+            target,
+            prompt=resolve_prompt_text(prompt=text),
+            model=model,
+            reasoning_level=reasoning_level,
+            dispatch=dispatch,
+            admission_policy=cast(GatewayPromptAdmissionPolicy, admission_policy.replace("-", "_"))
+            if admission_policy
+            else None,
+            chat_session=selector,
+        )
+    except GatewayPromptControlCliError as exc:
+        ctx = click.get_current_context()
+        fields = {
+            "code": exc.payload.error_code,
+            "operation": "control.prompt",
+            "dispatch_outcome": "not_sent",
+            "admission_policy": exc.payload.admission_policy,
+            "message": "Inspect the target state before submitting more input.",
+        }
+        click.echo(
+            json.dumps({"error": fields})
+            if ctx.obj["output"].style == "json"
+            else fields["message"],
+            err=True,
+        )
+        ctx.exit(1)
+    emit_receipt(receipt)
+
+
+@control_group.command(name="interrupt")
+@click.option(
+    "--dispatch", type=click.Choice(("immediate", "queued")), default="immediate", show_default=True
+)
+@pair_port_option()
+def control_interrupt_command(dispatch: Literal["immediate", "queued"], port: int | None) -> None:
+    """Interrupt the selected agent using its supported dispatch policy."""
+
+    target = resolve_managed_agent_target(agent_id=None, agent_name=None, port=port)
+    emit_receipt(interrupt_managed_agent(target, dispatch=dispatch))
+
+
+def _retired_leaf(group: click.Group, name: str, replacement: str) -> None:
+    """Install a migration diagnostic that runs before parsing private arguments."""
+
+    def explain() -> None:
+        """Return the replacement leaf without resolving a target or dispatching."""
+
+        raise click.ClickException(f"Retired command. Use {replacement}.")
+
+    group.add_command(
+        click.Command(
+            name,
+            callback=explain,
+            hidden=True,
+            context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+        )
+    )
+
+
 def _install_scoped_agents_commands() -> None:
     """Replace legacy root `agents` actions with explicit scoped command groups."""
 
@@ -2572,7 +2757,7 @@ def _install_scoped_agents_commands() -> None:
     single_gateway.add_command(web_entry_gateway_command)
     single_gateway.add_command(terminal_entry_gateway_command)
     agents_single_group.add_command(single_gateway)
-    for command_name in ("mail", "turn", "memory"):
+    for command_name in ("email", "turn", "memory"):
         agents_single_group.add_command(
             clone_scoped_command_tree(
                 legacy_commands[command_name],
@@ -2596,7 +2781,7 @@ def _install_scoped_agents_commands() -> None:
             inject_params=_self_gateway_injections,
         )
     )
-    for command_name in ("home", "refresh", "mail", "turn", "memory"):
+    for command_name in ("home", "refresh", "email", "turn", "memory"):
         agents_self_group.add_command(
             clone_scoped_command_tree(
                 legacy_commands[command_name],
@@ -2613,6 +2798,25 @@ def _install_scoped_agents_commands() -> None:
     )
 
     agents_group.commands.clear()
+    agents_single_group.add_command(control_group)
+    agents_self_group.add_command(
+        clone_scoped_command_tree(
+            control_group,
+            remove_params=frozenset({"port"}),
+            inject_params=lambda: {"port": None},
+        )
+    )
+    for scope in (agents_single_group, agents_self_group):
+        gateway = scope.commands["gateway"]
+        turn = scope.commands["turn"]
+        assert isinstance(gateway, click.Group) and isinstance(turn, click.Group)
+        for parent in (scope, gateway):
+            _retired_leaf(parent, "prompt", "control prompt --text TEXT")
+            _retired_leaf(parent, "interrupt", "control interrupt")
+        _retired_leaf(turn, "submit", "control prompt --text TEXT")
+        _retired_leaf(scope, "mail", "email --help")
+    _retired_leaf(agents_single_group, "request", "work submit --text TEXT")
+
     agents_group.add_command(agents_global_group)
     agents_group.add_command(agents_single_group)
     agents_group.add_command(agents_self_group)
@@ -2628,9 +2832,17 @@ agents_group.add_command(turn_group)
 agents_group.add_command(memory_group)
 _install_scoped_agents_commands()
 agents_single_group.add_command(single_access_group)
-agents_single_group.add_command(work_request_command)
+_retired_leaf(single_access_group, "request", "houmao-mgr internals gateway call --help")
+work_group = click.Group(
+    "work", help="Submit attributed, quoted work to the selected Houmao agent."
+)
+work_group.add_command(work_request_command)
+agents_single_group.add_command(work_group)
 agents_single_group.add_command(single_files_group)
 agents_self_group.add_command(self_access_group)
 agents_self_group.add_command(self_files_group)
 agents_single_group.add_command(admin_instance_state_group)
 agents_self_group.add_command(self_instance_state_group)
+
+
+install_managed_commands(agents_self_group)

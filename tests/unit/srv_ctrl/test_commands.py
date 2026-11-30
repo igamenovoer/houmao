@@ -32,6 +32,7 @@ from houmao.agents.realm_controller.gateway_access_runtime import (
 from houmao.agents.realm_controller.gateway_models import (
     GatewayControlInputResultV1,
     GatewayCurrentInstanceV1,
+    GatewayMailListRequestV1,
     GatewayPromptControlErrorV1,
     GatewayPromptControlResultV1,
     GatewayReminderCreateResultV1,
@@ -39,7 +40,6 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayReminderSendKeysV1,
     GatewayReminderV1,
     GatewayStatusV1,
-    GatewayTuiTrackingTimingOverridesV1,
 )
 from houmao.agents.realm_controller.gateway_client import GatewayEndpoint
 from houmao.agents.realm_controller.headless_snapshots import headless_turn_artifacts_root
@@ -48,6 +48,7 @@ from houmao.agents.realm_controller.manifest import (
     mutate_session_mailbox_binding,
     update_session_manifest,
 )
+from houmao.agents.realm_controller.models import GatewayMode
 from houmao.agents.realm_controller.self_manifest import VerifiedSelfManifest
 from houmao.gateway.authorization_models import STATUS_READ_PERMISSION
 from houmao.owned_paths import HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR
@@ -83,11 +84,13 @@ def _clear_self_context(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
-def _prepare_manifest_self(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _prepare_manifest_self(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, gateway_mode: GatewayMode = "managed"
+) -> Path:
     """Install one isolated headless locator from a committed manifest."""
 
     _clear_self_context(monkeypatch)
-    path = _publish_manifest(tmp_path, "claude_headless")
+    path = _publish_manifest(tmp_path, "claude_headless", gateway_mode=gateway_mode)
     monkeypatch.setenv(AGENT_MANIFEST_PATH_ENV_VAR, str(path))
     return path
 
@@ -433,22 +436,10 @@ def test_main_recovers_stale_local_managed_agent_stop_without_traceback(
     assert "Traceback" not in captured.err
 
 
-def test_agents_gateway_attach_help_mentions_foreground_default() -> None:
-    result = CliRunner().invoke(
-        cli,
-        ["agents", "single", "--agent-id", "agent-123", "gateway", "attach", "--help"],
-    )
-
+def test_gateway_lifecycle_help_shows_launch_time_options() -> None:
+    result = CliRunner().invoke(cli, ["project", "agents", "launch", "--help"])
     assert result.exit_code == 0
-    assert "--background" in result.output
-    assert "--foreground" not in result.output
-    assert "--target-tmux-session" not in result.output
-    assert "--pair-port" in result.output
-    assert "--gateway-tui-watch-poll-interval-seconds FLOAT RANGE" in result.output
-    assert "--gateway-tui-stale-active-recovery-seconds FLOAT RANGE" in result.output
-    assert "--gateway-tui-final-stable-active-recovery-seconds FLOAT RANGE" in result.output
-    assert "Window `0` remains" in result.output
-    assert "foreground by default" in result.output
+    assert "--gateway-background" in result.output and "--no-gateway" in result.output
 
 
 def test_agents_single_gateway_status_surfaces_stale_target_diagnostic(
@@ -721,7 +712,7 @@ def test_agents_scoped_memory_and_mail_move_help_exposes_current_shapes() -> Non
     assert "path" in single_memory.output
     assert "memo" in single_memory.output
 
-    mail_move = runner.invoke(cli, ["agents", "self", "mail", "move", "--help"])
+    mail_move = runner.invoke(cli, ["agents", "self", "email", "move", "--help"])
     assert mail_move.exit_code == 0, mail_move.output
     assert "--destination-box" in mail_move.output
     assert "--box" not in mail_move.output
@@ -771,7 +762,7 @@ def test_agents_mailbox_help_mentions_late_registration_surface() -> None:
 
 
 def test_agents_mail_post_help_reports_operator_mailbox_default() -> None:
-    result = CliRunner().invoke(cli, ["agents", "self", "mail", "post", "--help"])
+    result = CliRunner().invoke(cli, ["agents", "self", "email", "post", "--help"])
 
     assert result.exit_code == 0
     normalized_output = " ".join(result.output.split())
@@ -813,7 +804,7 @@ def test_agents_mail_post_forwards_reply_policy_default_and_explicit_none(
             "single",
             "--agent-name",
             "agent-test",
-            "mail",
+            "email",
             "post",
             "--channel",
             "offline",
@@ -844,8 +835,9 @@ def test_agents_mail_post_forwards_reply_policy_default_and_explicit_none(
                 "single",
                 "--agent-name",
                 "agent-test",
+                "control",
                 "prompt",
-                "--prompt",
+                "--text",
                 "hello",
             ],
         ),
@@ -855,7 +847,7 @@ def test_agents_mail_post_forwards_reply_policy_default_and_explicit_none(
         ),
         (
             "houmao.srv_ctrl.commands.agents.mail.resolve_managed_agent_mail_target",
-            ["agents", "single", "--agent-name", "agent-test", "mail", "status"],
+            ["agents", "single", "--agent-name", "agent-test", "email", "status"],
         ),
         (
             "houmao.srv_ctrl.commands.agents.turn.resolve_managed_agent_target",
@@ -882,146 +874,22 @@ def test_managed_agent_commands_surface_actionable_selector_errors(
     assert "Retry with `--agent-name gpu`, `--agent-id agent-1234`" in result.output
 
 
-def test_agents_gateway_attach_defaults_to_foreground_execution(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("verb", ["attach", "detach"])
+def test_gateway_lifecycle_migration_avoids_resolution(
+    verb: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured: dict[str, object] = {}
+    """A retired command diagnoses the caller's intent without native or network access."""
+
+    def unexpected(**kwargs):
+        pytest.fail("Retired command resolved a target")
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
-        lambda **kwargs: captured.setdefault("resolved_target", kwargs) or "target",
+        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target", unexpected
     )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.attach_gateway",
-        lambda target, *, background=False, tui_tracking_timing_overrides=None, **kwargs: (
-            captured.update(
-                {
-                    "target": target,
-                    "background": background,
-                    "tui_tracking_timing_overrides": tui_tracking_timing_overrides,
-                }
-            )
-            or {"status": "ok"}
-        ),
-    )
-
     result = CliRunner().invoke(
-        cli,
-        ["agents", "single", "--agent-id", "agent-123", "gateway", "attach"],
+        cli, ["agents", "single", "--agent-id", "agent-123", "gateway", verb, "--background"]
     )
-
-    assert result.exit_code == 0, result.output
-    assert captured["background"] is False
-    assert captured["tui_tracking_timing_overrides"] is None
-    assert captured["resolved_target"] == {
-        "agent_id": "agent-123",
-        "agent_name": None,
-        "port": None,
-    }
-    assert json.loads(result.output) == {"status": "ok"}
-
-
-def test_agents_gateway_attach_forwards_background_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
-        lambda **kwargs: captured.setdefault("resolved_target", kwargs) or "target",
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.attach_gateway",
-        lambda target, *, background=False, tui_tracking_timing_overrides=None, **kwargs: (
-            captured.update(
-                {
-                    "target": target,
-                    "background": background,
-                    "tui_tracking_timing_overrides": tui_tracking_timing_overrides,
-                }
-            )
-            or {"status": "ok"}
-        ),
-    )
-
-    result = CliRunner().invoke(
-        cli,
-        [
-            "agents",
-            "single",
-            "--agent-id",
-            "agent-123",
-            "gateway",
-            "attach",
-            "--background",
-            "--gateway-tui-watch-poll-interval-seconds",
-            "0.25",
-            "--gateway-tui-stale-active-recovery-seconds",
-            "6",
-            "--gateway-tui-final-stable-active-recovery-seconds",
-            "18",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert captured["background"] is True
-    timings = captured["tui_tracking_timing_overrides"]
-    assert isinstance(timings, GatewayTuiTrackingTimingOverridesV1)
-    assert timings.watch_poll_interval_seconds == 0.25
-    assert timings.stale_active_recovery_seconds == 6.0
-    assert timings.final_stable_active_recovery_seconds == 18.0
-    assert captured["resolved_target"] == {
-        "agent_id": "agent-123",
-        "agent_name": None,
-        "port": None,
-    }
-    assert json.loads(result.output) == {"status": "ok"}
-
-
-def test_agents_gateway_attach_current_session_rejects_retired_pair_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents.resolve_self_manifest",
-        lambda: SimpleNamespace(payload=SimpleNamespace(backend="houmao_server_rest")),
-    )
-    result = CliRunner().invoke(cli, ["agents", "self", "gateway", "attach"])
-
-    assert result.exit_code != 0
-    assert "retired backend `houmao_server_rest`" in result.output
-    assert "houmao-passive-server" in result.output
-
-
-def test_agents_gateway_attach_current_session_falls_back_to_registry_agent_id(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from houmao.agents.realm_controller import self_manifest
-    from houmao.srv_ctrl.commands.agents import gateway
-
-    path = _prepare_manifest_self(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        self_manifest, "_self_tmux_session", lambda: (str(tmp_path / "owned.sock"), "owner-session")
-    )
-    monkeypatch.setenv(HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR, str(tmp_path / "registry"))
-    session_env = {AGENT_ID_ENV_VAR: "agent-id", AGENT_MANIFEST_PATH_ENV_VAR: None}
-    monkeypatch.setattr(
-        self_manifest,
-        "read_tmux_session_environment_value",
-        lambda *, session_name, variable_name: session_env[variable_name],
-    )
-
-    def attach(target: ManagedAgentTarget, *, background: bool, **kwargs: object) -> dict[str, str]:
-        assert target.agent_ref == "agent-id"
-        assert target.controller is None
-        assert target.self_manifest is not None and target.self_manifest.path == path
-        assert background is False and kwargs["tui_tracking_timing_overrides"] is None
-        return {"status": "local-attached"}
-
-    monkeypatch.setattr(gateway, "attach_gateway", attach)
-    result = CliRunner().invoke(cli, ["agents", "self", "gateway", "attach"])
-
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == {"status": "local-attached"}
+    assert result.exit_code != 0 and "launch" in result.output.lower()
 
 
 def test_agents_gateway_target_tmux_session_option_is_not_public_under_scopes() -> None:
@@ -1033,7 +901,7 @@ def test_agents_gateway_target_tmux_session_option_is_not_public_under_scopes() 
             "--agent-id",
             "agent-123",
             "gateway",
-            "attach",
+            "status",
             "--target-tmux-session",
             "external-session",
         ],
@@ -1044,7 +912,7 @@ def test_agents_gateway_target_tmux_session_option_is_not_public_under_scopes() 
     assert "--target-tmux-session" in result.output
 
 
-@pytest.mark.parametrize("operation", [("state",), ("mail", "status")])
+@pytest.mark.parametrize("operation", [("state",), ("email", "status")])
 @pytest.mark.parametrize("stale", [False, True])
 def test_self_status_uses_verified_read_only_tmux_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: tuple[str, ...], stale: bool
@@ -1086,10 +954,10 @@ def test_self_status_uses_verified_read_only_tmux_authority(
         assert json.loads(result.output) == {"agent_id": "agent-id"}
 
 
-def test_self_inspection_reads_memory_and_turn_artifacts_from_manifest(
+def test_dead_managed_gateway_refuses_memory_but_allows_saved_turn_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Read current runtime data with the launch definition directory absent."""
+    """Require the live managed memory route while preserving stored turn inspection."""
 
     manifest = _prepare_manifest_self(tmp_path, monkeypatch)
     memory = tmp_path / "runtime" / "memory"
@@ -1120,8 +988,8 @@ def test_self_inspection_reads_memory_and_turn_artifacts_from_manifest(
     memo_result = CliRunner().invoke(cli, ["agents", "self", "memory", "memo", "show"])
     turn_result = CliRunner().invoke(cli, ["agents", "self", "turn", "status", "turn-1"])
 
-    assert memo_result.exit_code == 0, memo_result.output
-    assert json.loads(memo_result.output)["content"] == "runtime memo\n"
+    assert memo_result.exit_code == 1 and "gateway_dead" in memo_result.output
+    assert "runtime memo" not in memo_result.output
     assert turn_result.exit_code == 0, turn_result.output
     response = json.loads(turn_result.output)
     assert (response["tracked_agent_id"], response["turn_id"], response["status"]) == (
@@ -1139,7 +1007,7 @@ def test_self_home_and_refresh_check_use_saved_runtime_inputs(
     from houmao.agents.realm_controller import native_refresh
     from houmao.execution.tmux import current_tmux_socket_path
 
-    manifest = _prepare_manifest_self(tmp_path, monkeypatch)
+    manifest = _prepare_manifest_self(tmp_path, monkeypatch, gateway_mode="bare")
     home = tmp_path / "runtime" / "home"
 
     def observe_tmux(binding: object) -> SimpleNamespace:
@@ -1431,9 +1299,11 @@ def test_self_gateway_status_and_input_use_manifest_authority(
 def test_self_mail_status_uses_manifest_and_respects_gateway_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_attached: bool
 ) -> None:
-    """Use local manifest status only when the gateway is detached."""
+    """Allow local status for bare mode and propagate signed managed refusal."""
 
-    manifest = _prepare_manifest_self(tmp_path, monkeypatch)
+    manifest = _prepare_manifest_self(
+        tmp_path, monkeypatch, gateway_mode="managed" if gateway_attached else "bare"
+    )
 
     def no_local_controller(**_: object) -> None:
         pytest.fail("mail status must stop at the manifest and its mailbox authority")
@@ -1460,7 +1330,7 @@ def test_self_mail_status_uses_manifest_and_respects_gateway_refusal(
             lambda _: pytest.fail("gateway refusal cannot fall back to local mailbox access"),
         )
     before = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
-    result = CliRunner().invoke(cli, ["agents", "self", "mail", "status"])
+    result = CliRunner().invoke(cli, ["agents", "self", "email", "status"])
 
     if gateway_attached:
         assert result.exit_code != 0 and "Gateway proof was refused" in result.output
@@ -1472,12 +1342,13 @@ def test_self_mail_status_uses_manifest_and_respects_gateway_refusal(
     assert {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()} == before
 
 
-def test_self_mail_rejects_stale_binding_from_manifest_before_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", ["managed", "bare"])
+def test_self_email_rejects_stale_binding_at_the_mode_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: GatewayMode
 ) -> None:
     """Pin mail to the binding recorded on the verified runtime's current generation."""
 
-    manifest = _prepare_manifest_self(tmp_path, monkeypatch)
+    manifest = _prepare_manifest_self(tmp_path, monkeypatch, gateway_mode=mode)
     slot = load_session_manifest(manifest).payload["launch_plan"]["mailboxes"]["offline"]
     mutate_session_mailbox_binding(
         manifest,
@@ -1495,14 +1366,25 @@ def test_self_mail_rejects_stale_binding_from_manifest_before_dispatch(
         agent_id="agent-id",
         session_id="session-id",
     )
-    monkeypatch.setattr(
-        managed_agents,
-        "_live_gateway_client_for_controller",
-        lambda *_, **__: pytest.fail("stale bindings must not reach the gateway"),
-    )
+
+    def reject_stale(request: GatewayMailListRequestV1, *, channel: str) -> None:
+        """The managed request carries its stale binding to the authenticated gateway."""
+        assert channel == "offline" and request.expected_binding_id == "old"
+        raise GatewayHttpError(
+            method="GET",
+            url="http://127.0.0.1/v1/email/offline/messages",
+            status_code=409,
+            detail="Mailbox binding changed",
+        )
+
+    def client(authority, *, private: bool, require_available: bool):
+        assert mode == "managed" and authority.path == manifest and private and require_available
+        return SimpleNamespace(list_mail=reject_stale)
+
+    monkeypatch.setattr(managed_agents, "_live_gateway_client_for_controller", client)
     result = CliRunner().invoke(
         cli,
-        ["agents", "self", "mail", "list", "--channel", "offline", "--expected-binding-id", "old"],
+        ["agents", "self", "email", "list", "--channel", "offline", "--expected-binding-id", "old"],
     )
 
     assert result.exit_code != 0
@@ -1580,17 +1462,17 @@ def test_agents_gateway_prompt_forwards_admission_policy(
     target = SimpleNamespace(agent_ref="published-alpha")
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
+        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
         lambda **kwargs: (captured.setdefault("resolve_kwargs", kwargs), target)[1],
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.gateway_prompt",
-        lambda resolved_target, *, prompt, admission_policy, model=None, reasoning_level=None: (
+        "houmao.srv_ctrl.commands.agents.core.prompt_managed_agent",
+        lambda resolved_target, *, prompt, admission_policy, model=None, reasoning_level=None, **_kw: (
             captured.update(
                 {
                     "target": resolved_target,
                     "prompt": prompt,
-                    "admission_policy": admission_policy,
+                    "admission_policy": admission_policy or "ready_only",
                     "model": model,
                     "reasoning_level": reasoning_level,
                 }
@@ -1598,7 +1480,7 @@ def test_agents_gateway_prompt_forwards_admission_policy(
             or {
                 "status": "ok",
                 "sent": True,
-                "admission_policy": admission_policy,
+                "admission_policy": admission_policy or "ready_only",
             }
         ),
     )
@@ -1610,11 +1492,11 @@ def test_agents_gateway_prompt_forwards_admission_policy(
             "single",
             "--agent-name",
             "gpu",
-            "gateway",
+            "control",
             "prompt",
-            "--pair-port",
+            "--port",
             "9889",
-            "--prompt",
+            "--text",
             "hello",
             *policy_args,
         ],
@@ -1623,7 +1505,7 @@ def test_agents_gateway_prompt_forwards_admission_policy(
     assert result.exit_code == 0, result.output
     assert captured["resolve_kwargs"] == {
         "agent_id": None,
-        "agent_name": "gpu",
+        "agent_name": None,
         "port": 9889,
     }
     assert captured["target"] is target
@@ -1646,9 +1528,9 @@ def test_agents_gateway_prompt_rejects_removed_force_option() -> None:
             "single",
             "--agent-name",
             "gpu",
-            "gateway",
+            "control",
             "prompt",
-            "--prompt",
+            "--text",
             "hello",
             "--force",
         ],
@@ -1728,22 +1610,22 @@ def test_agents_gateway_prompt_shows_receipt_for_one_submission(
     def submit(
         resolved_target: object, *, prompt: str, admission_policy: str, **_kwargs: object
     ) -> GatewayPromptControlResultV1:
-        calls.append((resolved_target, prompt, admission_policy))
+        calls.append((resolved_target, prompt, admission_policy or "ready_only"))
         return receipt
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
+        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
         lambda **_kwargs: target,
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.gateway._resolve_gateway_current_session_target",
         lambda: target,
     )
-    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.gateway.gateway_prompt", submit)
+    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.core.prompt_managed_agent", submit)
 
     result = CliRunner().invoke(
         cli,
-        [output_format, "agents", *scope, "gateway", "prompt", "--prompt", "hello"],
+        [output_format, "agents", *scope, "control", "prompt", "--text", "hello"],
         env={"COLUMNS": "48"},
     )
 
@@ -1760,7 +1642,7 @@ def test_agents_gateway_prompt_renders_structured_json_error_and_exits_nonzero(
     calls: list[object] = []
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.gateway.resolve_managed_agent_target",
+        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
         lambda **_kwargs: target,
     )
 
@@ -1774,7 +1656,7 @@ def test_agents_gateway_prompt_renders_structured_json_error_and_exits_nonzero(
             )
         )
 
-    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.gateway.gateway_prompt", refuse)
+    monkeypatch.setattr("houmao.srv_ctrl.commands.agents.core.prompt_managed_agent", refuse)
 
     result = CliRunner().invoke(
         cli,
@@ -1784,9 +1666,9 @@ def test_agents_gateway_prompt_renders_structured_json_error_and_exits_nonzero(
             "single",
             "--agent-name",
             "gpu",
-            "gateway",
+            "control",
             "prompt",
-            "--prompt",
+            "--text",
             "hello",
         ],
     )
@@ -1794,14 +1676,12 @@ def test_agents_gateway_prompt_renders_structured_json_error_and_exits_nonzero(
     assert result.exit_code == 1
     assert calls == [target]
     assert result.stdout == ""
-    assert json.loads(result.stderr) == {
-        "action": "submit_prompt",
-        "detail": "Gateway prompt rejected because the TUI is not submit-ready.",
-        "error_code": "not_ready",
-        "admission_policy": "ready_only",
-        "sent": False,
-        "status": "error",
-    }
+    if output_format == "--print-json":
+        error = json.loads(result.stderr)["error"]
+        assert error["code"] == "not_ready" and error["operation"] == "control.prompt"
+        assert error["dispatch_outcome"] == "not_sent"
+    else:
+        assert "Inspect the target state" in result.stderr
 
 
 def test_agents_gateway_send_keys_inside_tmux_uses_current_session_resolution(
@@ -2446,7 +2326,8 @@ def test_agents_relaunch_current_session_forwards_chat_session_selection(
     manifest = _prepare_manifest_self(tmp_path, monkeypatch)
     captured: dict[str, object] = {}
 
-    def relaunch(*, chat_session: object) -> SimpleNamespace:
+    def relaunch(*, chat_session: object, full: bool) -> SimpleNamespace:
+        assert full is False
         captured["chat_session"] = chat_session
         return SimpleNamespace(status="ok", detail="Runtime relaunched.")
 
@@ -2539,7 +2420,8 @@ def test_agents_relaunch_explicit_target_forwards_chat_session_selection(
         lambda **kwargs: target,
     )
 
-    def _relaunch_managed_agent(resolved_target, *, relaunch_chat_session=None):
+    def _relaunch_managed_agent(resolved_target, *, relaunch_chat_session=None, full=False):
+        assert full is False
         captured["target"] = resolved_target
         captured["relaunch_chat_session"] = relaunch_chat_session
         return {

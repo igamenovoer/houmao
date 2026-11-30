@@ -120,7 +120,7 @@ Home/status inspection stays read-only and returns context-qualified paths. Nati
 
 The operator registry stores `executor_agents/<agent_id>/record.json` separately from owner-local `live_agents/` and communication-only `external_agents/`. Locators contain identity, profile reference, and the captured execution binding, without copied manifests, queues, credentials, or caller-local control endpoints. The owner's manifest and lifecycle record remain authoritative.
 
-If required startup succeeds and optional gateway auto-attach fails, the owner returns a completed v1 result with the live identity and `gateway_auto_attach_error`. The CLI saves the locator, prints the result, and exits with status `2`. Use the returned agent ID for follow-up controls.
+Managed birth includes the gateway. If gateway startup fails, the owner rolls back the newly created session and publication and reports a failed launch.
 
 An exact ID selects one known logical identity. Friendly names must be unique across managed owner contexts, and a tmux session name alone cannot select a foreign owner. Communication-only imports retain their lifecycle restrictions even when an execution profile shares a name or address. Explicit `--port` retains the existing pair-authority bypass; it grants no execution rights.
 
@@ -157,7 +157,7 @@ A launch that selects `houmao-default` uses a dedicated tmux server shared by th
 
 The first session starts the server lazily. Later launches reuse that address, including after tmux exits when its last session closes. Profile authoring, inspection, and agent cleanup leave the default record untouched. If the existing record or socket is unsafe, the launch reports the selected address or record path for diagnosis. An admitted executor's fixed socket still constrains the selection. Relaunch uses the concrete address and startup permission saved with the agent.
 
-Delegated `agents single ... gateway attach --access-config PATH` sends the lexical path through the saved owner route. The owner opens the private configuration file after target admission. Relative paths are interpreted from that agent's owner-side working directory. Gateway HTTP proof grants access to the selected operation and conveys no execution delegation. [Gateway Access and Remote Deployment](../gateway/operations/access.md)
+Delegated launches pass gateway settings to the execution owner. The owner opens the selected access configuration in its own context. Signed gateway permission grants access to its selected operation. [Gateway Access and Remote Deployment](../gateway/operations/access.md)
 
 Tests use unique isolated sockets and fixture-owned sessions. `TMUX_TMPDIR` alone is insufficient because inherited TMUX/TMUX_PANE can still select an enclosing server. Never use a libtmux server context manager for a user-owned server: exiting that context can destroy the server.
 

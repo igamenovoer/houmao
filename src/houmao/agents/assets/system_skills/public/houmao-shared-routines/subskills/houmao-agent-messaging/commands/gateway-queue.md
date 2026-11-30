@@ -12,7 +12,7 @@ Use this action when the user explicitly requests live-gateway prompt admission,
    - `ready-only`: submit only when the TUI is stably ready and has no provider-native pending prompt; this is the default
    - `if-no-pending`: permit submission while the TUI is busy, but back off when pending input is `yes` or `unknown`
    - `always`: submit regardless of tracked readiness and provider-native pending input
-6. Submit once with `agents single ... gateway prompt` or `agents self gateway prompt` and the selected `--admission-policy`. Use the corresponding `gateway interrupt` path for an interrupt.
+6. Submit once with `agents single ... control prompt` or `agents self control prompt` and the selected `--admission-policy`. Use the corresponding `control interrupt` path for an interrupt.
 7. Use `agents single ... gateway tui state|history` or `agents self gateway tui state|history` when the task needs the exact raw gateway-owned TUI tracker surface before or after prompt control.
 8. Use `agents single ... gateway tui note-prompt` or `agents self gateway tui note-prompt` when the task needs prompt provenance without submitting a prompt.
 9. If the caller is already operating through the pair-managed HTTP API, use the managed-agent gateway routes in `references/managed-agent-http.md`.
@@ -25,7 +25,7 @@ If the request does not map cleanly to this workflow, use the native planning to
 Policy-controlled prompt:
 
 ```text
-<chosen houmao-mgr launcher> agents single --agent-name <name> gateway prompt --admission-policy <ready-only|if-no-pending|always> --prompt "<message>"
+<chosen houmao-mgr launcher> agents single --agent-name <name> control prompt --admission-policy <ready-only|if-no-pending|always> --text "<message>"
 ```
 
 ## Read the Receipt
@@ -42,7 +42,7 @@ The receipt shows `status`, `action`, `admission_policy`, `sent`, and `detail` i
 Queued interrupt:
 
 ```text
-<chosen houmao-mgr launcher> agents single --agent-name <name> gateway interrupt
+<chosen houmao-mgr launcher> agents single --agent-name <name> control interrupt --dispatch queued
 ```
 
 Related gateway-owned TUI inspection:
@@ -57,7 +57,7 @@ Related gateway-owned TUI inspection:
 
 ## Guardrails
 
-- DO NOT silently replace explicit gateway prompt-control work with `agents single ... prompt`, `agents self prompt`, `agents single ... interrupt`, or `agents self interrupt`.
+- Use `--dispatch queued` when the caller requests durable admission. Immediate dispatch uses the supported native admission policy.
 - DO NOT describe direct gateway prompt control as gateway-durable queued work.
 - DO NOT choose `always` unless the caller explicitly wants submission regardless of readiness and pending input.
 - DO NOT promise atomic queue-slot reservation for `if-no-pending`.

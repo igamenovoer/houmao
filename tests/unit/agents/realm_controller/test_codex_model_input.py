@@ -194,3 +194,39 @@ def test_reads_complete_records_from_a_shard_with_an_open_final_frame(tmp_path: 
         started_at_ms=_STARTED_AT,
         requested=frozenset({_DIGEST}),
     )
+
+
+def test_explicit_manager_body_requires_the_correlated_full_model_input() -> None:
+    """Only a complete successful manager result with the same handle matches."""
+    from houmao.agents.realm_controller.backends.codex_model_input import _tool_result_digests
+
+    handle = "msg_team.actualMessage"
+    original = "x" * 50 + "private marker\r\n"
+    digest = hashlib.sha256(("managed-get-body\0" + handle + "\0" + original).encode()).hexdigest()
+    base = f"houmao-mgr agents self chat --instance team get-body {handle}"
+    document = json.dumps({"handle": handle, "body": original, "body_md5": "0" * 32})
+    for command, body, matched in (
+        (base, original, True),
+        (base + " --print-json", document, True),
+        (base + " > export.txt", original, False),
+        (base + " | cat", original, False),
+        (base.replace("get-body", "preview"), original, False),
+        (base, original[:50], False),
+        (base.replace(handle, "msg_team.another"), original, False),
+    ):
+        request = {
+            "input": [
+                {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "selected",
+                    "arguments": json.dumps({"cmd": command}),
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "selected",
+                    "output": "Process exited with code 0\nOutput:\n" + body,
+                },
+            ]
+        }
+        assert bool(list(_tool_result_digests(request, {digest}))) is matched

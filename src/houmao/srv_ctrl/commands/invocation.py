@@ -149,8 +149,8 @@ def show_discovered_help(invocation: ManagerInvocation) -> None:
             click.echo(f"\n{formatter.getvalue().rstrip()}", color=context.color)
 
 
-def show_json_usage_error(error: click.UsageError, invocation: ManagerInvocation) -> None:
-    """Write one JSON usage diagnostic without rendering user-supplied values."""
+def show_usage_error(error: click.UsageError, invocation: ManagerInvocation) -> None:
+    """Render safe, operation-specific corrections in the requested print style."""
 
     command_path = [ctx.info_name for ctx in invocation.contexts if ctx.info_name is not None]
     options = {
@@ -189,6 +189,42 @@ def show_json_usage_error(error: click.UsageError, invocation: ManagerInvocation
     elif invocation.unknown_command:
         reason = "unknown_command"
         message = "Choose a subcommand listed in the help."
+
+    if len(command_path) >= 4 and command_path[1:3] == ["agents", "self"]:
+        from houmao.gateway.plugins.commands import command_error
+        from houmao.srv_ctrl.commands.agents.plugin_commands import InstalledCommand
+
+        command = invocation.contexts[-1].command
+        if command_path[3:] == ["chat"] and isinstance(command, click.Group):
+            command = command.commands.get("members", command)
+        op = command.m_operation if isinstance(command, InstalledCommand) else None
+        if op is not None and isinstance(error, click.NoSuchOption):
+            known = {"--mode", "--group", "--connection-token", "--token", "--instance"}
+            parameter = error.option_name if error.option_name in known else None
+            diagnostic = command_error(op, "unsupported_option", parameter=parameter)
+            diagnostic.update(
+                reason=reason,
+                command_path=command_path,
+                parameters=[parameter] if parameter else [],
+            )
+            if invocation.style == "json":
+                click.echo(json.dumps({"error": diagnostic}), err=True)
+            else:
+                click.echo(f"{diagnostic['message']} See {diagnostic['help_command']}.", err=True)
+            return
+    if (
+        isinstance(error, click.NoSuchOption)
+        and error.option_name == "--unread-only"
+        and command_path[-2:] == ["email", "list"]
+    ):
+        message = "Use --read-state unread."
+        parameters = ["--unread-only"]
+        if invocation.style != "json":
+            click.echo(message, err=True)
+            return
+    if invocation.style != "json":
+        error.show()
+        return
 
     payload = {
         "code": "usage_error",

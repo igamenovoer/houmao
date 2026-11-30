@@ -2,7 +2,7 @@
 
 ## Workflow
 
-1. **Confirm live-only fit and attached gateway**: `/v1/reminders` is in-memory gateway process state that does not survive gateway detach/stop/restart (use self-mail in `houmao-adv-usage-pattern` when restart backlog durability is required).
+1. **Confirm live-only fit and attached gateway**: `/v1/reminders` is in-memory gateway process state that does not survive gateway shutdown or restart (use self-mail in `houmao-adv-usage-pattern` when restart backlog durability is required).
 2. **Recover reminder parameters** from explicit prompt or recent context before mutating:
    - `title` (inspection metadata only; never sent as prompt text on `send_keys` reminders).
    - `mode`: `one_off` or `repeat` (`repeat` requires `interval_seconds`).

@@ -50,6 +50,7 @@ class FixtureGatewayAccess:
     target: GatewayTarget
     private_root: Path
     execution_binding: None = None
+    gateway_mode: Literal["managed", "bare"] = "managed"
 
     @property
     def owner(self) -> GatewayOwner:

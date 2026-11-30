@@ -17,7 +17,7 @@ The gateway is a session-owned FastAPI companion process attached to one runtime
 - When a live gateway exists, it exposes a small HTTP surface, a durable queue, a non-durable ranked reminder surface, and optionally a shared mailbox facade for that same logical session.
 - `houmao-passive-server` is the maintained shared coordination plane and public `/houmao/agents/*` server API surface.
 - When a gateway is attached and healthy, passive-server projects live per-agent state, history, and request admission through the gateway HTTP surface instead of reading local runtime artifacts directly.
-- When no gateway is attached, or when direct fallback is still the safe path, passive-server keeps the public managed-agent routes stable and falls back through registry-driven observation or runtime authority.
+- Managed live operations require the owning gateway. A dead gateway permits persisted inspection. Agents launched with `--no-gateway` can use immediate same-host control and one-off email.
 - Gateway-local health is intentionally separate from managed-agent availability.
 
 ## Key Terms
@@ -48,7 +48,7 @@ The gateway is a session-owned FastAPI companion process attached to one runtime
 - [Gateway Reminders](operations/reminders.md): Understand `/v1/reminders`, ranking and pause semantics, prompt versus send-keys reminder delivery, and the direct live HTTP boundary.
 - [Gateway Access and Remote Deployment](operations/access.md) covers route admission, SSHSIG enrollment, HTTPS publication, and public handoff.
 - [Authenticated Gateway Access Qualification](authenticated-access-acceptance.md) maps the tested access and transport requirements to evidence.
-- [Gateway Mailbox Facade](operations/mailbox-facade.md) covers signed `/v1/mail/*` access, channel selection, and notifier behavior through the shared mailbox abstraction.
+- [Gateway Mailbox Facade](operations/mailbox-facade.md) covers signed `/v1/email/*` access, channel selection, and notifier behavior through the shared mailbox abstraction.
 - [Gateway Mail-Notifier](operations/mail-notifier.md): Background polling loop that checks for open inbox work or unread inbox mail, depending on notifier mode, and submits notification prompts through the gateway request queue with optional runtime appendix guidance, degraded-context policy, and pre-notification compaction.
 - [Notifier-Prompt-Driven Loop Runtime](operations/notifier-prompt-driven-loops.md): Conceptual runtime model for mail-driven loops: notifier prompts wake agents, generated on-event skills process mail, optional on-tick skills run once from the prompt turn, and agents must not wait in-chat.
 

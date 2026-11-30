@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -27,8 +27,6 @@ from houmao.passive_server.headless import HeadlessAgentService
 from houmao.passive_server.models import (
     PassiveAgentActionResponse,
     PassiveHeadlessLaunchRequest,
-    PassiveHeadlessTurnAcceptedResponse,
-    PassiveHeadlessTurnRequest,
 )
 from houmao.passive_server.service import PassiveServerService
 from houmao.server.managed_agents import ManagedHeadlessAuthorityRecord, ManagedHeadlessTurnRecord
@@ -463,48 +461,7 @@ class TestHeadlessLaunch:
 class TestManagedHeadlessRouting:
     """Passive-server routing through authoritative managed headless ids."""
 
-    def test_submit_turn_accepts_custom_published_agent_id(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        svc = _make_service(tmp_path)
-        _seed_managed_handle(
-            svc,
-            tracked_agent_id="tracked-alpha",
-            agent_name="HOUMAO-alpha",
-            agent_id="published-custom",
-        )
-        _populate_discovery(
-            svc,
-            agent_id="published-custom",
-            agent_name="HOUMAO-alpha",
-        )
-        svc.m_headless.submit_turn = MagicMock(
-            return_value=PassiveHeadlessTurnAcceptedResponse(
-                tracked_agent_id="tracked-alpha",
-                turn_id="turn-001",
-                turn_index=1,
-                turn_status="active",
-                detail="accepted",
-            )
-        )
-
-        response = svc.submit_turn(
-            "published-custom",
-            PassiveHeadlessTurnRequest(prompt="hello"),
-        )
-
-        assert response.status == "ok"
-        svc.m_headless.submit_turn.assert_called_once_with(
-            "tracked-alpha",
-            "hello",
-            chat_session=None,
-            execution=None,
-            authorize_effect=ANY,
-        )
-        assert callable(svc.m_headless.submit_turn.call_args.kwargs["authorize_effect"])
-
-    def test_interrupt_and_stop_accept_tracked_and_published_refs(
+    def test_stop_accepts_custom_published_ref(
         self,
         tmp_path: Path,
     ) -> None:
@@ -533,14 +490,10 @@ class TestManagedHeadlessRouting:
             )
         )
 
-        interrupt_response = svc.interrupt_agent("tracked-alpha")
         stop_response = svc.stop_agent("published-custom")
 
-        assert interrupt_response.status == "ok"
         assert stop_response.status == "ok"
-        svc.m_headless.interrupt_managed.assert_called_once_with(
-            "tracked-alpha", authorize_effect=svc._claim_direct_effect
-        )
+        svc.m_headless.interrupt_managed.assert_not_called()
         svc.m_headless.stop_managed.assert_called_once_with(
             "tracked-alpha", authorize_effect=svc._claim_direct_effect
         )

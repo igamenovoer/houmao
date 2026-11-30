@@ -1,5 +1,13 @@
 # CCCC Chat Acceptance Map
 
+## Unified Managed Agent Interfaces
+
+The four-peer discovery run in Group `g_594d38fe0997` completed all 12 directed introductions and 12 linked conversational acknowledgments before the 20-minute CUDA window. During the window the peers exchanged 26 chat events across all 12 routes. After cleanup, the stock CCCC UI displayed all 52 retained chat events. All four CUDA candidates passed five correctness checks. The team selected the second-fastest candidate. The report records the timing, a CLI import error that affected two peers, and the refused first kickoff. [Discovery report](../../../.imsight-arts/project-mgr/agent-driven-testing/reports/20261130-g_594d38fe0997-discovery.md)
+
+The installed-wheel recovery fixture sent a real message, recreated the local trace at the point between provider commit and receipt finalization, then terminated the gateway. In both gateway process modes, `relaunch` verified the native body and CCCC registration, and the original signer recovered the receipt without adding a chat event. The 100-Actor broadcast fixture verified 99 silent read updates, one linked reply, and zero extra prompts from status checks or redelivery. [Installed qualification](../../../scripts/qualification/cccc/installed.py) · [Broadcast qualification](../../../scripts/qualification/cccc/broadcast.py)
+
+One earlier installed run exited after the fifth native send. Its log omitted the failing command. A rerun passed in both process modes, and 12 concurrent acknowledgment and send trials preserved the inbox and history cursors. The fixture now records the failed operation and its error code when available. [Installed qualification driver](../../../scripts/qualification/cccc/installed.py)
+
 ## Message Handles, Progress, and Signing
 
 The handle-based qualification used CCCC revision `d12732ebd6dfdbc260a59a286bd5e510d04d4832` and receiver patch 0005 digest `3e937446d4459c6c4aba552593b1c0b6535caf928f1a6a6f1b6d835b9a279380`. The isolated receiver executable digest was `f372700771bdd140e7eb6f2c5d517481720d5b9f98c64f84923992f12238a8a8`. The stock daemon accepted and recovered Houmao's vendor event through native ledger operations. [Qualification commands](../../../scripts/qualification/cccc/README.md) · [Native Status Tests](../../../tests/integration/cccc/test_native_progress.py)

@@ -121,8 +121,8 @@ def qualify(args: argparse.Namespace) -> dict[str, object]:
             assert attached.status_code == 200, "normal-account attachment failed"
             active = attached.json()
             binding_id = active["binding_id"]
-            page = http.post(
-                "/v1/mail/online/list", json={"expected_binding_id": binding_id, "limit": 2}
+            page = http.get(
+                "/v1/email/online/messages", params={"expected_binding_id": binding_id, "limit": 2}
             )
             assert page.status_code == 200 and all(
                 m["body_text"] is None for m in page.json()["messages"]

@@ -31,6 +31,7 @@ from houmao.gateway.access import (
 )
 from houmao.gateway.authorization_models import Permission
 from houmao.gateway.file_edits.contracts import MAX_FILE_REQUEST_BYTES
+from houmao.gateway.operations import email_query_error
 from houmao.gateway.operations import CORE_OPERATIONS, CORE_TERMINAL_WEBSOCKETS, GatewayOperation
 from houmao.gateway.owner_authority import BACKING_HEADER, RELAY_HEADER
 from houmao.gateway.terminal_entry_contracts import (
@@ -44,7 +45,7 @@ CHALLENGE_INPUT_LIMIT = 16 * 1024
 _SIGNED_BODY_LIMIT = 16 * 1024 * 1024
 _PROOF_HEADERS = (CHALLENGE_HEADER, SIGNATURE_HEADER, RELAY_HEADER, BACKING_HEADER)
 _CREDENTIAL_HEADERS = frozenset(header.lower().encode("ascii") for header in _PROOF_HEADERS)
-_PUBLIC_INPUT_PATHS = frozenset({"/v1/messages", "/v1/public/prompt"})
+_PUBLIC_INPUT_PATHS = frozenset({"/v1/public/notices", "/v1/public/prompt"})
 
 
 class GatewayAdmission(Protocol):
@@ -105,10 +106,16 @@ def validate_core_gateway_routes(routes: list[object]) -> None:
     _classified_routes(routes, plugin_routes=False)
 
 
-def _plugin_operation(path: str, resource: str, action: str) -> GatewayOperation:
+def _plugin_operation(
+    path: str, resource: str, action: str, additional: tuple[str, ...] = ()
+) -> GatewayOperation:
     """Preserve the host's exact instance and action in middleware admission."""
 
-    return GatewayOperation(path, Permission(resource=resource, action=action))
+    return GatewayOperation(
+        path,
+        Permission(resource=resource, action=action),
+        additional_permissions=tuple(Permission(resource=resource, action=a) for a in additional),
+    )
 
 
 class GatewayAdmissionMiddleware:
@@ -154,12 +161,17 @@ class GatewayAdmissionMiddleware:
                 selected = self.m_plugin_host.route_permission(scope)
                 if selected is None or selected.action != operation.selector:
                     raise GatewayError("Published plugin route lost its authorization declaration.")
-                return _plugin_operation(operation.path, selected.resource, selected.action)
+                return _plugin_operation(
+                    operation.path, selected.resource, selected.action, selected.additional_actions
+                )
             return operation.bind_channel(params.get("channel"))
         unavailable = self.m_plugin_host.route_permission(scope)
         if unavailable is not None:
             return _plugin_operation(
-                "/v1/plugins/{instance_id}/{operation}", unavailable.resource, unavailable.action
+                "/v1/plugins/{instance_id}/{operation}",
+                unavailable.resource,
+                unavailable.action,
+                unavailable.additional_actions,
             )
         return None
 
@@ -232,6 +244,7 @@ class GatewayAdmissionMiddleware:
                     proof=proof,
                     body=body,
                 )
+                operation.validate_admitted_input(body, request_binding.query)
         except GatewayAccessError as error:
             await self._reject(operation, error, scope, receive, send)
             return
@@ -333,6 +346,12 @@ def gateway_access_error_response(
 ) -> JSONResponse:
     """Return an access error with a safe challenge locator for HTTP 401."""
 
+    if error.code in {"email_list_body", "invalid_email_query"}:
+        return JSONResponse(
+            status_code=422,
+            content=email_query_error(error.code),
+            headers={"Cache-Control": "no-store"},
+        )
     detail: dict[str, object] = {"error_code": error.code}
     headers = {"Cache-Control": "no-store"}
     if error.code in {"owner_local_web_entry_required", "direct_terminal_access_required"}:

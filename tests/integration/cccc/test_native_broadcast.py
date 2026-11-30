@@ -284,16 +284,17 @@ def test_broadcast_ack_progress_and_retries_are_silent(
             async with gateway("sender") as (author_plugin, author):
                 sent = _document(
                     await author.post(
-                        "/chat/send",
+                        "/chat/messages",
                         json={
-                            "connection_token": author_plugin.m_connection_token,
+                            "request_reply": True,
                             "operation_id": uuid4().hex,
                             "to": recipients,
                             "text": "Please inspect the fixture.",
                         },
                     )
-                )["event"]
-                event_id = sent["id"]
+                )
+                assert sent["status"] == "stored"
+                event_id = author_plugin._handle_event_id(sent["handle"])
                 slots = asyncio.Semaphore(8)
 
                 async def acknowledge_and_report(actor: str) -> None:
@@ -303,17 +304,17 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                         before = await _covered(peer_plugin)
                         assert before["unread_count"] == 1 and prompts.count(actor) == 1
                         (header,) = _document(await peer.get("/chat/inbox"))["messages"]
-                        assert header["event_id"] == event_id
-                        target = {"handle": header["handle"]}
-                        ack = _document(await peer.post("/chat/ack", json=target))
-                        assert ack == {"event_id": event_id, "acknowledged": True}
+                        assert peer_plugin._handle_event_id(header["handle"]) == event_id
+                        target = "/chat/messages/" + header["handle"]
+                        ack = _document(await peer.put(target + "/read"))
+                        assert ack == {"handle": header["handle"], "status": "read"}
                         cleared = await _status(peer_plugin)
                         assert cleared["unread_count"] == 0
                         assert cleared["watermark"] == before["watermark"]
-                        report = _document(await peer.post("/chat/processed", json=target))
-                        assert report["recorded"] is True
-                        assert _document(await peer.post("/chat/ack", json=target)) == ack
-                        assert _document(await peer.post("/chat/processed", json=target)) == report
+                        report = _document(await peer.put(target + "/processed"))
+                        assert report["status"] == "processed"
+                        assert _document(await peer.put(target + "/read")) == ack
+                        assert _document(await peer.put(target + "/processed")) == report
                         assert await _status(peer_plugin) == cleared
 
                 async with asyncio.TaskGroup() as tasks:
@@ -325,7 +326,7 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                         "/chat/retry",
                         json={
                             "expected_binding_id": author_plugin._context().binding_id,
-                            "event_ref": sent["event_ref"],
+                            "handle": sent["handle"],
                             "actor_ids": recipients,
                         },
                     )
@@ -334,7 +335,7 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                 assert all(row["inbox_state"] == "available_read" for row in retry["deliveries"])
                 combined = _document(
                     await author.get(
-                        "/chat/deliveries", params={"handle": sent["handle"], "limit": 100}
+                        "/chat/messages/" + sent["handle"] + "/progress", params={"limit": 100}
                     )
                 )
                 assert combined["progress"]["counts"]["processed"] == 99
@@ -354,9 +355,8 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                     seen_cursors.add(cursor)
                     page = _document(
                         await author.get(
-                            "/chat/deliveries",
+                            "/chat/messages/" + sent["handle"] + "/progress",
                             params={
-                                "handle": sent["handle"],
                                 "limit": 100,
                                 "cursor": cursor,
                             },
@@ -376,9 +376,8 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                     async with slots:
                         view = _document(
                             await author.get(
-                                "/chat/deliveries",
+                                "/chat/messages/" + sent["handle"] + "/progress",
                                 params={
-                                    "handle": sent["handle"],
                                     "recipient": actor,
                                     "limit": 100,
                                 },
@@ -417,34 +416,31 @@ def test_broadcast_ack_progress_and_retries_are_silent(
                 async with gateway(recipients[0]) as (peer_plugin, peer):
                     cleared = await _status(peer_plugin)
                     assert cleared["unread_count"] == 0 and cleared["retry_pending"] is False
-                    exact = _document(
-                        await peer.get("/chat/history", params={"event_id": event_id})
-                    )
+                    exact = _document(await peer.get("/chat/history", params={"limit": 1}))
                     handle = exact["messages"][0]["handle"]
                     response = _document(
                         await peer.post(
-                            "/chat/reply",
+                            "/chat/messages/" + handle + "/replies",
                             json={
-                                "handle": handle,
                                 "operation_id": uuid4().hex,
                                 "text": "I checked the fixture.",
                             },
                         )
                     )
-                    reply = response["event"]
+                    assert response["status"] == "stored"
+                    native = await peer_plugin._call("chat.history", {"limit": 1})
+                    (reply,) = native["messages"]
+                    assert reply["id"] == peer_plugin._handle_event_id(response["handle"])
                     assert reply["data"]["reply_to"] == event_id
-                    assert [row["actor_id"] for row in response["deliveries"]] == ["sender"]
+                    assert reply["data"]["to"] == ["sender"]
                     await _covered(author_plugin)
                     expected_prompts["sender"] = 1
                     assert Counter(prompts) == expected_prompts
                     (header,) = _document(await author.get("/chat/inbox"))["messages"]
-                    assert header["event_id"] == reply["id"]
-                    target = {"handle": header["handle"]}
-                    assert (
-                        _document(await author.post("/chat/ack", json=target))["event_id"]
-                        == reply["id"]
-                    )
-                    assert _document(await author.post("/chat/ack", json=target))["acknowledged"]
+                    assert author_plugin._handle_event_id(header["handle"]) == reply["id"]
+                    target = "/chat/messages/" + header["handle"]
+                    assert _document(await author.put(target + "/read"))["status"] == "read"
+                    assert _document(await author.put(target + "/read"))["status"] == "read"
                     assert (await _status(author_plugin))["unread_count"] == 0
                     assert await _status(peer_plugin) == cleared
 

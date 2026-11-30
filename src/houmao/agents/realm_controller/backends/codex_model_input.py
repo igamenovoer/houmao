@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from select import select
 import shutil
+import shlex
 import stat
 from struct import Struct
 import subprocess
@@ -355,12 +356,56 @@ def _bounded_decode(decoder: subprocess.Popen[bytes], deadline: float) -> bytes:
     return b""
 
 
+def _body_command_handle(call: dict[str, Any]) -> str | None:
+    """Accept a single foreground manager get-body command correlated by native call ID."""
+    if (
+        call.get("type") != "function_call"
+        or str(call.get("name")).split(".")[-1] != "exec_command"
+    ):
+        return None
+    try:
+        args = json.loads(call["arguments"])
+        command = args["cmd"]
+        if not isinstance(command, str) or any(char in command for char in "|;&><`$\n"):
+            return None
+        words = [
+            word
+            for word in shlex.split(command)
+            if word not in {"--print-json", "--print-plain", "--print-fancy"}
+        ]
+        if (
+            not words
+            or Path(words[0]).name != "houmao-mgr"
+            or words[1:4] != ["agents", "self", "chat"]
+        ):
+            return None
+        tail = words[4:]
+        if tail[:1] == ["--instance"] and len(tail) >= 2:
+            tail = tail[2:]
+        if (
+            len(tail) == 2
+            and tail[0] == "get-body"
+            and re.fullmatch(r"msg_[a-z][a-z0-9-]{0,62}\.[A-Za-z0-9_-]{1,128}", tail[1])
+        ):
+            return tail[1]
+    except (KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
 def _tool_result_digests(request: object, requested: Set[str]) -> Iterator[str]:
     """Match complete JSON objects from successful command results in model input."""
 
     if not isinstance(request, dict) or not isinstance(request.get("input"), list):
         return
     decoder = json.JSONDecoder()
+    selections = {
+        call["call_id"]: _body_command_handle(call)
+        for call in request["input"]
+        if isinstance(call, dict)
+        and call.get("type") == "function_call"
+        and isinstance(call.get("call_id"), str)
+    }
     for item in request["input"]:
         if not isinstance(item, dict) or item.get("type") != "function_call_output":
             continue
@@ -370,6 +415,28 @@ def _tool_result_digests(request: object, requested: Set[str]) -> Iterator[str]:
         header, marker, text = output.partition("\nOutput:\n")
         if not marker or "Process exited with code 0" not in header.splitlines():
             continue
+        call_id = item.get("call_id")
+        handle = selections.get(call_id) if isinstance(call_id, str) else None
+        if handle is not None:
+            candidates = [text]
+            try:
+                document = json.loads(text)
+                if (
+                    isinstance(document, dict)
+                    and document.get("handle") == handle
+                    and isinstance(document.get("body"), str)
+                ):
+                    candidates.append(document["body"])
+            except (ValueError, RecursionError):
+                pass
+            for content in candidates:
+                try:
+                    data = ("managed-get-body\0" + handle + "\0" + content).encode()
+                except UnicodeEncodeError:
+                    continue
+                match = hashlib.sha256(data).hexdigest()
+                if match in requested:
+                    yield match
         for start in islice(_JSON_LINE.finditer(text), 64):
             try:
                 value, _ = decoder.raw_decode(text, start.end())

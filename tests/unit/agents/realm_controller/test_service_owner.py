@@ -176,7 +176,9 @@ def test_service_publishes_before_starting_private_supervisor(
     assert not list(tmp_path.glob("service/*/startup.json"))
 
 
-def _owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ServiceOwner, _Peer, Path]:
+def _owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, bare: bool = False
+) -> tuple[ServiceOwner, _Peer, Path]:
     """Supply the registry authority and use the real request permission at both boundaries."""
 
     manifest = tmp_path / "manifest.json"
@@ -198,6 +200,7 @@ def _owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ServiceOwne
         service_incarnation="incarnation",
     )
     authority = SimpleNamespace(
+        gateway_mode="bare" if bare else "managed",
         runtime=SimpleNamespace(session_id="runtime"),
         backend="dsh_acp",
         mode="service",
@@ -213,6 +216,31 @@ def _owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ServiceOwne
     monkeypatch.setattr(OwnerPromptClaim, "handoff", lambda _: None)
     monkeypatch.setattr(OwnerPromptClaim, "finish", lambda *a, **k: None)
     return ServiceOwner(config, peer), peer, manifest
+
+
+def test_bare_service_uses_native_admission_without_owner_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller/generation guard remains mandatory when the native service owns admission."""
+
+    owner, peer, manifest = _owner(tmp_path, monkeypatch, bare=True)
+    for method in ("active", "handoff", "finish"):
+        monkeypatch.setattr(
+            OwnerPromptClaim,
+            method,
+            lambda *a, **kw: pytest.fail("bare request touched the gateway ledger"),
+        )
+    _grant(manifest, "one-off")
+    peer.m_allow_write.set()
+    peer.m_finish.set()
+    response = owner.handle(
+        _request("prompt", attempt="one-off", prompt="literal"),
+        caller_pid=os.getpid(),
+        emit=lambda _: None,
+    )
+    assert response["request"]["state"] == "completed"
+    assert peer.m_submitted == ["one-off"]
+    assert not (manifest.parent / "gateway" / "queue.sqlite").exists()
 
 
 def _grant(manifest: Path, attempt: str) -> HeadlessDispatchControl:

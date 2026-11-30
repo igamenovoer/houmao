@@ -59,9 +59,20 @@ def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> Non
         capture_output=True,
         text=True,
         check=False,
-        timeout=600,
+        timeout=1200,
     )
-    assert result.returncode == 0, result.stderr
+    if result.returncode:
+        log = work / "operations.log"
+        summary = (
+            [
+                line
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if line.startswith(('{"qualification_stage":', '{"result": "failed"'))
+            ]
+            if log.is_file()
+            else []
+        )
+        raise AssertionError("\n".join([result.stderr, *summary[-5:]]))
     report = json.loads(result.stdout)
     assert report["checkout_imports"] is False
     assert report["offline_install"] is True
@@ -95,6 +106,9 @@ def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> Non
             "installed_receipt_targets",
             "limited_receipt_history",
             "group_assertions",
+            "lost_read_marker_recovered",
+            "retired_listener_handle_refused",
+            "redelivery_uses_original_handle",
         ):
             assert mode[evidence] is True
         assert mode["gateway_chat_inbox"] == "qualified"

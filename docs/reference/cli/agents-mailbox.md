@@ -31,7 +31,7 @@ A confirmed registry claim can precede local publication. Inspect status and rep
 
 ## Offline Status and Leave
 
-`mailbox offline status` reports configured membership, binding ID, revision, and activation state without protected credential references. The ordinary `mail status` and `mail resolve-live` commands summarize both channels and canonical mail identity.
+`mailbox offline status` reports configured membership, binding ID, revision, and activation state without protected credential references. The ordinary `email status` and `email resolve-live` commands summarize both channels and canonical mail identity.
 
 `mailbox offline leave --mode deactivate` explicitly releases routing while retaining history under the previous registration. `--mode purge` selects the supported local removal policy. A remote member uses its scoped release API. A later owner receives a fresh registration and cannot inherit private views or historical references. Stopping a body, losing a gateway, or attaching online mail never releases offline membership.
 
@@ -40,8 +40,8 @@ A confirmed registry claim can precede local publication. Inspect status and rep
 Use explicit channel selection after joining:
 
 ```bash
-houmao-mgr agents single --agent-id <id> mail status
-houmao-mgr agents single --agent-id <id> mail list --channel offline
+houmao-mgr agents single --agent-id <id> email status
+houmao-mgr agents single --agent-id <id> email list --channel offline
 houmao-mgr agents single --agent-id <id> gateway mail-notifier enable --channel offline --interval-seconds 60
 ```
 
@@ -52,7 +52,7 @@ Offline and online mail remain separate. There is no forwarding or delivery fall
 Online controls require the agent's live gateway companion. They attach a normal existing account without management authorization, provisioning, password rotation, or body restart:
 
 ```bash
-houmao-mgr agents single --agent-id <id> gateway attach
+houmao-mgr agents single --agent-id <id> gateway status
 houmao-mgr agents single --agent-id <id> mailbox online status
 houmao-mgr agents single --agent-id <id> mailbox online attach \
   --address alice@example.com --login-identity alice-login \

@@ -73,4 +73,4 @@ The passive server projects these routes under `/houmao/agents/{agent_ref}/gatew
 
 Scoped manager and passive-server calls verify the gateway's native identity against their selected authority before refresh. `GatewayClient.bind_native_home()` carries an `If-Match` precondition on later native-home/common-state/refresh requests and verifies returned identities. A reused port or changed incarnation fails explicitly instead of selecting another agent. Direct endpoint clients can bind the descriptor returned by `get_native_home()` before issuing their next request; the precondition supplies no replacement identity or launch authority.
 
-Local manager inspection can operate from qualified active local authority without a live gateway. Mutating native reload requires explicit gateway attachment. Neither local inspection nor a missing-gateway refusal implicitly starts a gateway or repairs the agent.
+An explicitly bare agent can expose qualified local observations. Managed agents use their gateway for live observation and mutation. Recover a dead gateway before requesting native reload.

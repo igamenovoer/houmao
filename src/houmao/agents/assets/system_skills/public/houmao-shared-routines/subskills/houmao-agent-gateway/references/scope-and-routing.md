@@ -18,7 +18,7 @@ Use `houmao-shared-routines->houmao-agent-gateway` when the task is about the ma
 
 ## Use This Skill For
 
-- attach, detach, or inspect the live gateway
+- inspect gateway state and recover a dead managed gateway
 - manifest-first current-session gateway discovery
 - owner-local one-time browser entry links for live managed Web agents
 - gateway-owned prompt control, queued requests, raw key delivery, TUI inspection, or headless control
@@ -36,7 +36,7 @@ Use `houmao-shared-routines->houmao-agent-gateway` when the task is about the ma
 - `houmao-shared-routines->houmao-process-emails-via-gateway`
   one notifier-driven open-mail processing round
 - `houmao-shared-routines->houmao-agent-email-comms`
-  unified mailbox operations, the exact shared `/v1/mail/*` route contract, and gateway-backed or no-gateway fallback detail
+  unified mailbox operations, the exact shared `/v1/email/*` route contract, and gateway-backed or bare-mode email detail
 - `houmao-shared-routines->houmao-agent-access`
   retained policy, live administrator roster, peer identity, and independently signed requests
 - `houmao-shared-routines->houmao-agent-files`
@@ -47,5 +47,5 @@ Use `houmao-shared-routines->houmao-agent-gateway` when the task is about the ma
 - Current-session managed identity is manifest-first: `HOUMAO_MANIFEST_PATH`, then `HOUMAO_AGENT_ID`.
 - Live gateway env (`HOUMAO_AGENT_GATEWAY_HOST` and `HOUMAO_AGENT_GATEWAY_PORT`) is for live direct gateway control only.
 - Direct protected operations require the selected target's current binding and the applicable caller proof. Endpoint discovery supplies coordinates.
-- Exact live mailbox `gateway.base_url` should come from `houmao-mgr agents self mail resolve-live`, `houmao-mgr agents single ... mail resolve-live`, or the matching managed-agent HTTP resolver.
+- Exact live mailbox `gateway.base_url` should come from `houmao-mgr agents self email resolve-live`, `houmao-mgr agents single ... email resolve-live`, or the matching managed-agent HTTP resolver.
 - `HOUMAO_GATEWAY_ATTACH_PATH` and `HOUMAO_GATEWAY_ROOT` are retired from the supported public discovery contract.

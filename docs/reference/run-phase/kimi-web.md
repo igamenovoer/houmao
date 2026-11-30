@@ -5,7 +5,7 @@ Select `--mode web` with Kimi Code 2.6.0 or later. Houmao supervises `kimi web -
 ```bash
 houmao-mgr project agents launch --profile kimi-lab --mode web
 houmao-mgr --print-json agents single --agent-id "$agent_id" open-browser
-houmao-mgr agents single --agent-id "$agent_id" prompt --prompt 'Inspect the workspace.'
+houmao-mgr agents single --agent-id "$agent_id" control prompt --text 'Inspect the workspace.'
 ```
 
 The browser command reports the owner-local action with the same outcome fields in text and JSON.
@@ -30,8 +30,8 @@ After submission, the default Kimi Web prompt call waits for the native journal 
 
 The Kimi Web journal records command results and summaries of model requests. CCCC's presentation milestone stays unknown because those summaries omit the identities and contents of the exact messages sent to the model.
 
-Select the model and permission posture at launch. Unattended startup requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native settings. Houmao applies the resolved mode to the exact native browser session before publishing it on fresh launch and explicit relaunch. Browser changes to the live permission mode persist through observation and gateway reattachment.
+Select the model and permission posture at launch. Unattended startup requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native settings. Houmao applies the resolved mode to the exact native browser session before publishing it on fresh launch and explicit relaunch. Browser changes to the live permission mode persist through observation and verified gateway recovery.
 
 ## Host Lifetime
 
-Gateway detach leaves the owned Kimi Web process and browser session open. The next gateway verifies the same host and exact native conversation. Stop closes the owned process. Set `--chat-session-mode exact --chat-session-id "$native_session_id"` on an explicit relaunch to preserve the conversation.
+A failed gateway limits the managed agent to saved observations until relaunch. The next gateway verifies the same host and exact native conversation. Stop closes the owned process. Set `--chat-session-mode exact --chat-session-id "$native_session_id"` on an explicit relaunch to preserve the conversation.

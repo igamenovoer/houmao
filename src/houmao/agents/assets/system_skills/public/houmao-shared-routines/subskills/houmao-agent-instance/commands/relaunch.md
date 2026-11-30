@@ -20,7 +20,7 @@ metadata:
 2. **Resolve target scope**: use `agents self relaunch` only when clearly requested from inside the owning managed tmux session; otherwise require explicit `--agent-id` or `--agent-name` on `agents single`.
 3. **Apply `--chat-session-mode` conservatively**: omit chat-session flags to honor the stored profile relaunch policy (or `new` default); pass `--chat-session-mode [new|tool_last_or_new|exact]` (plus `--chat-session-id <id>` for `exact`) only when explicitly requested.
 4. **Run the `relaunch` command** and, when reviving a stopped record, state clearly that the existing managed-agent identity was revived on its recorded birth `--tmux-server` socket and run mode rather than freshly launched.
-5. **Re-attach DSH ACP / Web gateway companions when needed**: if a relaunched DSH (`service` or `web` ACP-backed) session had an attached gateway companion whose live upstream session handle changed across relaunch, run `gateway detach` followed by `gateway attach` via `houmao-shared-routines->houmao-agent-gateway->lifecycle()` so the gateway re-binds the revived session cleanly.
+5. **Verify recovery** with the scoped state command. Managed relaunch restores the gateway. Use `--full` when a new generation and signing key are required.
 
 If the request does not map cleanly to these steps, use the native planning tool to build a step-by-step plan from [../SKILL-MAIN.md](../SKILL-MAIN.md) and the user request, then execute the plan.
 

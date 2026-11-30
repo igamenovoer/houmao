@@ -241,7 +241,7 @@ Field semantics:
 - `pair_api_base_url`: normalized remote `houmao-passive-server` URL.
 - `remote_agent_ref`: id or name sent to the remote pair authority.
 - `gateway_expected`: whether register and verify require remote gateway status to be reachable.
-- `lifecycle_owner`: always `remote`; local commands must not stop, relaunch, clean, attach, or detach the remote lifecycle.
+- `lifecycle_owner`: always `remote`; local commands must not stop, relaunch, or clean the remote lifecycle.
 - `cached_identity`: remote identity snapshot used for local listing without remote polling.
 
 Registration and verification contact the remote passive server, resolve `remote_agent_ref`, and refresh `cached_identity` plus `verified_at_utc`. Cleanup of stale local lifecycle records only scans `live_agents/`; valid external records are preserved until `houmao-mgr agents external remove` deletes the local import.

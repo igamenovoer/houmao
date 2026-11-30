@@ -67,7 +67,7 @@ def test_gateway_live_controls_require_revision_and_preserve_body(
     )
     assert binding is not None and binding.jmap_url == "http://mail.internal:10080/.well-known/jmap"
     assert client.put("/v1/mail/online/binding", json=request).status_code == 409
-    assert client.get("/v1/mail/status").json()["canonical_mail_identity"] == {
+    assert client.get("/v1/email/status").json()["canonical_mail_identity"] == {
         "channel": "online",
         "address": "alice@example.test",
     }
@@ -300,7 +300,7 @@ def test_gateway_preserves_uncertain_send_receipt_in_old_binding(
         },
     ).json()
     response = client.post(
-        "/v1/mail/online/send",
+        "/v1/email/online/send",
         json={
             "schema_version": 3,
             "expected_binding_id": attached["binding_id"],

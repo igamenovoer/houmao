@@ -4,7 +4,7 @@ Select `--mode service` with Codex CLI 0.169.0 or later. Houmao starts a private
 
 ```bash
 houmao-mgr project agents launch --profile codex-lab --mode service
-houmao-mgr agents single --agent-id "$agent_id" prompt --prompt 'Inspect the current workspace.'
+houmao-mgr agents single --agent-id "$agent_id" control prompt --text 'Inspect the current workspace.'
 houmao-mgr agents single --agent-id "$agent_id" state
 ```
 
@@ -31,16 +31,14 @@ Qualified managed usage comes from the native rollout's response records for the
 
 To observe when an addressed CCCC message reaches the model through a command result, set `CODEX_ROLLOUT_TRACE_ROOT` in the launch environment to an existing owner-private directory. Codex writes native traces to that directory, including prompt and tool content. The gateway checks successful provider requests for the current service incarnation and shares only matching evidence IDs with the plugin. Supported compressed trace bundles require the local `zstd` executable. Missing, incomplete, oversized, or unsupported native evidence leaves the presentation milestone unknown.
 
-## Detach and Exact Resume
+## Exact Resume
 
-Gateway detach leaves the native connection under the owner. `interrupt` targets the current turn on the recorded thread. Stop closes the owned process. Exact relaunch establishes a new service incarnation after verifying the saved native thread and its workspace in the private home.
+A failed gateway limits the managed agent to saved observations until relaunch. `interrupt` targets the current turn on the recorded thread. Stop closes the owned process. Exact relaunch establishes a new service incarnation after verifying the saved native thread and its workspace in the private home.
 
 ```bash
-houmao-mgr agents single --agent-id "$agent_id" gateway detach
 houmao-mgr agents single --agent-id "$agent_id" stop
 houmao-mgr agents single --agent-id "$agent_id" relaunch \
   --chat-session-mode exact --chat-session-id "$native_thread_id"
-houmao-mgr agents single --agent-id "$agent_id" gateway attach --background
 ```
 
 Retired app-server manifests require a fresh managed launch. The current owner proves its identity through its saved incarnation, generation, native thread, and private channel. [Gateway Access and Enrollment](../gateway/operations/access.md).

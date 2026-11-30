@@ -1,6 +1,6 @@
 # Online Mail Resolver Fields
 
-Read `mailboxes.online` from `houmao-mgr agents self mail resolve-live`, or the explicitly targeted `agents single` equivalent. The slot contains `revision`, optional `binding`, and safe `availability` information. A configured Stalwart binding contains `agent_id`, `channel=online`, `binding_id`, `address`, and `transport=stalwart`.
+Read `mailboxes.online` from `houmao-mgr agents self email resolve-live`, or the explicitly targeted `agents single` equivalent. The slot contains `revision`, optional `binding`, and safe `availability` information. A configured Stalwart binding contains `agent_id`, `channel=online`, `binding_id`, `address`, and `transport=stalwart`.
 
 The resolver does not expose a password, credential-file path, login secret, or management credential. Gateway and manager execution own provider access. An agent performing ordinary mail work must not open runtime manifests or hunt for provider credentials.
 

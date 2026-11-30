@@ -2028,6 +2028,15 @@
         }
       ],
       "default": null
+    },
+    "gateway_mode": {
+      "enum": [
+        "managed",
+        "bare"
+      ],
+      "default": "managed",
+      "title": "Gateway Mode",
+      "type": "string"
     }
   },
   "required": [

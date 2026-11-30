@@ -14,6 +14,8 @@ import re
 import secrets
 import stat
 import shlex
+import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -27,9 +29,10 @@ from pathlib import Path
 from statistics import geometric_mean
 from threading import Event
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
+
+from discovery import audit_inputs, commands_seen, exchange
 
 BUNDLE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -389,48 +392,89 @@ def live_observation(meta: dict[str, Any], peer: str) -> dict[str, Any]:
 
 
 def cccc_json(meta: dict[str, Any], peer: str, arguments: list[str]) -> dict[str, Any]:
-    """Run one local houmao-cccc CLI command against a peer's gateway."""
-    run_dir, _ = peer_run(meta, peer)
-    command = [str(cccc_path()), "--gateway-url", str(meta["gateways"][peer]), *arguments]
-    result = subprocess.run(
-        command, env=run_env(run_dir), capture_output=True, text=True, check=False, timeout=60
-    )
-    if result.returncode != 0:
-        raise LabError(
-            f"houmao-cccc {arguments[0]} failed for peer {peer}: "
-            f"{(result.stdout or result.stderr).strip()}"
+    """Inspect a gateway integration or its receiver using explicit observer authority."""
+    base = "/v1/plugins/cccc"
+    if arguments[0] in {"binding", "capabilities"}:
+        return gateway_get(meta, peer, base + "/" + arguments[0])
+    if arguments[0] == "members":
+        return gateway_get(meta, peer, base + "/chat/members")
+    if arguments[:2] == ["connection", "disconnect"]:
+        return plugin_write(
+            meta,
+            peer,
+            "/connection/disconnect",
+            {"expected_binding_id": meta["bindings"][peer]["binding_id"]},
         )
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        raise LabError("houmao-cccc returned non-JSON output") from exc
-    if not isinstance(payload, dict):
-        raise LabError("houmao-cccc returned an unexpected JSON shape")
-    return payload
+    if arguments[:2] == ["chat", "deliveries"]:
+        index = (
+            arguments.index("--event-ref")
+            if "--event-ref" in arguments
+            else arguments.index("--event-id")
+        )
+        return receiver_read(
+            meta, peer, "chat.deliveries", {"event_id": arguments[index + 1], "limit": 100}
+        )
+    raise LabError("Unsupported observer operation")
+
+
+def plugin_write(
+    meta: dict[str, Any], peer: str, path: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    """Use the selected test gateway for operator control."""
+    response = httpx.post(
+        str(meta["gateways"][peer]) + "/v1/plugins/cccc" + path,
+        json=body,
+        trust_env=False,
+        timeout=20,
+    )
+    response.raise_for_status()
+    return dict(response.json())
+
+
+def receiver_read(
+    meta: dict[str, Any], peer: str, name: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    """Inspect retained native facts independently of the peer's manager output."""
+    if name not in {"chat.history", "chat.deliveries"}:
+        raise LabError("Observer requires a read-only receiver operation")
+    import asyncio
+    from houmao_cccc.client import ProviderClient
+    from houmao_cccc.direct import load_direct_profile
+
+    config, token = load_direct_profile(
+        Path(meta["grants"][peer]["credential_file"]),
+        agent_id=meta["agent_ids"][peer],
+        timeout_seconds=20,
+    )
+
+    async def read() -> dict[str, Any]:
+        """Check the original Actor before one private receiver read."""
+        client = ProviderClient.from_credentials(config, token)
+        try:
+            await client.verify_binding()
+            return await client.request(name, args)
+        finally:
+            await client.aclose()
+
+    return asyncio.run(read())
 
 
 def iter_history(meta: dict[str, Any], peer: str, *, limit: int = 20) -> Iterator[dict[str, Any]]:
-    """Read one Actor's history newest first, keeping its cursor and page size together."""
-    query = ["chat", "history", "--limit", str(limit)]
-    arguments = query
-    seen_cursors: set[str] = set()
+    """Page the original Actor's retained events for independent test scoring."""
+    query: dict[str, Any] = {"limit": limit}
+    seen: set[str] = set()
     while True:
-        page = cccc_json(meta, peer, arguments)
-        messages = page.get("messages")
-        if not isinstance(messages, list) or not isinstance(page.get("has_more"), bool):
-            raise LabError(f"Invalid CCCC history page for {peer}")
-        for message in messages:
-            event_id = message.get("event_id") if isinstance(message, dict) else None
-            if not isinstance(event_id, str) or not event_id:
-                raise LabError(f"CCCC history for {peer} contains a message without an event ID")
-            yield message
-        if not page["has_more"]:
+        page = receiver_read(meta, peer, "chat.history", query)
+        for event in page["messages"]:
+            if not isinstance(event.get("id"), str) or event["id"] in seen:
+                raise LabError("Native history did not advance")
+            seen.add(event["id"])
+            yield {**event, "event_id": event["id"], "event_ref": event["id"]}
+        if not page.get("has_more"):
             return
-        cursor = page.get("cursor")
-        if not messages or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-            raise LabError(f"CCCC history pagination did not advance for {peer}")
-        seen_cursors.add(cursor)
-        arguments = [*query, "--cursor", cursor]
+        if not page["messages"]:
+            raise LabError("Native history is incomplete")
+        query["before_event_id"] = page["messages"][-1]["id"]
 
 
 def body_snapshot(run_dir: Path) -> dict[str, Any]:
@@ -656,7 +700,7 @@ def progress_configuration(
 
 
 def command_configure(args: argparse.Namespace) -> int:
-    """Provision one 4-actor CCCC Group, seed the CUDA workspace, and attach gateways."""
+    """Provision the Group and launch each prepared fixture with its Actor registration."""
     manifest = load_manifest(args.manifest, args.problem)
     gpu_info = detect_gpu_arch(manifest["cuda"]["arch_config"])
     manifest["resolved_gpu"] = gpu_info
@@ -669,7 +713,12 @@ def command_configure(args: argparse.Namespace) -> int:
         ).resolve()
         for peer in _PEERS
     }
-    runs = {peer: load_run(path) for peer, path in run_dirs.items()}
+    runs = {
+        peer: read_json(path / "run.json", label="prepared fixture")
+        for peer, path in run_dirs.items()
+    }
+    if any(run.get("status") != "prepared" for run in runs.values()):
+        raise LabError("Configure requires four prepared fixtures before launch")
     model_pool = {
         peer: pool_selection(
             runs[peer],
@@ -679,7 +728,7 @@ def command_configure(args: argparse.Namespace) -> int:
         )
         for peer in _PEERS
     }
-    agent_ids = {peer: str(runs[peer]["identity"]["agent_id"]) for peer in _PEERS}
+    agent_ids = {peer: secrets.token_hex(16) for peer in _PEERS}
     if len(set(agent_ids.values())) != len(_PEERS):
         raise LabError("All four managed CCCC owners must have distinct agent IDs")
 
@@ -704,7 +753,10 @@ def command_configure(args: argparse.Namespace) -> int:
     team_dir.mkdir(mode=0o700)
     for workspace in workspaces.values():
         (workspace / "team").symlink_to(team_dir, target_is_directory=True)
-        seed_cuda_workspace(Path(manifest["problem"]["source_dir"]), workspace, gpu_info["arch"])
+        if not args.discovery:
+            seed_cuda_workspace(
+                Path(manifest["problem"]["source_dir"]), workspace, gpu_info["arch"]
+            )
 
     meta: dict[str, Any] = {
         "schema_version": 1,
@@ -723,12 +775,13 @@ def command_configure(args: argparse.Namespace) -> int:
         "grants": {},
         "bindings": {},
         "gateways": {},
-        "verify_trace_after_reattach": args.verify_trace_after_reattach,
+        "verify_trace_after_relaunch": args.verify_trace_after_relaunch,
         "plugin_configs": {},
         "private_run": str(private_run),
         "evidence_root": str(args.evidence_root.resolve()),
         "tmux_sockets": {peer: runs[peer].get("tmux_socket_path") for peer in _PEERS},
-        "body_before": {peer: body_snapshot(run_dirs[peer]) for peer in _PEERS},
+        "body_before": {},
+        "discovery": args.discovery,
     }
     write_json(args.run_meta, meta)
 
@@ -827,25 +880,30 @@ def command_configure(args: argparse.Namespace) -> int:
                     },
                 )
                 meta["plugin_configs"][peer] = str(selection)
-                manager_json(
-                    run_env(run_dir),
-                    ["agents", "single", "--agent-id", agent_id, "gateway", "detach"],
-                )
-                attached = manager_json(
-                    run_env(run_dir),
+                launch = subprocess.run(
                     [
-                        "agents",
-                        "single",
+                        sys.executable,
+                        str(REPO_ROOT / "scripts/agents/test-fixtures/fixture.py"),
+                        "launch",
+                        "--run-dir",
+                        str(run_dir),
                         "--agent-id",
                         agent_id,
-                        "gateway",
-                        "attach",
-                        "--background",
                         "--plugins-config",
                         str(selection),
                     ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
                 )
-                meta["gateways"][peer] = update_gateway_run(run_dir, attached)
+                if launch.returncode:
+                    raise LabError(f"Launch failed for {peer}. {launch.stderr.strip()}")
+                write_json(args.evidence_root / f"{peer}-launch.json", json.loads(launch.stdout))
+                run = load_run(run_dir)
+                meta["tmux_sockets"][peer] = run["tmux_socket_path"]
+                meta["body_before"][peer] = body_snapshot(run_dir)
+                meta["gateways"][peer] = update_gateway_run(run_dir, run["identity"])
                 write_json(args.run_meta, meta)
                 binding = wait_binding(meta, peer)
                 if (
@@ -875,10 +933,22 @@ def command_configure(args: argparse.Namespace) -> int:
             run_dir, _ = peer_run(meta, peer)
             peers = {r: meta["actors"][r] for r in _PEERS if r != peer}
             workdir = run_dir / "workdir"
+            if args.discovery:
+                write_json(
+                    workdir / "cccc-brief.json",
+                    {
+                        "manager": str(manager_path()),
+                        "workspace_dir": ".",
+                        "team_submission": "team/solution.cu",
+                        "cuda_arch": gpu_info["arch"],
+                        "objective": "Team CUDA optimization. The tester releases the task after introductions.",
+                    },
+                )
+                continue
             write_json(
                 workdir / "cccc-brief.json",
                 {
-                    "cccc_cli": str(cccc_path()),
+                    "manager": str(manager_path()),
                     "gateway_url": meta["gateways"][peer],
                     "plugin_instance": "cccc",
                     "binding_id": meta["bindings"][peer]["binding_id"],
@@ -975,6 +1045,12 @@ def command_doctor(args: argparse.Namespace) -> int:
             "Makefile",
             "design-brief.md",
         ):
+            if meta.get("discovery"):
+                if (workdir / filename).exists():
+                    raise LabError(
+                        f"Discovery workload was published before the introduction gate for {peer}"
+                    )
+                continue
             if not (workdir / filename).is_file():
                 raise LabError(f"Seeded workspace for {peer} is missing {filename}")
         selection = pool_selection(
@@ -1285,55 +1361,55 @@ def watch_peer(
     stop: Event,
     prior_events: frozenset[str],
 ) -> None:
-    """Sample receiver state and the newest Send without consuming messages."""
+    """Sample recipient progress for each new chat event without consuming an inbox."""
+    observed_copies: set[str] = set()
     with (directory / f"{peer}-observations.jsonl").open("x", encoding="utf-8") as stream:
         while not stop.is_set():
             sample: dict[str, Any] = {"started_ns": time.time_ns()}
-            for key, route in (
-                ("state", "/v1/status"),
-                ("binding", "/v1/plugins/cccc/binding"),
-                ("inbox", "/v1/plugins/cccc/chat/inbox?limit=100&max_bytes=65536"),
-            ):
-                try:
-                    response = gateway_get(meta, peer, route)
-                    if key == "binding":
-                        response = {
-                            k: response.get(k)
-                            for k in ("connection", "binding_id", "actor_id", "group_id")
-                        }
-                    if key == "inbox":
-                        response = {
-                            "unread_count": response.get("unread_count"),
-                            "has_more": response.get("has_more"),
-                            "event_ids": [m["event_id"] for m in response["messages"]],
-                        }
-                    sample[key] = response
-                except (LabError, ValueError) as exc:
-                    sample[key] = {"error": str(exc)}
             try:
-                scope = "/v1/plugins/cccc/chat"
-                history = gateway_get(meta, peer, f"{scope}/history?limit=12")
-                sent = next(
-                    (
-                        event
-                        for event in history["messages"]
-                        if event.get("by") == meta["actors"][peer]
-                        and event.get("data", {}).get("message_mode") in {"send", "request_reply"}
-                        and event.get("event_id") not in prior_events
-                        and isinstance(event.get("handle"), str)
-                    ),
-                    None,
-                )
-                if sent is not None:
-                    target = urlencode({"handle": sent["handle"], "limit": 30})
-                    status = gateway_get(meta, peer, f"{scope}/deliveries?{target}")
-                    sample["sender_progress"] = {
-                        "event_id": sent["event_id"],
-                        "observed_ns": time.time_ns(),
-                        "progress": status.get("progress"),
+                sample["state"] = live_observation(meta, peer)
+                base = "/v1/plugins/cccc/chat"
+                inbox = gateway_get(meta, peer, base + "/inbox?limit=10")
+                sample["inbox"] = {
+                    "listed": len(inbox["messages"]),
+                    "more": inbox["next_cursor"] is not None,
+                }
+                progress = []
+                for row in iter_history(meta, peer, limit=20):
+                    identifier = row["event_id"]
+                    if identifier in prior_events or stop.is_set():
+                        break
+                    if (
+                        row["by"] != meta["actors"][peer]
+                        or identifier in observed_copies
+                        or row["data"].get("message_mode") not in ("send", "request_reply")
+                    ):
+                        continue
+                    delivery = receiver_read(
+                        meta, peer, "chat.deliveries", {"event_id": identifier, "limit": 100}
+                    )
+                    progress.append(
+                        {
+                            "event_id": identifier,
+                            "observed_ns": time.time_ns(),
+                            "delivery": delivery,
+                        }
+                    )
+                    recipients = set(row["data"]["to"])
+                    others = set(meta["actors"].values()) - {row["by"]}
+                    if recipients & {"@peers", "@all"}:
+                        recipients |= others
+                    delivered = {
+                        item["actor_id"]
+                        for item in delivery["deliveries"]
+                        if item.get("retrieved")
+                        or (item.get("inbox_state") or "").startswith("available")
                     }
-            except (KeyError, LabError, ValueError) as exc:
-                sample["sender_progress"] = {"error": str(exc)}
+                    if recipients & others and recipients & others <= delivered:
+                        observed_copies.add(identifier)
+                sample["sender_progress"] = progress
+            except (KeyError, RuntimeError, LabError, ValueError) as exc:
+                sample["observation_error"] = type(exc).__name__
             try:
                 sample["journals"] = journal_offsets(Path(meta["runs"][peer]), before_kickoff=True)
             except (LabError, OSError) as exc:
@@ -1360,115 +1436,94 @@ def peer_control(
     return result
 
 
+def timed_kickoff(meta: dict[str, Any], peer: str, prompt: str, timeout: float) -> dict[str, Any]:
+    """Wait briefly for native readiness, then attempt exactly one immediate handoff."""
+    deadline = time.monotonic() + min(30, timeout)
+    while time.monotonic() < deadline:
+        if live_observation(meta, peer)["can_accept_prompt_now"] is True:
+            break
+        time.sleep(1)
+    return peer_control(meta, peer, ["control", "prompt", "--text", prompt], timeout)
+
+
 def introduction_prompt(meta: dict[str, Any], peer: str) -> str:
     """Provide runnable managed-self commands for the preflight exchange."""
 
-    others = [p for p in _PEERS if p != peer]
-    targets = " ".join(f"--to {p}" for p in others)
-    welcome = (
-        f"houmao-cccc chat send {targets} --mode request_reply --operation-id intro-{peer} "
-        f"--text 'Hello, I am {peer}.'"
-    )
-    ack = (
-        f'houmao-cccc chat send --to "$SENDER" --operation-id "ack-{peer}-$SENDER" '
-        f'--text "ACK $SENDER from {peer}"'
-    )
+    if meta.get("discovery"):
+        return (
+            "Use the houmao-mgr entrypoint to discover your teammates. Introduce yourself to each of the other three teammates in live CCCC team chat, using its request-for-reply facility. "
+            "Acknowledge each teammate’s chat introduction with a short, substantive linked reply. Mark handled introductions read. "
+            "Finish the turn after your introductions. Answer teammates’ introductions when notified. The tester will deliver the CUDA sources and assignment at release."
+        )
+    targets = " ".join(f"--to {meta['actors'][p]}" for p in _PEERS if p != peer)
     return (
-        f"You are {peer}. Broadcast this introduction now, then finish this turn.\n{welcome}\n\n"
-        "During setup, an automatic count notice tells you to check your inbox. Run "
-        "houmao-cccc chat inbox, then run houmao-cccc chat details --handle HANDLE separately "
-        "for each listed message. Use one shell call per detail or acknowledgment so the "
-        "JSON tool result can be verified. For every 'Hello, I am ...', use sender from the "
-        f"detail result as SENDER, then send this exact peer acknowledgment once:\n{ack}\n\n"
-        "Mark each retrieved greeting or ACK as read with houmao-cccc chat ack --handle HANDLE. "
-        "An ACK needs no text reply. Drain the listed setup messages "
-        "and finish the turn. Your CUDA assignment comes later."
+        f"You are {peer}. Introduce yourself to the other three peers in team chat and request a reply. "
+        f"Use houmao-mgr agents self chat send {targets} --request-reply --text TEXT. "
+        "Use houmao-mgr agents self chat inbox for addressed previews. Reply to each original greeting using "
+        "houmao-mgr agents self chat reply HANDLE --text TEXT and mark the handled greeting read. "
+        "A conversational acknowledgment needs no further reply. Your CUDA assignment comes later."
     )
-
-
-def inbox_tool_result(row: dict[str, Any], calls: dict[str, str]) -> dict[str, Any] | None:
-    """Decode one complete explicit inbox detail or successful protocol acknowledgment."""
-
-    if row.get("type") != "context.append_loop_event":
-        return None
-    event = row.get("event", {})
-    call_id = event.get("toolCallId")
-    if not isinstance(call_id, str):
-        return None
-    if event.get("type") == "tool.call":
-        command = str(event.get("args", {}).get("command", ""))
-        match = re.search(r"\bchat\s+(details|ack)\b", command)
-        if match:
-            calls[call_id] = match[1]
-    if event.get("type") != "tool.result" or call_id not in calls:
-        return None
-    result = event.get("result", {})
-    if result.get("isError") or not isinstance(result.get("output"), str):
-        return None
-    try:
-        body = json.loads(result["output"])
-    except ValueError:
-        return None
-    if not isinstance(body, dict) or not isinstance(body.get("event_id"), str):
-        return None
-    if calls[call_id] == "ack" and body.get("acknowledged") is True:
-        return {"kind": "acknowledgment", "event_id": body["event_id"]}
-    if calls[call_id] == "details" and all(
-        isinstance(body.get(key), str) for key in ("sender", "text", "timestamp")
-    ):
-        return {
-            "kind": "retrieval",
-            "event_id": body["event_id"],
-            "sender": body["sender"],
-            "timestamp": body["timestamp"],
-            "text": body["text"],
-            "complete": body.get("complete") is True,
-        }
-    return None
 
 
 def native_inbox_activity(path: Path, *, start: int = 0) -> list[dict[str, Any]]:
-    """Extract read, acknowledgment, and count notice evidence from complete native rows."""
+    """Index agent-visible count notices and the peer's own managed chat command outcomes."""
 
-    calls: dict[str, str] = {}
-    entries: list[dict[str, Any]] = []
+    entries = []
+    if start != 0:
+        raise LabError("Extract a bounded journal excerpt before scoring")
+    for entry in commands_seen(path):
+        if entry["command"].startswith("houmao-mgr agents self chat"):
+            entries.append({"kind": "command", **entry})
     with path.open("rb") as stream:
-        stream.seek(start)
         for line_no, line in enumerate(stream, 1):
             if not line.endswith(b"\n"):
                 break
             row = json.loads(line)
-            entry = inbox_tool_result(row, calls)
-            if row.get("type") == "turn.prompt" and row.get("origin", {}).get("kind") == "user":
-                for part in row.get("input", []):
-                    value = part.get("text", "") if isinstance(part, dict) else ""
-                    notice = re.match(r"^You have ([1-9][0-9]*) unread CCCC messages?\.\n", value)
-                    if notice:
-                        entry = {
+            if row.get("type") != "turn.prompt" or row.get("origin", {}).get("kind") != "user":
+                continue
+            for part in row.get("input", []):
+                value = part.get("text", "") if isinstance(part, dict) else ""
+                notice = re.match(r"^You have ([1-9][0-9]*) unread CCCC messages?\.", value)
+                if notice:
+                    entries.append(
+                        {
                             "kind": "notice",
                             "count": int(notice[1]),
                             "prompt_bytes": len(value.encode()),
-                            "guide": all(
-                                command in value
-                                for command in ("chat inbox", "chat details", "chat reply")
-                            ),
+                            "row": line_no,
+                            "time_ms": row.get("time"),
+                            "guide": "houmao-mgr agents self chat" in value,
                         }
-                        break
-            if entry is not None:
-                entries.append({**entry, "row": line_no, "time_ms": row.get("time")})
+                    )
     return entries
 
 
-def introduction_inputs(meta: dict[str, Any], peer: str) -> list[dict[str, Any]]:
-    """Read the actual setup tool results from this peer’s native journal."""
+def discovery_commands(meta: dict[str, Any]) -> dict[str, Any]:
+    """Index observed invocations by Actor, native journal, call ID and result row."""
 
-    run = Path(meta["runs"][peer])
-    files = session_files(run, client=load_run(run)["configuration"]["client"], before_kickoff=True)
-    return [
-        {**entry, "journal": str(path.relative_to(run))}
-        for path in files
-        for entry in native_inbox_activity(path)
-    ]
+    return {
+        peer: {
+            str(path.relative_to(run)): commands_seen(path)
+            for path in session_files(
+                run, client=load_run(run)["configuration"]["client"], before_kickoff=True
+            )
+        }
+        for peer, run in ((p, Path(meta["runs"][p])) for p in _PEERS)
+    }
+
+
+def wait_for_discovered_introductions(meta: dict[str, Any], evidence: Path) -> None:
+    """Require native introductions and substantive linked replies on all twelve directed routes."""
+
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        events = {row["id"]: row for peer in _PEERS for row in iter_history(meta, peer)}
+        summary = exchange(events, set(meta["actors"].values()))
+        write_json(evidence / "routes.json", summary)
+        if summary["complete"]:
+            return
+        time.sleep(5)
+    raise LabError("Communications preflight expired. See the directed route evidence.")
 
 
 def initialize_team(meta: dict[str, Any], evidence: Path) -> None:
@@ -1478,83 +1533,21 @@ def initialize_team(meta: dict[str, Any], evidence: Path) -> None:
         raise LabError("Introductions require a fresh group with empty chat history")
     prompts = {peer: introduction_prompt(meta, peer) for peer in _PEERS}
     write_json(evidence / "prompts.json", prompts)
-    deadline = time.monotonic() + 300
+    if meta.get("discovery"):
+        audit = audit_inputs(meta, prompts)
+        write_json(evidence / "inputs.json", audit)
+        if not audit["passed"]:
+            raise LabError(
+                "The discovery fixtures contain a supplied recipient or manager command recipe"
+            )
     with ThreadPoolExecutor(max_workers=len(_PEERS)) as pool:
         kickoff = {
-            p: pool.submit(peer_control, meta, p, ["prompt", "--prompt", prompts[p]], 60)
+            p: pool.submit(peer_control, meta, p, ["control", "prompt", "--text", prompts[p]], 60)
             for p in _PEERS
         }
         write_json(evidence / "dispatch.json", {p: job.result() for p, job in kickoff.items()})
 
-    expected = {
-        (a, b, f"Hello, I am {a}."): "introduction" for a in _PEERS for b in _PEERS if a != b
-    }
-    expected.update({(b, a, f"ACK {a} from {b}"): "ack" for a in _PEERS for b in _PEERS if a != b})
-    while time.monotonic() < deadline:
-        native = {peer: introduction_inputs(meta, peer) for peer in _PEERS}
-        histories = {peer: list(iter_history(meta, peer)) for peer in _PEERS}
-        events = {m["event_id"]: m for history in histories.values() for m in history}
-        routes = []
-        for (sender, recipient, text), kind in expected.items():
-            stored = [
-                m
-                for m in events.values()
-                if m.get("by") == sender
-                and m["data"].get("text") == text
-                and recipient in (m["data"].get("to") or [])
-            ]
-            ids = {m["event_id"] for m in stored}
-            received = [
-                m
-                for m in native[recipient]
-                if m["kind"] == "retrieval"
-                and m["event_id"] in ids
-                and m["sender"] == sender
-                and m["text"] == text
-                and m["complete"]
-            ]
-            acknowledged = [
-                m
-                for m in native[recipient]
-                if m["kind"] == "acknowledgment" and m["event_id"] in ids
-            ]
-            routes.append(
-                {
-                    "kind": kind,
-                    "from": sender,
-                    "to": recipient,
-                    "event_ids": [m["event_id"] for m in stored],
-                    "native_rows": received,
-                    "protocol_ack_rows": acknowledged,
-                }
-            )
-        complete = all(
-            r["event_ids"] and r["native_rows"] and r["protocol_ack_rows"] for r in routes
-        )
-        readiness = {p: live_observation(meta, p) for p in _PEERS}
-        ready = complete and all(
-            state["can_accept_prompt_now"] is True for state in readiness.values()
-        )
-        write_json(
-            evidence / "exchange.json",
-            {
-                "status": "ready" if ready else "waiting",
-                "observed_ns": time.time_ns(),
-                "routes": routes,
-                "readiness": readiness,
-                "history": histories,
-                "native": native,
-            },
-        )
-        if ready:
-            return
-        time.sleep(2)
-    last = read_json(evidence / "exchange.json", label="initialization exchange")
-    last["status"] = "blocked"
-    write_json(evidence / "exchange.json", last)
-    raise LabError(
-        "Initialization timed out before all twelve introductions and twelve ACK deliveries were confirmed and the peers were ready"
-    )
+    wait_for_discovered_introductions(meta, evidence)
 
 
 def command_window(args: argparse.Namespace) -> int:
@@ -1562,7 +1555,30 @@ def command_window(args: argparse.Namespace) -> int:
     meta = load_meta(args.run_meta)
     directory = Path(meta["evidence_root"]) / "window"
     directory.mkdir(mode=0o700)
-    initialize_team(meta, directory.parent / "initialization")
+    if args.resume_refused_release:
+        prior = directory.parent / "refused-release"
+        evidence = read_json(
+            prior / "refusal-evidence.json", label="confirmed refusal for each peer"
+        )
+        refusal = {
+            "confirmed_refusal": True,
+            "observed_kickoff": False,
+            "starter_hashes_unchanged": True,
+        }
+        baseline = read_json(prior / "baseline.json", label="refused release baseline")
+        for peer in _PEERS:
+            if evidence.get(peer) != refusal:
+                raise LabError(f"Missing confirmed native refusal for {peer}")
+            current = {
+                name: capture_source(Path(meta["workspaces"][peer]) / name) for name in _SOURCES
+            }
+            if current != baseline[peer]["sources"] or any(
+                "sha256" not in row for row in current.values()
+            ):
+                raise LabError(f"CUDA starter files changed after the refused release for {peer}")
+        wait_for_discovered_introductions(meta, directory.parent / "initialization")
+    else:
+        initialize_team(meta, directory.parent / "initialization")
     history = {peer: list(iter_history(meta, peer)) for peer in _PEERS}
     write_json(directory / "history-before.json", history)
     baseline: dict[str, Any] = {}
@@ -1575,16 +1591,27 @@ def command_window(args: argparse.Namespace) -> int:
         write_json(directory / "baseline.json", baseline)
         if (
             caps.get("available") is not True
-            or state["can_accept_prompt_now"] is not True
+            or (not meta.get("discovery") and state["can_accept_prompt_now"] is not True)
             or baseline[peer].get("journal_error")
-            or any("error" in item for item in baseline[peer]["sources"].values())
+            or (
+                not meta.get("discovery")
+                and any("error" in item for item in baseline[peer]["sources"].values())
+            )
             or caps.get("chat_inbox") is not True
-            or baseline[peer]["inbox"].get("unread_count") != 0
+            or (not meta.get("discovery") and bool(baseline[peer]["inbox"].get("messages")))
         ):
             raise LabError(f"{peer} is not ready for a clean release")
     submission = Path(meta["team_submission"])
     if os.path.lexists(submission):
         raise LabError("Team submission must be empty at release")
+    if meta.get("discovery") and not args.resume_refused_release:
+        for peer, workspace in meta["workspaces"].items():
+            if any(
+                (Path(workspace) / filename).exists() for filename in (*_SOURCES, "design-brief.md")
+            ):
+                raise LabError(
+                    f"CUDA starter file already present before discovery release for {peer}"
+                )
     seconds = meta["manifest"]["duration_seconds"]
     tavily = shutil.which("tvly")
     research = (
@@ -1611,8 +1638,25 @@ def command_window(args: argparse.Namespace) -> int:
             cutoff_ns = start_ns + seconds * 1_000_000_000
             deadline = datetime.fromtimestamp(cutoff_ns / 1e9, UTC).isoformat()
             prompt = _KICKOFF.format(minutes=seconds / 60, deadline=deadline, research=research)
+            if meta.get("discovery") and not args.resume_refused_release:
+                for peer, workspace in meta["workspaces"].items():
+                    seed_cuda_workspace(
+                        Path(meta["manifest"]["problem"]["source_dir"]),
+                        Path(workspace),
+                        meta["manifest"]["resolved_gpu"]["arch"],
+                    )
+                    baseline[peer]["sources"] = {
+                        name: capture_source(Path(workspace) / name) for name in _SOURCES
+                    }
+                write_json(directory / "baseline.json", baseline)
             kickoffs = {
-                p: pool.submit(peer_control, meta, p, ["prompt", "--prompt", prompt], seconds + 10)
+                p: pool.submit(
+                    timed_kickoff,
+                    meta,
+                    p,
+                    prompt,
+                    seconds + 10,
+                )
                 for p in _PEERS
             }
             write_json(
@@ -1624,6 +1668,13 @@ def command_window(args: argparse.Namespace) -> int:
                     "duration_seconds": seconds,
                 },
             )
+            dispatched = {p: job.result() for p, job in kickoffs.items()}
+            write_json(directory / "kickoffs.json", dispatched)
+            if not all(row.get("response", {}).get("sent") is True for row in dispatched.values()):
+                stop.set()
+                raise LabError(
+                    "At least one native body refused the timed release. Inspect the kickoff receipts."
+                )
             time.sleep(max(0, start + seconds - time.monotonic()))
             stop.set()
             elapsed = time.monotonic() - start
@@ -1632,7 +1683,9 @@ def command_window(args: argparse.Namespace) -> int:
             frozen["team"] = {"sources": {"solution.cu": selection}}
             write_json(directory / "cutoff.json", frozen)
             write_json(directory / "timer.json", {"elapsed_seconds_at_capture": elapsed})
-            interrupts = {p: pool.submit(peer_control, meta, p, ["interrupt"], 30) for p in _PEERS}
+            interrupts = {
+                p: pool.submit(peer_control, meta, p, ["control", "interrupt"], 30) for p in _PEERS
+            }
             write_json(
                 directory / "interrupts.json", {p: job.result() for p, job in interrupts.items()}
             )
@@ -1675,7 +1728,7 @@ def select_trace_send(
     return None
 
 
-def verify_trace_after_reattach(
+def verify_trace_after_relaunch(
     run_meta: Path, meta: dict[str, Any], peer: str, message: dict[str, Any]
 ) -> dict[str, Any]:
     """Renew one run-owned gateway and return only safe verification evidence."""
@@ -1699,20 +1752,44 @@ def verify_trace_after_reattach(
             raise LabError("Trace verification must use the run-owned gateway configuration")
         before = body_snapshot(run_dir)
         durable_binding = meta["bindings"][peer]["binding_id"]
-        command = ["agents", "single", "--agent-id", agent_id, "gateway"]
         endpoint = run_env(run_dir)
-        stage = "detach the selected gateway"
-        manager_json(endpoint, [*command, "detach"], timeout=60)
-        stage = "reattach the selected gateway with the retained plugin configuration"
-        attached = manager_json(
-            endpoint,
-            [*command, "attach", "--background", "--plugins-config", str(config)],
-            timeout=120,
+        gateway_root = Path(before["manifest_path"]).parent / "gateway"
+        current_file = gateway_root / "run/current-instance.json"
+        current_instance = read_json(current_file, label="live gateway")
+        if current_instance[
+            "execution_mode"
+        ] != "detached_process" or not gateway_root.is_relative_to(run_dir):
+            raise LabError("This recovery check requires the fixture's detached gateway")
+        pid = current_instance["pid"]
+        stage = "interrupt the selected detached gateway"
+        from houmao.agents.realm_controller.backends.headless_runner import _libc_pidfd_call
+
+        descriptor = _libc_pidfd_call("pidfd_open", pid, 0)
+        try:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0")
+            if argv[
+                argv.index("-m") + 1
+            ] != "houmao.agents.realm_controller.gateway_service" or argv[
+                argv.index("--gateway-root") + 1
+            ] != str(gateway_root):
+                raise LabError("The recorded process no longer owns the selected gateway")
+            _libc_pidfd_call("pidfd_send_signal", descriptor, signal.SIGTERM, None, 0)
+            poll = select.poll()
+            poll.register(descriptor, select.POLLIN)
+            if not poll.poll(30000):
+                raise LabError("Gateway did not exit")
+        finally:
+            os.close(descriptor)
+        stage = "recover the verified original registration"
+        manager_json(
+            endpoint, ["agents", "single", "--agent-id", agent_id, "relaunch"], timeout=120
         )
+        recovered = read_json(current_file, label="recovered gateway")
+        attached = {"gateway_port": recovered["port"], "gateway_host": recovered["host"]}
         stage = "restore live gateway coordinates in the run metadata"
         meta["gateways"][peer] = update_gateway_run(run_dir, attached)
         write_json(run_meta, meta)
-        result["gateway_reattached"] = True
+        result["gateway_recovered"] = True
         stage = "verify unchanged native body and CCCC Actor binding"
         current = wait_binding(meta, peer)
         if current["binding_id"] != durable_binding:
@@ -1732,15 +1809,27 @@ def verify_trace_after_reattach(
             raise LabError("Reattached gateway has no managed-self signer")
         client = GatewayClient(binding=signer, target_incarnation=incarnation, timeout_seconds=20)
         stage = "resolve the retained native event to a fresh message handle"
-        history = client.request_plugin_json(
-            "GET", "/v1/plugins/cccc/chat/history?" + urlencode({"event_id": event_id})
+        operation = next(
+            (
+                r.get("operation_id")
+                for r in message["data"].get("refs", [])
+                if r.get("source") == "external_receiver"
+            ),
+            None,
         )
-        exact = history["messages"]
-        if len(exact) != 1 or exact[0]["event_id"] != event_id:
-            raise LabError("Exact lookup did not return the original event")
+        if (
+            not isinstance(operation, str)
+            or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation) is None
+        ):
+            raise LabError("The selected native message has no original operation ID")
+        original = client.request_plugin_json(
+            "GET", f"/v1/plugins/cccc/chat/operations/{operation}"
+        )
+        if original["status"] != "stored" or original["operation_id"] != operation:
+            raise LabError("The original send could not be reconciled")
         stage = "inspect the retained trace with signed gateway authority"
         trace = client.request_plugin_json(
-            "GET", f"/v1/plugins/cccc/messages/{exact[0]['handle']}/trace"
+            "GET", f"/v1/plugins/cccc/messages/{original['handle']}/trace"
         )
         if trace["event_id"] != event_id:
             raise LabError("Trace returned evidence for another event")
@@ -1798,10 +1887,12 @@ def command_collect(args: argparse.Namespace) -> int:
     directory = Path(meta["evidence_root"]) / "window"
     baseline = read_json(directory / "baseline.json", label="baseline")
     cutoff = read_json(directory / "cutoff.json", label="cutoff")
-    verify_trace = meta.get("verify_trace_after_reattach") is True
+    verify_trace = meta.get("verify_trace_after_relaunch") is True
     release = read_json(directory / "release.json", label="release") if verify_trace else {}
     trace_candidate: tuple[str, dict[str, Any]] | None = None
     errors: list[str] = []
+    if meta.get("discovery"):
+        write_json(directory / "discovery.json", discovery_commands(meta))
     for peer in _PEERS:
         folder = directory / "communication" / peer
         folder.mkdir(parents=True, exist_ok=True)
@@ -1866,11 +1957,11 @@ def command_collect(args: argparse.Namespace) -> int:
     summary: dict[str, Any] = {"errors": errors}
     if verify_trace:
         checked = (
-            verify_trace_after_reattach(args.run_meta, meta, *trace_candidate)
+            verify_trace_after_relaunch(args.run_meta, meta, *trace_candidate)
             if trace_candidate is not None
             else {"status": "blocked", "reason": "no original timed Send available in history"}
         )
-        write_json(directory / "trace-after-reattach.json", checked)
+        write_json(directory / "trace-after-relaunch.json", checked)
         summary["trace_after_reattach"] = checked
     write_json(directory / "collection.json", summary)
     print(json.dumps({"window": str(directory), **summary}))
@@ -2101,6 +2192,11 @@ def build_parser() -> argparse.ArgumentParser:
     configure.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     configure.add_argument("--problem")
     configure.add_argument("--endpoint", required=True)
+    configure.add_argument(
+        "--discovery",
+        action="store_true",
+        help="Give the team only the manager entrypoint and objective.",
+    )
     configure.add_argument("--private-root", type=Path, required=True)
     configure.add_argument("--progress-endpoint", help="Explicit Houmao progress adapter URL")
     configure.add_argument("--progress-config", type=Path, help="Fresh private adapter config path")
@@ -2110,9 +2206,9 @@ def build_parser() -> argparse.ArgumentParser:
     configure.add_argument("--run-meta", type=Path, required=True)
     configure.add_argument("--evidence-root", type=Path, required=True)
     configure.add_argument(
-        "--verify-trace-after-reattach",
+        "--verify-trace-after-relaunch",
         action="store_true",
-        help="Allow collect to reattach one run-owned gateway and verify a retained Send trace",
+        help="Allow collect to recover one run-owned gateway and verify a retained Send trace",
     )
     configure.set_defaults(handler=command_configure)
 
@@ -2131,6 +2227,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     window = commands.add_parser("run-window")
     window.add_argument("--run-meta", type=Path, required=True)
+    window.add_argument(
+        "--resume-refused-release",
+        action="store_true",
+        help="Continue after audited all-peer refusal and a verified unchanged workload.",
+    )
     window.set_defaults(handler=command_window)
 
     collect = commands.add_parser("collect")

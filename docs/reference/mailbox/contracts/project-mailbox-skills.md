@@ -15,7 +15,7 @@ Mailbox routing needs two public siblings; both loops are also present as agent-
 | `houmao-agent-entrypoint` | Verifies managed self identity and routes agent-eligible work. |
 | `houmao-shared-routines` | Owns the complete parent-scoped child collection and selectively loads the route chosen by the entrypoint. |
 | `houmao-shared-routines->houmao-process-emails-via-gateway` | Processes one gateway-notified mailbox round, triages metadata, archives successful work, and stops after the round. |
-| `houmao-shared-routines->houmao-agent-email-comms` | Provides exact shared `/v1/mail/{channel}/*` operations, transport-aware fallback, and resolver-driven mailbox inspection. |
+| `houmao-shared-routines->houmao-agent-email-comms` | Resolves mailbox bindings and operates through the selected gateway or an explicitly bare local adapter. |
 
 ## Tool-Specific Behavior
 
@@ -47,8 +47,8 @@ Maintained prompts should not tell agents to open copied `skills/.../SKILL.md` f
 The primary round-oriented workflow skill. When triggered by a mail-notifier prompt, it instructs the agent to:
 
 1. Retain the exact gateway URL, explicit channel, and expected binding ID supplied for this round.
-2. Use `GET /v1/mail/status` to verify that owner/channel/binding scope still matches.
-3. Use `POST /v1/mail/{channel}/list` with mail `schema_version: 3` and `expected_binding_id` to list eligible messages.
+2. Use `GET /v1/email/status` to verify that owner/channel/binding scope still matches.
+3. Use `GET /v1/email/{channel}/messages` with mail `schema_version: 3` and `expected_binding_id` to list eligible messages.
 4. Perform metadata-first triage (subject, sender, timestamp).
 5. Continue stalled or interrupted work from prior rounds.
 6. Archive only successfully processed emails.
@@ -56,19 +56,19 @@ The primary round-oriented workflow skill. When triggered by a mail-notifier pro
 
 ### Parent-Scoped `agent-email-comms`
 
-The unified mailbox skill keeps the exact shared gateway facade plus no-gateway transport-aware fallback in one place:
+The skill resolves the selected binding and uses the protected gateway email routes. Only an explicitly bare agent uses the local adapter for a one-off operation.
 
 | Action | Endpoint | Description |
 |---|---|---|
-| List | `POST /v1/mail/{channel}/list` | Inspect unread, open, archived, or current mailbox state with optional filtering. |
-| Peek | `POST /v1/mail/{channel}/peek` | Inspect one message without marking it read. |
-| Read | `POST /v1/mail/{channel}/read` | Inspect one message and mark it read. |
-| Send | `POST /v1/mail/{channel}/send` | Create new outbound message with recipients, subject, body, attachments. |
-| Post | `POST /v1/mail/{channel}/post` | Post an operator-origin note into a managed agent mailbox. |
-| Reply | `POST /v1/mail/{channel}/reply` | Reply to a message using its opaque `message_ref`. |
-| Mark | `POST /v1/mail/{channel}/mark` | Mark selected messages read, answered, or archived. |
-| Move | `POST /v1/mail/{channel}/move` | Move selected messages to another mailbox box. |
-| Archive | `POST /v1/mail/{channel}/archive` | Archive selected processed messages. |
+| List | `GET /v1/email/{channel}/messages` | Inspect unread, open, archived, or current mailbox state with optional filtering. |
+| Peek | `POST /v1/email/{channel}/peek` | Inspect one message without marking it read. |
+| Read | `POST /v1/email/{channel}/read` | Inspect one message and mark it read. |
+| Send | `POST /v1/email/{channel}/send` | Create new outbound message with recipients, subject, body, attachments. |
+| Post | `POST /v1/email/{channel}/post` | Post an operator-origin note into a managed agent mailbox. |
+| Reply | `POST /v1/email/{channel}/reply` | Reply to a message using its opaque `message_ref`. |
+| Mark | `POST /v1/email/{channel}/mark` | Mark selected messages read, answered, or archived. |
+| Move | `POST /v1/email/{channel}/move` | Move selected messages to another mailbox box. |
+| Archive | `POST /v1/email/{channel}/archive` | Archive selected processed messages. |
 
 Every lifecycle request, including fresh send/post, includes `expected_binding_id`. An old reference or changed binding ends the operation; the routine must not select a replacement account automatically. Both slots can coexist, and canonical mail identity never chooses the channel.
 
@@ -77,8 +77,8 @@ Notifier configuration uses `/v1/mail-notifier/{channel}`. Eligible unchanged in
 The same skill also includes:
 
 - `commands/status.md` and `commands/resolve-live.md` for mailbox binding inspection
-- `references/transports/filesystem.md` for filesystem-specific layout and fallback guidance
-- `references/transports/stalwart.md` for Stalwart-specific endpoint and fallback guidance
+- `references/transports/filesystem.md` for filesystem-specific layout for bare instances
+- `references/transports/stalwart.md` for Stalwart-specific endpoint details for bare instances
 
 ## See Also
 

@@ -46,7 +46,7 @@ def cccc_package(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     source = Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src"
     monkeypatch.syspath_prepend(str(source))
-    return importlib.import_module("houmao_cccc")
+    return importlib.import_module("houmao_cccc.definition")
 
 
 def _registrations(session: Path) -> list[tuple[Any, ...]]:
@@ -167,23 +167,32 @@ def test_actual_cccc_attachment_preserves_email_bindings_and_owner(
             try:
                 await connected()
                 binding = (await http.get("/v1/plugins/team/binding")).json()["binding_id"]
-                members = await http.get("/v1/plugins/team/members")
+                members = await http.get("/v1/plugins/team/chat/members")
                 assert members.status_code == 200
                 assert {member["id"] for member in members.json()["members"]} == {
                     "sender",
                     "receiver",
                 }
                 sent = await http.post(
-                    "/v1/plugins/team/chat/send",
+                    "/v1/plugins/team/chat/messages",
                     json={
-                        "connection_token": members.json()["connection_token"],
                         "operation_id": uuid.uuid4().hex,
                         "to": ["receiver"],
                         "text": "CCCC-only identity coexistence check",
                     },
                 )
                 assert sent.status_code == 200
-                assert sent.json()["deliveries"][0]["state"] == "pending"
+                receipt = sent.json()
+                assert receipt["status"] == "stored" and set(receipt) == {
+                    "handle",
+                    "status",
+                    "operation_id",
+                }
+                progress = await http.get(
+                    f"/v1/plugins/team/chat/messages/{receipt['handle']}/progress"
+                )
+                assert progress.status_code == 200
+                assert progress.json()["deliveries"][0]["state"] == "pending"
                 for operation in ("reconnect", "refresh-credentials", "disconnect", "connect"):
                     if operation == "refresh-credentials":
                         rotated = _result(
@@ -209,15 +218,15 @@ def test_actual_cccc_attachment_preserves_email_bindings_and_owner(
                     else:
                         assert host.status_for("team").connection == "disconnected"
                         if dual_mail:
-                            listed = await http.post(
-                                "/v1/mail/offline/list",
-                                json={
+                            listed = await http.get(
+                                "/v1/email/offline/messages",
+                                params={
                                     "expected_binding_id": original_mail["offline"]["binding_id"]
                                 },
                             )
                             assert listed.status_code == 200
                     assert (await http.get("/health")).status_code == 200
-                    assert (await http.get("/v1/mail/status")).json() == original_mail
+                    assert (await http.get("/v1/email/status")).json() == original_mail
                     assert manifest.read_bytes() == original_manifest
                     assert _registrations(session) == registrations
             finally:
@@ -418,7 +427,7 @@ def test_actual_lost_send_response_requires_explicit_operation_reconciliation(
     thread.start()
 
     async def exercise() -> None:
-        """Reuse the original caller operation only after the first call reports unknown."""
+        """Read the original caller operation from native evidence after the send reports unknown."""
 
         implementation = importlib.import_module("houmao_cccc.client")
         config = cccc_package.CcccConfiguration(
@@ -444,14 +453,15 @@ def test_actual_lost_send_response_requires_explicit_operation_reconciliation(
             assert original["operation_id"] == operation_id
             assert requests == ["chat.send"]
             assert len(forwarded) == 1
-            recovered = await client.request("chat.send", original)
-            assert recovered["duplicate"] is True
-            assert recovered["event"]["id"] == forwarded[0]
-            assert requests == ["chat.send", "chat.send"]
-            assert forwarded == [forwarded[0], forwarded[0]]
             history = await client.request("chat.history", {"limit": 100})
             assert len(history["messages"]) == 1
-            assert history["messages"][0]["id"] == forwarded[0]
+            stored = history["messages"][0]
+            assert stored["id"] == forwarded[0]
+            assert (
+                stored["data"]["client_id"]
+                == f"external:{config.actor_generation}:chat.send:{operation_id}"
+            )
+            assert requests == ["chat.send", "chat.history"]
             receipts = await client.request(
                 "chat.deliveries", {"event_id": forwarded[0], "limit": 100}
             )

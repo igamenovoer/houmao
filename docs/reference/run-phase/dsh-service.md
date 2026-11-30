@@ -4,7 +4,7 @@ Select `--mode service` with DSH 0.2.2-rc.3 or later. Houmao starts a private su
 
 ```bash
 houmao-mgr project agents launch --profile dsh-lab --mode service
-houmao-mgr agents single --agent-id "$agent_id" prompt --prompt 'Inspect the current workspace.'
+houmao-mgr agents single --agent-id "$agent_id" control prompt --text 'Inspect the current workspace.'
 houmao-mgr agents single --agent-id "$agent_id" state
 ```
 
@@ -12,15 +12,13 @@ The manager and authenticated gateway use the same current owner. The gateway en
 
 ## Lifecycle
 
-Gateway detach leaves the native connection and any active request with the supervisor. An interrupt targets the active operation and waits for bounded native settlement. Stop closes the native session and reaps the owned service. An explicit exact relaunch creates a new service incarnation using the saved conversation in the same workspace and private home.
+A failed gateway limits the managed agent to saved observations until relaunch. An interrupt targets the active operation and waits for bounded native settlement. Stop closes the native session and reaps the owned service. An explicit exact relaunch creates a new service incarnation using the saved conversation in the same workspace and private home.
 
 ```bash
-houmao-mgr agents single --agent-id "$agent_id" gateway detach
 houmao-mgr agents single --agent-id "$agent_id" state
 houmao-mgr agents single --agent-id "$agent_id" stop
 houmao-mgr agents single --agent-id "$agent_id" relaunch \
   --chat-session-mode exact --chat-session-id "$native_session_id"
-houmao-mgr agents single --agent-id "$agent_id" gateway attach --background
 ```
 
 If the native child or service owner disappears, state exposes unavailable or uncertain work. An explicit lifecycle command must establish a new owner. Resumption checks the selected session before accepting a prompt.

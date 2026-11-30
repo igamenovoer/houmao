@@ -32,9 +32,11 @@ from houmao.agents.realm_controller.gateway_plugin_routes import (
     PluginRoutePermission,
     core_route_declarations,
     plugin_route_declarations,
+    validate_command_inputs,
     route_conflicts,
 )
 from houmao.gateway.deployment import owner_gateway_base_url
+from houmao.gateway.plugins.commands import ManagedCommand, installed_commands
 from houmao.gateway.plugins import (
     GatewayPlugin,
     GatewayPluginConfiguration,
@@ -54,7 +56,6 @@ from houmao.gateway.plugins.models import PluginConnectionState
 from houmao.gateway.work_requests import (
     MAX_CHAT_INBOX_NOTICE_BYTES,
     render_cccc_inbox_notice,
-    render_cccc_request,
     render_plugin_notification,
 )
 
@@ -112,6 +113,7 @@ class GatewayPluginHost:
         self.m_dispatch: PluginDispatchCallback | None = None
         self.m_observe_readiness: Callable[[], tuple[tuple[str, ...], bool] | None] | None = None
         self.m_observe_model_input: Callable[[frozenset[str]], dict[str, str]] | None = None
+        self.m_managed_commands: dict[str, tuple[ManagedCommand, ...]] = {}
         self.m_instances: dict[str, _Instance] = {}
         self.m_started: bool = False
         self.m_staged: bool = False
@@ -210,21 +212,18 @@ class GatewayPluginHost:
                 source_event_id=event.source_event_id,
             )
         budget = self.m_configuration.max_event_bytes
-        if isinstance(presentation, PluginChatInboxNotice):
-            prompt = render_cccc_inbox_notice(presentation, instance_id=instance_id)
-            budget = min(budget, MAX_CHAT_INBOX_NOTICE_BYTES)
-        else:
-            listener = self.listener
-            if listener is None:
-                raise PluginDispatchError(
-                    error_code="plugin_unavailable",
-                    status_code=503,
-                    retryable=True,
-                    source_event_id=event.source_event_id,
-                )
-            prompt = render_cccc_request(
-                presentation, instance_id=instance_id, gateway_base_url=listener.base_url
-            )
+        budget = min(budget, MAX_CHAT_INBOX_NOTICE_BYTES)
+        notice = (
+            presentation
+            if isinstance(presentation, PluginChatInboxNotice)
+            else PluginChatInboxNotice(unread_count=len(presentation.messages))
+        )
+        prompt = render_cccc_inbox_notice(
+            notice,
+            instance_id=instance_id,
+            commands=self.m_managed_commands.get(instance_id, ()),
+            budget=budget,
+        )
         if len(prompt.encode("utf-8")) > budget:
             raise PluginDispatchError(
                 error_code="event_too_large",
@@ -274,6 +273,23 @@ class GatewayPluginHost:
             return f"plugin:{instance_id}"
         return f"plugin:{instance_id}:{binding}"
 
+    def managed_command(self, request: Request) -> ManagedCommand | None:
+        """Look up the installed operation for a matched route template and request method."""
+
+        route = request.scope.get("route")
+        template = getattr(route, "path", None)
+        instance = self._custom_instance(request.url.path)
+        if not instance:
+            return None
+        return next(
+            (
+                op
+                for op in self.m_managed_commands.get(instance, ())
+                if op.method == request.method and template == f"/v1/plugins/{instance}{op.path}"
+            ),
+            None,
+        )
+
     def route_permission(self, scope: Scope) -> PluginRoutePermission | None:
         """Resolve the action even when a selected route could not be published."""
 
@@ -294,7 +310,11 @@ class GatewayPluginHost:
     def route_permissions(self) -> frozenset[PluginRoutePermission]:
         """Return exact declared actions for the supported selected plugin instances."""
 
-        return frozenset(permission for _, permission in self.m_admission_routes)
+        return frozenset(
+            PluginRoutePermission(resource=permission.resource, action=action)
+            for _, permission in self.m_admission_routes
+            for action in (permission.action, *permission.additional_actions)
+        )
 
     def _custom_instance(self, path: str) -> str | None:
         """Identify a selected custom namespace independently of its lifecycle."""
@@ -381,6 +401,9 @@ class GatewayPluginHost:
             self._write_snapshot()
             return
 
+        from houmao.gateway.agent_commands import core_commands
+
+        inventory = installed_commands(core_commands())
         declarations = list(core_route_declarations(app.routes))
         for instance_id, entry in self.m_instances.items():
             safe_fields: set[str] = set()
@@ -439,6 +462,34 @@ class GatewayPluginHost:
                     implementation=entry.selection.implementation,
                     resource=resource,
                 )
+                implementation = entry.selection.implementation
+                if implementation in inventory.errors:
+                    raise PluginRouteError(
+                        inventory.errors[implementation], "Invalid installed command contribution"
+                    )
+                contribution = inventory.contributions.get(implementation)
+                if contribution is not None:
+                    for op in contribution.operations:
+                        validate_command_inputs(plugin.router, op)
+                        published = next(
+                            (
+                                row
+                                for row in staged
+                                if row.path == f"/v1/plugins/{instance_id}{op.path}"
+                                and op.method in row.methods
+                            ),
+                            None,
+                        )
+                        permission = published.permission if published else None
+                        if (
+                            permission is None
+                            or (permission.action, *permission.additional_actions) != op.effects
+                        ):
+                            raise PluginRouteError(
+                                "command_route_mismatch",
+                                "A command has no handler with its declared effects",
+                            )
+                    self.m_managed_commands[instance_id] = contribution.operations
                 declarations.extend(staged)
                 for declaration in staged:
                     permission = declaration.permission

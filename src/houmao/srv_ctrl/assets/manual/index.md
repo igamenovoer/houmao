@@ -4,7 +4,7 @@ Use this manual to choose a Houmao workflow and verify its result. The manager l
 
 ## Command Help and Usage Errors
 
-Open command help before choosing a target or connecting to a service. For example, run `houmao-mgr agents single access request --help` to see the request arguments and the parent agent selectors.
+Open command help before choosing a target or connecting to a service. Run `houmao-mgr agents self --help` for installed commands and `houmao-mgr agents single work submit --help` for attributed work. Inside a managed runtime, `houmao-mgr agents self capabilities` returns authorized operations and instance bindings. For raw signed HTTP, use `houmao-mgr internals gateway call --help`.
 
 Put `--print-json` before the command or after the final subcommand's arguments. Set `HOUMAO_CLI_PRINT_STYLE=json` to use JSON by default. The last explicit print flag takes precedence over the environment. On a usage error the command exits nonzero and writes one JSON object to stderr. The `error` object contains `code` (`usage_error`), `reason`, `message`, `command_path`, `parameters`, and a copyable `help_command`. The parameters list contains recognized argument and option names when available. Submitted argument values stay private.
 

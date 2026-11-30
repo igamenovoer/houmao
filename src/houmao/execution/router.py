@@ -174,8 +174,6 @@ def launch_with_executor(
         result.pop("attach_command", None)
         result["terminal_handoff"] = "owner_context_required"
     emit({**result, "execution_context": response.binding.model_dump(mode="json")})
-    if result.get("gateway_auto_attach_error") is not None:
-        raise SystemExit(2)
 
 
 def reconcile_executor_agent(executor: str, agent_id: str) -> ExecutorAgentLocatorV1:

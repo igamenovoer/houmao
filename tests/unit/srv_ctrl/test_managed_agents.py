@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 
@@ -39,17 +40,13 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayMailStatusV1,
     GatewayMailboxMessageV1,
     GatewayMailboxParticipantV1,
-    GatewayTuiTrackingTimingOverridesV1,
 )
 from houmao.agents.realm_controller.models import (
     LaunchPlan,
     RelaunchChatSessionSelection,
     RoleInjectionPlan,
     SessionControlResult,
-    SessionEvent,
 )
-from houmao.agents.realm_controller.managed_control import managed_control_capabilities
-from houmao.agents.realm_controller.native_surface import TerminalNativeSurfaceV1
 from houmao.agents.realm_controller import owner_admission
 from houmao.agents.realm_controller.registry_models import (
     ManagedAgentRegistryRecordV3,
@@ -65,7 +62,6 @@ from houmao.agents.realm_controller.registry_storage import (
     publish_live_agent_record,
     resolve_live_agent_record,
 )
-from houmao.agents.mailbox_runtime_models import FilesystemMailboxResolvedConfig
 from houmao.mailbox.errors import GatewayMailboxMutationError
 from houmao.mailbox.managed import ManagedMailboxOperationError
 from houmao.execution.tmux import TmuxCommandError
@@ -76,7 +72,6 @@ from houmao.server.models import (
     HoumaoManagedAgentGatewayPromptControlResponse,
     HoumaoManagedAgentHeadlessDetailView,
     HoumaoManagedAgentIdentity,
-    HoumaoManagedAgentInterruptRequest,
     HoumaoManagedAgentLastTurnView,
     HoumaoManagedAgentRequestAcceptedResponse,
     HoumaoManagedAgentStateResponse,
@@ -93,8 +88,6 @@ from houmao.server.models import (
 )
 from houmao.srv_ctrl.commands.managed_agents import (
     ManagedAgentTarget,
-    attach_gateway,
-    detach_gateway,
     gateway_mail_notifier_disable,
     gateway_mail_notifier_enable,
     gateway_mail_notifier_status,
@@ -1773,7 +1766,7 @@ def test_gateway_tui_state_rejects_stale_local_target_before_controller_access(
     assert "AssertionError" not in message
 
 
-def test_managed_agent_state_rejects_degraded_local_target_before_controller_access(
+def test_managed_agent_state_reads_saved_evidence_for_degraded_target(
     tmp_path: Path,
 ) -> None:
     record = _degraded_or_stale_record(
@@ -1788,15 +1781,10 @@ def test_managed_agent_state_rejects_degraded_local_target_before_controller_acc
         record=record,
     )
 
-    with pytest.raises(click.ClickException) as exc_info:
-        managed_agent_state_payload(target)
-
-    message = exc_info.value.message
-    assert "Cannot inspect managed-agent state for managed agent `gpu`." in message
-    assert "degraded" in message
-    assert "primary window or pane" in message
-    assert "houmao-mgr agents single --agent-id agent-degraded-1 stop" in message
-    assert "AssertionError" not in message
+    state = managed_agent_state_payload(target)
+    assert state.control is None or state.control.can_accept_prompt_now is not True
+    assert state.identity.agent_id == target.identity.agent_id
+    assert target.controller is None
 
 
 def test_mail_status_rejects_stale_local_target_before_controller_access(
@@ -1883,6 +1871,11 @@ def test_mail_status_uses_live_mailbox_ready_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
+    monkeypatch.setattr(
         managed_agents_module, "_live_gateway_client_for_controller", lambda *args, **kwargs: None
     )
     controller = SimpleNamespace(
@@ -1916,6 +1909,12 @@ def test_mail_status_uses_live_mailbox_ready_path(
 def test_live_mail_proof_refusal_ends_the_scoped_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """Do not reach manager-owned mail after a live gateway refuses proof."""
 
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="managed"),
+    )
+
     def denied() -> object:
         raise managed_agents_module.GatewayHttpError(
             method="GET",
@@ -1944,59 +1943,35 @@ def test_live_mail_proof_refusal_ends_the_scoped_call(monkeypatch: pytest.Monkey
         mail_status(target)
 
 
-@pytest.mark.parametrize("operation", ["send", "reply"])
-@pytest.mark.parametrize("status", ["submitted", "rejected", "busy", "interrupted", "tui_error"])
-def test_mail_write_local_tui_returns_submission_only_receipt(
-    monkeypatch: pytest.MonkeyPatch,
-    operation: str,
-    status: str,
+@pytest.mark.parametrize("transport", ["headless", "tui"])
+def test_managed_email_fails_closed_before_any_native_or_direct_write(
+    monkeypatch: pytest.MonkeyPatch, transport: str
 ) -> None:
-    """Retain request status and exclude transcript evidence from the receipt."""
-
+    """A dead gateway cannot produce a mail receipt or invoke a direct adapter."""
     monkeypatch.setattr(
-        managed_agents_module, "_resolve_mail_expected_binding", lambda *args: "binding-test"
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="managed"),
+    )
+    monkeypatch.setattr(
+        managed_agents_module, "_live_gateway_client_for_controller", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        managed_agents_module, "_resolve_mail_expected_binding", lambda *a: "fixture"
+    )
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_local_manager_mail_send",
+        lambda *a, **kw: pytest.fail("managed email reached direct write"),
     )
     target = ManagedAgentTarget(
         mode="local",
         agent_ref="local",
-        identity=_managed_identity(transport="tui"),
+        identity=_managed_identity(transport=transport),
         controller=SimpleNamespace(),
     )
-    submission = {
-        "schema_version": 1,
-        "operation": operation,
-        "authoritative": False,
-        "status": status,
-        "execution_path": "tui_submission",
-        "transport": "filesystem",
-        "principal_id": "alpha",
-        "address": "alpha@agents.localhost",
-        "request_id": "mailreq-1",
-        "submitted_at_utc": "2026-11-24T00:00:00Z",
-        "preview_result": {"message_ref": "preview-ref", "body_text": "private body"},
-        "tui_diagnostics": {"output_text": "private transcript"},
-    }
-
-    calls: list[dict[str, object]] = []
-
-    def dispatch(**kwargs: object) -> dict[str, object]:
-        calls.append(kwargs)
-        return submission
-
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_live_gateway_client_for_controller",
-        lambda _controller, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_local_manager_mail_authority_error",
-        lambda *args, **kwargs: "offline",
-    )
-    monkeypatch.setattr(managed_agents_module, "_run_local_mail_prompt", dispatch)
-
-    if operation == "send":
-        payload = mail_send(
+    with pytest.raises(click.ClickException, match="gateway_dead"):
+        mail_send(
             target,
             to_recipients=["beta@agents.localhost"],
             cc_recipients=[],
@@ -2005,72 +1980,16 @@ def test_mail_write_local_tui_returns_submission_only_receipt(
             attachments=[],
             channel="offline",
         )
-        assert payload["to"] == ["beta@agents.localhost"]
-        assert payload["subject"] == "hello"
-    else:
-        payload = managed_agents_module.mail_reply(
-            target,
-            message_ref="parent-ref",
-            body_content="world",
-            attachments=[],
-            channel="offline",
-        )
-        assert payload["parent_message_ref"] == "parent-ref"
-        assert {"to", "cc", "subject"}.isdisjoint(payload)
-
-    assert len(calls) == 1
-    assert calls[0]["operation"] == operation
-    assert calls[0]["expected_binding_id"] == "binding-test"
-    assert payload["authoritative"] is False
-    assert payload["status"] == status
-    assert payload["execution_path"] == "tui_submission"
-    assert payload["binding_id"] == "binding-test"
-    assert payload["channel"] == "offline"
-    assert payload["request_id"] == "mailreq-1"
-    assert payload["submitted_at_utc"] == "2026-11-24T00:00:00Z"
-    assert "mail list --box sent" in str(payload["verification"])
-    assert {"message_ref", "preview_result", "tui_diagnostics"}.isdisjoint(payload)
-
-
-def test_mail_post_refuses_tui_without_write_authority(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An operator note requires a directly authorized mailbox write."""
-
-    target = ManagedAgentTarget(
-        mode="local",
-        agent_ref="local",
-        identity=_managed_identity(transport="tui"),
-        controller=SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        managed_agents_module, "_resolve_mail_expected_binding", lambda *args: "binding-test"
-    )
-    monkeypatch.setattr(
-        managed_agents_module, "_live_gateway_client_for_controller", lambda *args, **kwargs: None
-    )
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_local_manager_mail_authority_error",
-        lambda *args, **kwargs: "offline",
-    )
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_run_local_mail_prompt",
-        lambda **kwargs: pytest.fail("a post cannot fall back through the TUI"),
-    )
-    with pytest.raises(click.ClickException, match="requires authoritative"):
-        managed_agents_module.mail_post(
-            target,
-            subject="Operator note",
-            body_content="hello",
-            reply_policy="operator_mailbox",
-            attachments=[],
-            channel="offline",
-        )
 
 
 def test_mail_reply_preserves_confirmed_submission_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed parent-state update retains the outcome of the one reply."""
 
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
     target = ManagedAgentTarget(
         mode="local",
         agent_ref="local",
@@ -2115,152 +2034,14 @@ def test_mail_reply_preserves_confirmed_submission_error(monkeypatch: pytest.Mon
     assert calls == ["parent-ref"]
 
 
-@pytest.mark.parametrize(
-    ("backend_kind", "already_reserved", "cao_terminal_ready"),
-    [
-        ("local_interactive", False, False),
-        ("local_interactive", True, False),
-        ("cao_rest", False, False),
-        ("cao_rest", True, False),
-        ("cao_rest", False, True),
-    ],
-)
-def test_local_tui_mail_fallback_uses_owner_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    backend_kind: str,
-    already_reserved: bool,
-    cao_terminal_ready: bool,
-) -> None:
-    """A mailbox fallback competes with ordinary prompts and reports its actual handoff."""
-
-    manifest = tmp_path / "manifest.json"
-    gateway_dir = tmp_path / "gateway"
-    gateway_dir.mkdir()
-    with sqlite3.connect(gateway_dir / "queue.sqlite"):
-        pass
-    monkeypatch.setattr(
-        owner_admission,
-        "_owner_manifest",
-        lambda *_: SimpleNamespace(mode="tui", backend=backend_kind),
-    )
-    if already_reserved:
-        owner_admission.reserve_owner_prompt(manifest, "generation", origin="gateway")
-
-    backend = object.__new__(
-        managed_agents_module.LocalInteractiveSession
-        if backend_kind == "local_interactive"
-        else managed_agents_module.CaoRestSession
-    )
-    actions: list[str] = []
-    if isinstance(backend, managed_agents_module.LocalInteractiveSession):
-        monkeypatch.setattr(backend, "plugin_execution_identity", lambda: ("generation", "pane"))
-
-        def configure(control: object) -> None:
-            """Install a request-specific test control without a tmux runner."""
-
-            backend.m_dispatch_control = control
-
-        monkeypatch.setattr(backend, "configure_request_dispatch", configure)
-
-    request = managed_agents_module.MailPromptRequest(
-        channel="offline",
-        request_id="mailreq-owner-test",
-        operation="mark",
-        prompt="prepared mailbox prompt",
-        expected_binding_id="binding-test",
-    )
-    monkeypatch.setattr(managed_agents_module, "prepare_mail_prompt", lambda **_: request)
-    monkeypatch.setattr(
-        managed_agents_module,
-        "ensure_mailbox_command_ready",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            transport="filesystem",
-            principal_id="alpha",
-            address="alpha@agents.localhost",
-            bindings_version="revision-test",
-        ),
-    )
-    monkeypatch.setattr(
-        managed_agents_module, "_live_gateway_client_for_controller", lambda _: None
-    )
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_manager_prompt_readiness",
-        lambda _controller, *, mode: lambda: actions.append(f"ready:{mode}"),
-    )
-
-    def send(prepared: managed_agents_module.MailPromptRequest) -> list[SessionEvent]:
-        """Attempt a competing gateway reservation while the mailbox call owns the slot."""
-
-        assert prepared == request
-        with pytest.raises(owner_admission.OwnerAdmissionError, match="unresolved"):
-            owner_admission.reserve_owner_prompt(manifest, "generation", origin="gateway")
-        if isinstance(backend, managed_agents_module.LocalInteractiveSession):
-            control = backend.m_dispatch_control
-            assert control is not None
-            control.require_allowed()
-            control.m_input_started.set()
-            control.confirm_handoff()
-        actions.append("send")
-        events = [SessionEvent(kind="submitted", message="prompt submitted", turn_index=1)]
-        if cao_terminal_ready:
-            events.append(
-                SessionEvent(
-                    kind="done",
-                    message="terminal ready",
-                    turn_index=1,
-                    payload={"canonical_runtime_status": "completed"},
-                )
-            )
-        return events
-
-    controller = SimpleNamespace(
-        launch_plan=object(),
-        tmux_session_name="owner",
-        manifest_path=manifest,
-        registry_generation_id="generation",
-        backend_session=backend,
-        control_capabilities=lambda: managed_control_capabilities(
-            mode="tui",
-            tool="codex",
-            backend=backend_kind,
-            native_surface=TerminalNativeSurfaceV1(tmux_session_name="owner", pane_id="%1"),
-        ),
-        execution_scope=nullcontext,
-        send_mail_prompt=send,
-    )
-
-    result = managed_agents_module._run_local_mail_prompt(
-        controller=controller,
-        operation="mark",
-        args={},
-        channel="offline",
-        expected_binding_id="binding-test",
-    )
-
-    assert result["execution_path"] == "tui_submission"
-    assert result["authoritative"] is False
-    assert result["verification_required"] is True
-    assert result["request_id"] == request.request_id
-    active = owner_admission.observe_owner_prompt(manifest, "generation")
-    if already_reserved:
-        assert result["status"] == "busy"
-        assert actions == []
-        assert active is not None and active.origin == "gateway", result
-    else:
-        assert result["status"] == "submitted"
-        assert actions[0] == "ready:tui" and actions[-1] == "send"
-        if cao_terminal_ready:
-            assert active is None
-        else:
-            assert active is not None and active.request_id == request.request_id, result
-            assert active.origin == "manager_mail" and active.state == "handed_off"
-
-
 def test_mail_send_local_headless_uses_verified_manager_direct_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
     monkeypatch.setattr(
         managed_agents_module, "_live_gateway_client_for_controller", lambda *args, **kwargs: None
     )
@@ -2331,6 +2112,11 @@ def test_mail_archive_local_headless_uses_verified_manager_direct_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
+    monkeypatch.setattr(
         managed_agents_module, "_live_gateway_client_for_controller", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(
@@ -2386,6 +2172,11 @@ def test_mail_archive_local_headless_uses_verified_manager_direct_result(
 def test_mail_archive_local_tui_uses_manager_direct_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
     monkeypatch.setattr(
         managed_agents_module, "_live_gateway_client_for_controller", lambda *args, **kwargs: None
     )
@@ -2507,114 +2298,6 @@ def test_mail_resolve_live_server_returns_pair_authority_payload() -> None:
     assert payload["gateway"]["base_url"] == "http://127.0.0.1:43123"
 
 
-def test_enrich_local_mail_prompt_args_resolves_filesystem_mailbox_principals(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    mailbox = FilesystemMailboxResolvedConfig(
-        transport="filesystem",
-        principal_id="sender-principal",
-        address="sender@agents.localhost",
-        filesystem_root=tmp_path / "mailbox",
-        bindings_version="2026-03-29T15:00:00Z",
-        agent_id="sender-principal",
-        binding_id="binding-test",
-    )
-
-    def _fake_load_active_mailbox_registration(
-        mailbox_root: Path, *, address: str
-    ) -> SimpleNamespace:
-        assert mailbox_root == mailbox.filesystem_root
-        if address == "alpha@agents.localhost":
-            return SimpleNamespace(
-                owner_principal_id="alpha-principal",
-                address=address,
-                display_name="Alpha",
-                manifest_path_hint="/tmp/alpha.json",
-                role="alpha-role",
-            )
-        if address == "cc@agents.localhost":
-            return SimpleNamespace(
-                owner_principal_id="cc-principal",
-                address=address,
-                display_name=None,
-                manifest_path_hint=None,
-                role=None,
-            )
-        raise FileNotFoundError(address)
-
-    monkeypatch.setattr(
-        managed_agents_module,
-        "load_active_mailbox_registration",
-        _fake_load_active_mailbox_registration,
-    )
-
-    enriched = managed_agents_module._enrich_local_mail_prompt_args(
-        mailbox=mailbox,
-        operation="send",
-        args={
-            "to": ["alpha@agents.localhost", "alpha@agents.localhost"],
-            "cc": ["cc@agents.localhost"],
-            "subject": "hello",
-            "body_content": "world",
-            "attachments": [],
-        },
-    )
-
-    assert enriched["resolved_sender"] == {
-        "principal_id": "sender-principal",
-        "address": "sender@agents.localhost",
-    }
-    assert enriched["resolved_to"] == [
-        {
-            "principal_id": "alpha-principal",
-            "address": "alpha@agents.localhost",
-            "display_name": "Alpha",
-            "manifest_path_hint": "/tmp/alpha.json",
-            "role": "alpha-role",
-        }
-    ]
-    assert enriched["resolved_cc"] == [
-        {
-            "principal_id": "cc-principal",
-            "address": "cc@agents.localhost",
-        }
-    ]
-
-
-def test_enrich_local_mail_prompt_args_fails_when_recipient_is_unregistered(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    mailbox = FilesystemMailboxResolvedConfig(
-        transport="filesystem",
-        principal_id="sender-principal",
-        address="sender@agents.localhost",
-        filesystem_root=tmp_path / "mailbox",
-        bindings_version="2026-03-29T15:00:00Z",
-        agent_id="sender-principal",
-        binding_id="binding-test",
-    )
-    monkeypatch.setattr(
-        managed_agents_module,
-        "load_active_mailbox_registration",
-        lambda mailbox_root, *, address: (_ for _ in ()).throw(FileNotFoundError(address)),
-    )
-
-    with pytest.raises(click.ClickException, match="missing@agents.localhost"):
-        managed_agents_module._enrich_local_mail_prompt_args(
-            mailbox=mailbox,
-            operation="send",
-            args={
-                "to": ["missing@agents.localhost"],
-                "cc": [],
-                "subject": "hello",
-                "body_content": "world",
-                "attachments": [],
-            },
-        )
-
-
 def _managed_identity(*, transport: str = "headless") -> HoumaoManagedAgentIdentity:
     session_name = "sess-a" if transport == "tui" else None
     terminal_id = "terminal-a" if transport == "tui" else None
@@ -2734,11 +2417,13 @@ def _write_manifest(
     tmp_path: Path,
     launch_plan: LaunchPlan,
     tmux_window_name: str,
+    gateway_mode: Literal["managed", "bare"] = "managed",
 ) -> Path:
     manifest_path = (tmp_path / "session-root" / "manifest.json").resolve()
     payload = build_session_manifest_payload(
         SessionManifestRequest(
             launch_plan=launch_plan,
+            gateway_mode=gateway_mode,
             role_name="r",
             brain_manifest_path=(tmp_path / "brain_manifest.json").resolve(),
             backend_state={
@@ -3107,19 +2792,15 @@ def test_managed_agent_detail_payload_uses_passive_pair_client() -> None:
     assert client.detail_calls == ["published-alpha"]
 
 
-def test_submit_headless_turn_uses_passive_pair_client() -> None:
+def test_displaced_turn_submit_has_no_passive_dispatch() -> None:
+    """Retired submissions provide their replacement without opening a connection."""
     client = _FakePassivePairClient()
     target = ManagedAgentTarget(
-        mode="server",
-        agent_ref="published-alpha",
-        identity=client.m_state.identity,
-        client=client,
+        mode="server", agent_ref="published-alpha", identity=client.m_state.identity, client=client
     )
-
-    response = submit_headless_turn(target, prompt="hello")
-
-    assert response.turn_id == "turn-0001"
-    assert client.turn_calls == [("published-alpha", "hello")]
+    with pytest.raises(click.ClickException, match="control prompt"):
+        submit_headless_turn(target, prompt="hello")
+    assert not client.turn_calls
 
 
 def test_submit_headless_turn_passes_execution_override_to_passive_pair_client() -> None:
@@ -3131,14 +2812,14 @@ def test_submit_headless_turn_passes_execution_override_to_passive_pair_client()
         client=client,
     )
 
-    submit_headless_turn(
+    prompt_managed_agent(
         target,
         prompt="hello",
         model="claude-3-7-sonnet",
         reasoning_level=7,
     )
 
-    request_model = client.turn_request_models[0]
+    request_model = client.gateway_prompt_request_models[0]
     execution = getattr(request_model, "execution")
     assert execution == GatewayExecutionOverrideV1(
         model=GatewayExecutionModelV1(
@@ -3332,64 +3013,6 @@ def test_gateway_mail_notifier_commands_use_live_managed_gateway(
     assert disabled.enabled is False
 
 
-def test_attach_gateway_prefers_local_authority_for_passive_pair(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client = _FakePassivePairClient()
-    identity = client.m_state.identity
-    controller = _FakeGatewayController()
-    target = ManagedAgentTarget(
-        mode="server",
-        agent_ref="published-alpha",
-        identity=identity,
-        client=client,
-    )
-    gateway_status = _gateway_status()
-    record = SimpleNamespace(identity=SimpleNamespace(backend="claude_headless"))
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._resolve_local_gateway_record_for_passive_pair",
-        lambda resolved_target: record,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._resume_controller_from_record",
-        lambda resolved_record: controller,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._identity_from_controller",
-        lambda resolved_controller: identity,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._gateway_status_for_controller",
-        lambda resolved_controller: gateway_status,
-    )
-
-    response = attach_gateway(target)
-
-    assert response.gateway_port == 9901
-    assert controller.attach_calls == [("tmux_auxiliary_window", None)]
-
-
-def test_detach_gateway_requires_local_authority_for_passive_pair(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client = _FakePassivePairClient()
-    target = ManagedAgentTarget(
-        mode="server",
-        agent_ref="published-alpha",
-        identity=client.m_state.identity,
-        client=client,
-    )
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._resolve_local_gateway_record_for_passive_pair",
-        lambda resolved_target: None,
-    )
-
-    with pytest.raises(click.ClickException, match="requires local authority on the owning host"):
-        detach_gateway(target)
-
-
 def test_relaunch_managed_agent_uses_local_controller() -> None:
     calls: list[str] = []
     target = ManagedAgentTarget(
@@ -3560,6 +3183,7 @@ def test_manager_tui_detail_uses_the_saved_detector_version_and_pane(
         launch_plan=_sample_launch_plan(
             tmp_path=tmp_path, backend="local_interactive", tool="kimi"
         ),
+        gateway_mode="bare",
         tmux_window_name="agent",
     )
     raw = load_session_manifest(manifest_path).payload
@@ -3613,6 +3237,7 @@ def test_tui_state_preserves_publication_when_owner_socket_is_denied(
     manifest_path = _write_manifest(
         tmp_path=tmp_path,
         launch_plan=_sample_launch_plan(tmp_path=tmp_path, backend="local_interactive"),
+        gateway_mode="bare",
         tmux_window_name="manual",
     )
     target = _observation_target(manifest_path)
@@ -3644,77 +3269,41 @@ def test_tui_state_preserves_publication_when_owner_socket_is_denied(
     assert manifest_path.read_bytes() == before
 
 
-def _stub_manager_headless_prompt_owner(monkeypatch, tmp_path):
-    """Model a verified, reserved headless runtime for manager routing tests."""
-
-    manifest = tmp_path / "sessions" / "headless" / "manifest.json"
-    calls = []
-    settled = []
-    claim = SimpleNamespace(
-        request_id="owned-request-1",
-        active=lambda: True,
-        handoff=lambda: None,
-        finish=lambda result, **_: settled.append(result),
-    )
-    monkeypatch.setattr(managed_agents_module, "reserve_owner_prompt", lambda *a, **kw: claim)
-
-    def send(prompt, **kwargs):
-        """Record exactly which durable request selected the worker artifacts."""
-
-        calls.append((prompt, kwargs))
-        return [SessionEvent(kind="done", message="done", turn_index=1)]
-
-    controller = SimpleNamespace(
-        manifest_path=manifest,
-        registry_generation_id="generation-1",
-        backend_session=None,
-        send_prompt=send,
-        control_capabilities=lambda: managed_control_capabilities(
-            tool="codex", backend="codex_headless", mode="headless", native_surface=None
-        ),
-    )
-    return controller, claim, calls, settled
-
-
-def test_local_prompt_and_interrupt_use_captured_owner_request(monkeypatch, tmp_path) -> None:
-    controller, claim, calls, settled = _stub_manager_headless_prompt_owner(monkeypatch, tmp_path)
-    turn_dir = controller.manifest_path.parent / f"manifest.turn-artifacts/{claim.request_id}"
-    monkeypatch.setattr(
-        managed_agents_module, "observe_owner_prompt", lambda *a: SimpleNamespace(turn_dir=turn_dir)
-    )
-    interrupted = []
+@pytest.mark.parametrize("dispatch", ["queued", "immediate"])
+def test_managed_control_uses_selected_gateway(monkeypatch, dispatch) -> None:
+    """Both policies require the selected listener and preserve the original input."""
     monkeypatch.setattr(
         managed_agents_module,
-        "interrupt_owned_headless_attempt",
-        lambda path: (
-            interrupted.append(path)
-            or SessionControlResult(status="ok", action="interrupt", detail="done")
-        ),
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="managed"),
     )
+    calls = []
+
+    def prompt(target, **kwargs):
+        calls.append(kwargs)
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(managed_agents_module, "gateway_prompt", prompt)
     target = ManagedAgentTarget(
         mode="local",
-        agent_ref="agent-joined",
-        identity=_managed_identity(),
-        controller=controller,
+        agent_ref="local",
+        identity=_managed_identity(transport="tui"),
+        controller=SimpleNamespace(),
     )
-
-    prompt_response = prompt_managed_agent(target, prompt="hello")
-    interrupt_response = interrupt_managed_agent(target)
-
-    assert prompt_response.success is True
-    assert prompt_response.request_kind == "submit_prompt"
-    assert prompt_response.request_id == claim.request_id
-    assert prompt_response.delivery_state == "completed"
-    assert settled == ["completed"]
-    assert interrupt_response.success is True
-    assert interrupt_response.detail == "done"
-    assert interrupted == [turn_dir]
-    assert calls == [
-        ("hello", {"execution_model": None, "turn_artifact_dir_name": claim.request_id})
-    ]
+    assert prompt_managed_agent(target, prompt="verbatim", dispatch=dispatch) == {
+        "status": "accepted"
+    }
+    assert calls[0]["prompt"] == "verbatim" and calls[0]["dispatch"] == dispatch
 
 
-def test_prompt_managed_agent_rejects_execution_override_for_tui_target() -> None:
+def test_prompt_managed_agent_rejects_execution_override_for_tui_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda *_: SimpleNamespace(gateway_mode="bare"),
+    )
     target = ManagedAgentTarget(
         mode="local",
         agent_ref="agent-joined",
@@ -3732,6 +3321,11 @@ def test_open_browser_verifies_current_owner_before_opening(
 ) -> None:
     """Only the verified local owner may invoke the private opener."""
 
+    monkeypatch.setattr(
+        managed_agents_module,
+        "_read_running_agent_manifest",
+        lambda _: SimpleNamespace(gateway_mode="bare"),
+    )
     backend = KimiWebSession()
     checks: list[str] = []
 
@@ -3786,15 +3380,14 @@ def test_server_interrupt_uses_transport_neutral_request_route() -> None:
         mode="server",
         agent_ref="tracked-1",
         identity=_managed_identity(),
-        client=SimpleNamespace(submit_managed_agent_request=_submit_managed_agent_request),
+        client=SimpleNamespace(interrupt_managed_agent_gateway=_submit_managed_agent_request),
     )
 
     response = interrupt_managed_agent(target)
 
     assert isinstance(response, HoumaoManagedAgentRequestAcceptedResponse)
     assert response.detail == "Best-effort TUI interrupt signal dispatched."
-    assert captured[0][0] == "tracked-1"
-    assert isinstance(captured[0][1], HoumaoManagedAgentInterruptRequest)
+    assert captured[0][0] == "tracked-1" and captured[0][1].dispatch == "immediate"
 
 
 def test_headless_detail_uses_exit_artifact_with_unobservable_supervisor(
@@ -3829,162 +3422,3 @@ def test_headless_detail_uses_exit_artifact_with_unobservable_supervisor(
     assert detail.summary_state.turn.phase == "unknown"
     assert detail.summary_state.identity.lifecycle_state == "active"
     assert detail.summary_state.publication.lease_freshness == "current"
-
-
-def test_attach_gateway_uses_local_runtime_controller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller = _FakeGatewayController()
-    target = ManagedAgentTarget(
-        mode="local",
-        agent_ref="published-alpha",
-        identity=_managed_identity(),
-        controller=controller,
-    )
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._gateway_status_for_controller",
-        lambda resolved_controller: _gateway_status(),
-    )
-
-    response = attach_gateway(target)
-
-    assert response.gateway_port == 9901
-    assert controller.attach_calls == [("tmux_auxiliary_window", None)]
-
-
-def test_attach_gateway_can_request_background_execution_for_local_controller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller = _FakeGatewayController()
-    target = ManagedAgentTarget(
-        mode="local",
-        agent_ref="published-alpha",
-        identity=_managed_identity(),
-        controller=controller,
-    )
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._gateway_status_for_controller",
-        lambda resolved_controller: _gateway_status(),
-    )
-
-    response = attach_gateway(target, background=True)
-
-    assert response.gateway_port == 9901
-    assert controller.attach_calls == [("detached_process", None)]
-
-
-def test_attach_gateway_forwards_tui_timing_overrides_to_local_controller(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller = _FakeGatewayController()
-    target = ManagedAgentTarget(
-        mode="local",
-        agent_ref="published-alpha",
-        identity=_managed_identity(),
-        controller=controller,
-    )
-    timings = GatewayTuiTrackingTimingOverridesV1(stale_active_recovery_seconds=6.0)
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.managed_agents._gateway_status_for_controller",
-        lambda resolved_controller: _gateway_status(),
-    )
-
-    response = attach_gateway(target, tui_tracking_timing_overrides=timings)
-
-    assert response.gateway_port == 9901
-    assert controller.attach_calls == [("tmux_auxiliary_window", timings)]
-
-
-def test_attach_gateway_rejects_remote_passive_pair_without_local_authority() -> None:
-    captured: list[tuple[str, object]] = []
-    target = ManagedAgentTarget(
-        mode="server",
-        agent_ref="published-alpha",
-        identity=_managed_identity(),
-        client=SimpleNamespace(
-            pair_authority_kind="houmao-passive-server",
-            attach_managed_agent_gateway=lambda agent_ref, request_model=None: (
-                captured.append((agent_ref, request_model)) or _gateway_status()
-            ),
-        ),
-    )
-
-    with pytest.raises(click.ClickException, match="local authority"):
-        attach_gateway(target, background=True)
-
-    assert captured == []
-
-
-def test_attach_gateway_rejects_remote_passive_pair_with_tui_timing_overrides() -> None:
-    captured: list[tuple[str, object]] = []
-    timings = GatewayTuiTrackingTimingOverridesV1(
-        watch_poll_interval_seconds=0.25,
-        stale_active_recovery_seconds=6.0,
-        final_stable_active_recovery_seconds=18.0,
-    )
-    target = ManagedAgentTarget(
-        mode="server",
-        agent_ref="published-alpha",
-        identity=_managed_identity(),
-        client=SimpleNamespace(
-            pair_authority_kind="houmao-passive-server",
-            attach_managed_agent_gateway=lambda agent_ref, request_model=None: (
-                captured.append((agent_ref, request_model)) or _gateway_status()
-            ),
-        ),
-    )
-
-    with pytest.raises(click.ClickException, match="local authority"):
-        attach_gateway(target, tui_tracking_timing_overrides=timings)
-
-    assert captured == []
-
-
-def test_submit_headless_turn_uses_local_runtime_controller(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller, claim, calls, settled = _stub_manager_headless_prompt_owner(monkeypatch, tmp_path)
-    target = ManagedAgentTarget(
-        mode="local",
-        agent_ref="agent-joined",
-        identity=_managed_identity(),
-        controller=controller,
-    )
-
-    monkeypatch.setattr(
-        managed_agents_module,
-        "_turn_snapshot_from_id",
-        lambda *, controller, turn_id: managed_agents_module.HeadlessTurnSnapshot(
-            turn_id=turn_id,
-            turn_index=1,
-            status="completed",
-            started_at_utc="2026-01-01T00:00:00+00:00",
-            completed_at_utc="2026-01-01T00:00:02+00:00",
-            completion_source="process_exit",
-            stdout_path=None,
-            stderr_path=None,
-            status_path=None,
-            returncode=0,
-            history_summary=None,
-            error=None,
-        ),
-    )
-
-    response = submit_headless_turn(target, prompt="summarize")
-
-    assert response.success is True
-    assert response.turn_id == claim.request_id
-    assert settled == ["completed"]
-    assert calls == [
-        (
-            "summarize",
-            {
-                "turn_artifact_dir_name": claim.request_id,
-                "execution_model": None,
-            },
-        )
-    ]

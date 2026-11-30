@@ -5,14 +5,12 @@ from __future__ import annotations
 from houmao.agents.realm_controller.gateway_access_runtime import (
     GatewayRuntimeAccess,
     gateway_access_for_manifest,
-    load_gateway_access_config,
     owner_gateway_client_binding,
 )
 from houmao.gateway.access import GatewayAccessError, GatewayClientBinding
 from houmao.gateway.deployment import (
     GatewayEndpointDescriptor,
     owner_gateway_base_url,
-    validate_gateway_access_config_path,
 )
 from houmao.gateway.terminal_entry_contracts import (
     GatewayTerminalEntryMode,
@@ -28,7 +26,7 @@ from houmao.mailbox.online_models import (
 from houmao.mailbox.online_models import OnlineAuthorityContext
 from houmao.mailbox.errors import GatewayMailboxMutationError
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -37,14 +35,15 @@ import json
 import os
 from pathlib import Path
 import shlex
-from time import monotonic, sleep
 from typing import Any, Literal, TypeVar, cast
+from hashlib import sha256
+import time
 import uuid
 
 import click
-from pydantic import BaseModel, JsonValue, ValidationError
+from pydantic import BaseModel, ValidationError
 
-from houmao.execution.context import execution_is_read_only, validate_execution_owner
+from houmao.execution.context import validate_execution_owner
 from houmao.execution.tmux import TmuxObservationError
 from houmao.execution.locators import (
     ExecutorAgentLocatorV1,
@@ -62,7 +61,7 @@ from houmao.execution.models import (
 from houmao.ag_ui.models import AgUiEventPublishRequest, AgUiEventPublishResponse
 from houmao.agents.hermes_profile import HERMES_STANDALONE_RELAUNCH_REFUSAL
 from houmao.agents.hermes_profile_cleanup import stop_hermes_from_saved_session
-from houmao.agents.mailbox_runtime_models import FilesystemMailboxResolvedConfig, MailboxChannel
+from houmao.agents.mailbox_runtime_models import MailboxChannel
 from houmao.agents.mailbox_runtime_support import (
     LiveGatewayBindingResolution,
     LiveMailboxesBindingResolution,
@@ -71,23 +70,13 @@ from houmao.agents.mailbox_runtime_support import (
 )
 from houmao.agents.model_selection import ModelConfig, normalize_model_config
 from houmao.agents.realm_controller.agent_identity import normalize_agent_identity_name
-from houmao.agents.realm_controller.backends.cao_rest import CaoRestSession
-from houmao.agents.realm_controller.backends.dispatch_control import HeadlessDispatchControl
-from houmao.agents.realm_controller.backends.headless_base import HeadlessInteractiveSession
-from houmao.agents.realm_controller.backends.hermes_native import (
-    HermesDeadlineExpired,
-    HermesRpcRefused,
-)
-from houmao.agents.realm_controller.backends.hermes_tui import (
-    HermesAdmissionUncertain,
-    HermesTuiSession,
-)
 from houmao.agents.realm_controller.backends.kimi_web import KimiWebSession
-from houmao.agents.realm_controller.backends.local_interactive import LocalInteractiveSession
-from houmao.agents.realm_controller.backends.dsh_web import DshWebSession, DshWebSessionState
 from houmao.agents.realm_controller.backends.service_runtime import ManagedServiceSession
-from houmao.agents.realm_controller.web_observation import WebObservation
-from houmao.agents.realm_controller.gateway_storage import web_attach_metadata_from_state
+from houmao.agents.realm_controller.backends.hermes_tui import (
+    HermesTuiSession,
+    HermesAdmissionUncertain,
+)
+from houmao.agents.realm_controller.backends.dsh_web import DshWebSessionState
 from houmao.passive_server.compatibility import (
     gateway_summary_from_status,
 )
@@ -95,6 +84,9 @@ from houmao.agents.realm_controller.backends.headless_output import (
     HeadlessProvider,
     resolve_headless_provider,
 )
+from houmao.agents.realm_controller.backends.dispatch_control import HeadlessDispatchControl
+from houmao.agents.realm_controller.backends.headless_base import HeadlessInteractiveSession
+from houmao.agents.realm_controller.usage_support import headless_artifact_process_alive
 from houmao.agents.realm_controller.backends.headless_runner import (
     interrupt_owned_headless_attempt,
     load_headless_turn_events,
@@ -115,7 +107,6 @@ from houmao.agents.realm_controller.errors import (
     BackendExecutionError,
     BrainLaunchRuntimeError,
     GatewayHttpError,
-    MailboxCommandError,
     RetiredJoinedSessionError,
     SessionManifestError,
 )
@@ -137,9 +128,7 @@ from houmao.agents.realm_controller.gateway_client import GatewayClient, Gateway
 from houmao.agents.realm_controller.owner_admission import (
     OwnerAdmissionError,
     guard_owner_operation,
-    observe_owner_prompt,
     owner_operation_guard_exists,
-    reserve_owner_prompt,
 )
 from houmao.agents.realm_controller.native_refresh import (
     inspect_native_home,
@@ -153,11 +142,13 @@ from houmao.agents.realm_controller.native_refresh_models import (
     NativeRefreshRequestV1,
     NativeRefreshResultV1,
 )
+from houmao.agents.realm_controller.models import HeadlessTurnSessionSelection
 from houmao.agents.realm_controller.gateway_models import (
     GatewayAcceptedRequestV1,
+    GatewayChatSessionSelectorV1,
+    GatewayInterruptControlRequestV1,
     GatewayControlInputRequestV1,
     GatewayControlInputResultV1,
-    GatewayCurrentExecutionMode,
     GatewayMailActionResponseV1,
     GatewayMailArchiveRequestV1,
     GatewayMailAttachmentUploadV1,
@@ -182,7 +173,6 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayMailStatusV1,
     GatewayPromptControlErrorV1,
     GatewayPromptAdmissionPolicy,
-    GatewayPromptControlRequestV1,
     GatewayPromptControlResultV1,
     GatewayReminderCreateBatchV1,
     GatewayReminderCreateResultV1,
@@ -190,10 +180,8 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayReminderListV1,
     GatewayReminderPutV1,
     GatewayReminderV1,
-    GatewayRequestPayloadInterruptV1,
     GatewayStatusV1,
     GatewayCurrentInstanceV1,
-    GatewayTuiTrackingTimingOverridesV1,
     GatewayWebEntryTicketV1,
 )
 from houmao.agents.realm_controller.gateway_storage import (
@@ -205,11 +193,7 @@ from houmao.agents.realm_controller.gateway_storage import (
     resolve_internal_gateway_attach_contract,
 )
 from houmao.agents.realm_controller.mail_commands import (
-    MailPromptRequest,
     build_verified_mail_command_result,
-    ensure_mailbox_command_ready,
-    prepare_mail_prompt,
-    run_mail_prompt,
 )
 from houmao.agents.realm_controller.registry_models import (
     ExternalManagedAgentRegistryRecordV1,
@@ -243,13 +227,10 @@ from houmao.agents.realm_controller.runtime import (
 from houmao.agents.realm_controller.models import (
     RelaunchChatSessionSelection,
     SessionControlResult,
-    SessionEvent,
 )
 from houmao.agents.realm_controller.managed_control import (
     MANAGED_STRUCTURED_TUI_BACKENDS,
-    terminal_prompt_not_ready_reasons,
 )
-from houmao.agents.realm_controller.run_modes import RunMode
 from houmao.agents.realm_controller.manifest import (
     default_manifest_path,
     load_registry_mode_authority,
@@ -261,7 +242,7 @@ from houmao.agents.realm_controller.boundary_models import SessionManifestPayloa
 from houmao.agents.realm_controller.self_manifest import VerifiedSelfManifest, resolve_self_manifest
 from houmao.cao.rest_client import CaoApiError
 from houmao.cao.no_proxy import normalize_cao_base_url
-from houmao.mailbox import MailboxBootstrapError, load_active_mailbox_registration
+from houmao.mailbox import MailboxBootstrapError
 from houmao.mailbox.managed import ManagedMailboxOperationError
 from houmao.mailbox.models import MailboxChannelStatusV1
 from houmao.mailbox.scope import MailScope, MailboxScopeError
@@ -271,18 +252,14 @@ from houmao.mailbox.protocol import (
     OperatorOriginReplyPolicy,
 )
 from houmao.shared_tui_tracking.ownership import SingleSessionTrackingRuntime
-from houmao.gateway.plugins import GatewayPluginConfiguration
 from houmao.server.models import (
     HoumaoHeadlessTurnAcceptedResponse,
     HoumaoHeadlessTurnEvent,
     HoumaoHeadlessTurnEventsResponse,
-    HoumaoHeadlessTurnRequest,
     HoumaoHeadlessTurnStatusResponse,
     HoumaoManagedAgentActionResponse,
-    HoumaoManagedAgentGatewayAttachRequest,
     HoumaoManagedAgentDetailResponse,
     HoumaoManagedAgentGatewayPromptControlRequest,
-    HoumaoManagedAgentGatewayRequestCreate,
     HoumaoManagedAgentIdentity,
     HoumaoManagedAgentListResponse,
     HoumaoManagedAgentRequestAcceptedResponse,
@@ -305,7 +282,7 @@ from .common import (
     resolve_managed_agent_identity,
     resolve_server_base_url,
 )
-from .mail_receipts import submitted_mail_receipt, verified_mail_receipt
+from .mail_receipts import verified_mail_receipt
 from .managed_agent_observation import observe_selected_agent
 
 _HEADLESS_BACKENDS = frozenset(
@@ -2487,7 +2464,12 @@ def managed_agent_state_payload(target: ManagedAgentTarget) -> HoumaoManagedAgen
         if target.external_record is not None:
             return _annotate_external_state_response(response, target.external_record)
         return response
-    if target.mode == "local" and target.record is not None:
+    if target.record is not None and target.mode in {
+        "local",
+        "local_stopped",
+        "local_stale",
+        "local_degraded",
+    }:
         return _observe_recorded_managed_agent(target).summary_state
     raise click.ClickException(
         _format_unavailable_local_controller_message(
@@ -2548,7 +2530,12 @@ def managed_agent_detail_payload(target: ManagedAgentTarget) -> HoumaoManagedAge
         if target.external_record is not None:
             return _annotate_external_detail_response(response, target.external_record)
         return response
-    if target.mode == "local" and target.record is not None:
+    if target.record is not None and target.mode in {
+        "local",
+        "local_stopped",
+        "local_stale",
+        "local_degraded",
+    }:
         return _observe_recorded_managed_agent(target)
     raise click.ClickException(
         _format_unavailable_local_controller_message(
@@ -2578,9 +2565,9 @@ def _require_native_common_target(target: ManagedAgentTarget) -> None:
 def _native_common_gateway_client(controller: RuntimeSessionController) -> GatewayClient | None:
     """Use an attached gateway without falling back after its transport fails."""
 
-    if gateway_paths_from_manifest_path(controller.manifest_path) is None:
+    if _read_running_agent_manifest(controller).gateway_mode == "bare":
         return None
-    client = _live_gateway_client_for_controller(controller)
+    client = _require_live_gateway_client_for_controller(controller)
     if (
         client is None
         and _gateway_status_for_controller(controller).gateway_health != "not_attached"
@@ -2695,349 +2682,168 @@ def prompt_managed_agent(
     prompt: str,
     model: str | None = None,
     reasoning_level: int | None = None,
+    dispatch: Literal["immediate", "queued"] = "immediate",
+    admission_policy: GatewayPromptAdmissionPolicy | None = None,
+    chat_session: GatewayChatSessionSelectorV1 | None = None,
 ) -> object:
-    """Submit the default prompt path for one managed agent."""
+    """Submit scoped verbatim control under the selected target's immutable mode."""
 
     if target.mode == "executor":
-        result = _executor_payload(
-            target, "prompt", {"prompt": prompt, "model": model, "reasoning_level": reasoning_level}
+        return _executor_payload(
+            target,
+            "prompt",
+            {
+                "prompt": prompt,
+                "model": model,
+                "reasoning_level": reasoning_level,
+                "dispatch": dispatch,
+                "admission_policy": admission_policy,
+                "chat_session": chat_session.model_dump(mode="json") if chat_session else None,
+            },
         )
-        assert target.executor_locator is not None
-        return {
-            **result,
-            "execution_context": target.executor_locator.binding.model_dump(mode="json"),
-        }
-    execution_model = _resolve_execution_model_override(
-        model=model,
-        reasoning_level=reasoning_level,
-    )
-    if target.identity.mode != "service":
-        _require_headless_execution_override_target(
-            target=target,
-            execution_model=execution_model,
-        )
-    if _target_uses_pair_api(target):
-        assert target.client is not None
-        from houmao.server.models import HoumaoManagedAgentSubmitPromptRequest
-
-        return pair_request(
-            target.client.submit_managed_agent_request,
-            target.agent_ref,
-            HoumaoManagedAgentSubmitPromptRequest(
-                prompt=prompt,
-                execution=_execution_override_payload(execution_model),
-            ),
-        )
-
     if (
-        target.identity.mode == "tui"
-        and target.identity.backend not in MANAGED_STRUCTURED_TUI_BACKENDS
-        and target.record is not None
+        _target_uses_pair_api(target)
+        or _read_running_agent_manifest(
+            _running_agent_authority(target, operation="submit a prompt")
+        ).gateway_mode
+        == "managed"
     ):
-        try:
-            selected = read_selected_manifest(target)
-            health = _probe_recorded_terminal(target.record, selected.payload)
-        except OwnerTerminalInspectionUnavailable as exc:
-            raise click.ClickException(str(exc)) from exc
-        if health.state in {"stale_missing_session", "degraded_missing_primary"}:
-            failed = replace(
-                target, mode="local_stale" if not health.session_exists else "local_degraded"
-            )
-            raise click.ClickException(
-                _format_unavailable_local_controller_message(
-                    target=failed, operation="submit a prompt"
-                )
-            )
-    controller = _require_live_local_controller(
-        target, operation="submit a prompt", existing_only=True
-    )
-    return _dispatch_owned_manager_prompt(
-        controller,
-        tracked_agent_id=target.identity.tracked_agent_id,
-        prompt=prompt,
-        execution_model=execution_model,
-    )
-
-
-def _dispatch_owned_manager_prompt(
-    controller: RuntimeSessionController,
-    *,
-    tracked_agent_id: str,
-    prompt: str,
-    execution_model: ModelConfig | None,
-) -> HoumaoManagedAgentRequestAcceptedResponse:
-    """Use one owner reservation for both manager prompt entrypoints."""
-
-    if not prompt.strip():
-        raise click.ClickException("Prompt must not be empty.")
-    generation = controller.registry_generation_id
-    if generation is None:
-        raise click.ClickException("The selected owner has no current generation.")
-    backend = controller.backend_session
-    dispatch_attempted = False
-    try:
-        capabilities = controller.control_capabilities()
-        capabilities.require("prompt")
-        if isinstance(backend, HermesTuiSession):
-            if execution_model is not None:
-                raise BackendExecutionError("Hermes requests use the launch-selected model.")
-            return _dispatch_hermes_tui_manager_prompt(
-                controller,
-                backend,
-                tracked_agent_id=tracked_agent_id,
-                generation=generation,
-                prompt=prompt,
-            )
-        claim = reserve_owner_prompt(
-            controller.manifest_path,
-            generation,
-            origin="manager",
-            readiness=_manager_prompt_readiness(controller, mode=capabilities.mode),
+        return gateway_prompt(
+            target,
+            prompt=prompt,
+            model=model,
+            reasoning_level=reasoning_level,
+            dispatch=dispatch,
+            admission_policy=admission_policy or "ready_only",
+            chat_session=chat_session,
         )
-    except (BrainLaunchRuntimeError, OSError) as exc:
-        if isinstance(backend, HermesTuiSession):
-            if isinstance(exc, OwnerAdmissionError):
-                raise HermesManagerPromptRefused(exc.code, str(exc)) from None
-            if isinstance(exc, HermesDeadlineExpired):
-                raise HermesManagerPromptRefused("deadline_exhausted", str(exc)) from None
-            if isinstance(exc, HermesRpcRefused):
-                raise HermesManagerPromptRefused("native_refusal", str(exc)) from None
-        raise click.ClickException(str(exc)) from None
-
-    dispatch = HeadlessDispatchControl.from_callbacks(
-        allowed=claim.active,
-        confirmed=claim.handoff,
-        deadline=monotonic() + 300,
-        manifest_path=controller.manifest_path,
-        generation_id=generation,
+    if dispatch != "immediate" or admission_policy is not None:
+        raise click.ClickException(
+            "gateway_required: Bare control accepts immediate local input. Omit the queue and admission policy."
+        )
+    execution = _resolve_execution_model_override(model=model, reasoning_level=reasoning_level)
+    _require_headless_execution_override_target(target=target, execution_model=execution)
+    controller = _require_live_local_controller(
+        target, operation="submit a local prompt", existing_only=True
     )
+    capabilities = controller.control_capabilities()
+    capabilities.require("prompt")
+    selection = None
+    if chat_session is not None:
+        if capabilities.mode != "headless":
+            raise click.ClickException("Explicit bare session selection requires headless mode.")
+        if chat_session.mode in {"new", "exact", "tool_last_or_new"}:
+            selection = HeadlessTurnSessionSelection(
+                mode=cast(Literal["new", "exact", "tool_last_or_new"], chat_session.mode),
+                session_id=chat_session.id,
+            )
+        elif chat_session.mode == "current":
+            manifest = controller.require_managed_control_owner()
+            if manifest.headless is None or not manifest.headless.session_id:
+                raise click.ClickException("The bare runtime has no current native session.")
+            selection = HeadlessTurnSessionSelection(
+                mode="exact", session_id=manifest.headless.session_id
+            )
+    generation = controller.require_managed_control_owner().registry_generation_id
+    request_id = uuid.uuid4().hex
+    backend = controller.backend_session
+    if isinstance(backend, HermesTuiSession):
+        with controller.execution_scope():
+            try:
+                admission = backend.submit_native_prompt(
+                    prompt, request_id=request_id, bare_local=True
+                )
+            except OwnerAdmissionError as exc:
+                raise HermesManagerPromptRefused(exc.code, str(exc)) from None
+            except HermesAdmissionUncertain:
+                admission = None
+        terminal = admission.terminal_outcome if admission else None
+        delivery: Literal[
+            "queued", "handed_off", "completed", "failed", "interrupted", "uncertain"
+        ] = terminal or (
+            "queued"
+            if admission and admission.state == "queued"
+            else "handed_off"
+            if admission and admission.state == "running"
+            else "uncertain"
+        )
+        return HoumaoManagedAgentRequestAcceptedResponse(
+            success=delivery in {"queued", "handed_off", "completed"},
+            tracked_agent_id=target.identity.tracked_agent_id,
+            request_id=request_id,
+            request_kind="submit_prompt",
+            disposition="accepted",
+            delivery_state=delivery,
+            detail="Bare Hermes native admission is " + delivery + ".",
+            evidence_source=capabilities.evidence_source,
+        )
+    guarded = (
+        backend
+        if isinstance(backend, (HeadlessInteractiveSession, ManagedServiceSession))
+        else None
+    )
+    if guarded is not None:
+        assert generation is not None
+        request_id = _bare_turn_prefix(generation) + request_id
+        guarded.configure_request_dispatch(
+            HeadlessDispatchControl.from_callbacks(
+                allowed=lambda: controller.require_managed_control_owner().gateway_mode == "bare",
+                confirmed=lambda: None,
+                deadline=time.monotonic() + 300,
+                manifest_path=controller.manifest_path,
+                generation_id=generation,
+            )
+        )
     try:
-        if isinstance(
-            backend,
-            (HeadlessInteractiveSession, DshWebSession, KimiWebSession, ManagedServiceSession),
-        ):
-            backend.configure_request_dispatch(dispatch)
-        dispatch_attempted = True
         events = controller.send_prompt(
             prompt,
-            execution_model=execution_model,
-            turn_artifact_dir_name=claim.request_id,
+            session_selection=selection,
+            execution_model=execution,
+            turn_artifact_dir_name=request_id if guarded is not None else None,
         )
-    except BackendExecutionError as exc:
-        if isinstance(backend, (KimiWebSession, LocalInteractiveSession)) and not (
-            dispatch.m_input_started.is_set()
-        ):
-            claim.finish("failed")
-            raise click.ClickException(str(exc)) from None
-        claim.finish("uncertain" if dispatch_attempted else "failed")
-        raise
-    except BaseException:
-        # Input may have crossed the native boundary before a process or caller disappeared.
-        claim.finish("uncertain" if dispatch_attempted else "failed")
-        raise
+    except BackendExecutionError:
+        result = (
+            backend.m_last_run_result if isinstance(backend, HeadlessInteractiveSession) else None
+        )
+        if result is None or result.turn_id != request_id:
+            raise
+        raise click.ClickException(
+            f"The bare headless turn failed. Inspect turn status {request_id} and its saved stderr."
+        ) from None
     finally:
-        if isinstance(
-            backend,
-            (HeadlessInteractiveSession, DshWebSession, KimiWebSession, ManagedServiceSession),
-        ):
-            backend.configure_request_dispatch(None)
-
-    delivery_state: Literal["handed_off", "completed", "interrupted", "failed", "uncertain"]
-    headless_turn_index = None
-    if capabilities.mode == "tui" and any(event.kind == "submitted" for event in events):
-        claim.handoff()
-        delivery_state = "handed_off"
-        detail = "Prompt handed off to the terminal. Provider completion is unconfirmed."
-    elif (
-        terminal := next((event for event in reversed(events) if event.kind == "done"), None)
-    ) is not None:
-        payload = terminal.payload or {}
-        outcome = payload.get("outcome", "completed" if capabilities.mode == "headless" else None)
-        if outcome in ("completed", "interrupted", "failed"):
-            delivery_state = cast(Literal["completed", "interrupted", "failed"], outcome)
-            claim.finish(delivery_state, evidence=capabilities.evidence_source)
-            detail = f"Native prompt outcome: {delivery_state}."
-            if capabilities.mode == "headless":
-                headless_turn_index = terminal.turn_index
-        else:
-            delivery_state = "uncertain"
-            claim.finish(delivery_state)
-            detail = "The owner could not verify the native prompt outcome."
+        if guarded is not None:
+            guarded.configure_request_dispatch(None)
+    done = next((event for event in reversed(events) if event.kind == "done"), None)
+    payload = done.payload if done is not None and done.payload else {}
+    failed = payload.get("returncode") not in (None, 0) or any(
+        event.kind == "error" for event in events
+    )
+    outcome = payload.get("outcome")
+    if outcome in ("failed", "interrupted", "uncertain"):
+        failed = True
+        delivery = cast(Literal["failed", "interrupted", "uncertain"], outcome)
     else:
-        delivery_state = "uncertain"
-        claim.finish(delivery_state)
-        detail = "The owner could not verify the native prompt outcome."
-    if isinstance(backend, KimiWebSession) and any(
-        event.kind == "status"
-        and event.payload is not None
-        and event.payload.get("phase") == "native_admission"
-        and event.payload.get("native_status") == "queued"
-        for event in events
-    ):
-        detail = f"Kimi accepted the prompt as queued. {detail}"
+        delivery = "failed" if failed else "completed" if done else "handed_off"
     return HoumaoManagedAgentRequestAcceptedResponse(
-        success=delivery_state in {"handed_off", "completed"},
-        tracked_agent_id=tracked_agent_id,
-        request_id=claim.request_id,
+        success=not failed,
+        tracked_agent_id=target.identity.tracked_agent_id,
+        request_id=request_id,
         request_kind="submit_prompt",
         disposition="accepted",
-        detail=detail,
-        delivery_state=delivery_state,
-        evidence_source=capabilities.evidence_source,
-        headless_turn_id=claim.request_id if capabilities.mode == "headless" else None,
-        headless_turn_index=headless_turn_index,
-    )
-
-
-def _dispatch_hermes_tui_manager_prompt(
-    controller: RuntimeSessionController,
-    backend: HermesTuiSession,
-    *,
-    tracked_agent_id: str,
-    generation: str,
-    prompt: str,
-) -> HoumaoManagedAgentRequestAcceptedResponse:
-    """Reserve and observe one prompt for the pinned Hermes conversation."""
-
-    if execution_is_read_only():
-        raise OwnerAdmissionError("unavailable", "Read-only execution cannot submit a prompt.")
-    delivery: Literal["queued", "handed_off", "completed", "failed", "interrupted", "uncertain"]
-    with controller.execution_scope():
-        # Native observation reconciles the owner ledger and needs its own transaction.
-        observed = controller.observe_managed_tui()
-        if (
-            observed.freshness != "current"
-            or observed.owner_available is not True
-            or observed.connection_ready is not True
-        ):
-            raise OwnerAdmissionError(
-                "unavailable", "The native Hermes conversation is unavailable."
-            )
-        if observed.active_request_id is not None:
-            raise OwnerAdmissionError("not_ready", "The owner has an unresolved prompt attempt.")
-        if observed.can_accept_prompt_now is not True:
-            raise OwnerAdmissionError("not_ready", "The native Hermes conversation is busy.")
-
-        claim = reserve_owner_prompt(
-            controller.manifest_path,
-            generation,
-            origin="manager",
-            reconcile_tui=backend.reconcile_owner_attempt,
-        )
-        try:
-            admission = backend.submit_native_prompt(
-                prompt, request_id=claim.request_id, owner_claim=claim, existing_only=True
-            )
-        except HermesAdmissionUncertain as exc:
-            delivery = "uncertain"
-            detail = str(exc)
-        else:
-            settled = backend.wait_for_native_prompt(claim, admission)
-            outcome = settled.terminal_outcome
-            if outcome is not None:
-                delivery = outcome
-                detail = f"Native prompt outcome: {outcome}."
-            elif settled.native_admission_id is not None and settled.status == "queued":
-                delivery = "queued"
-                detail = "Hermes accepted the prompt into its native queue."
-            elif settled.native_admission_id is not None and settled.status == "running":
-                delivery = "handed_off"
-                detail = "Hermes started the prompt. Completion is unconfirmed."
-            else:
-                delivery = "uncertain"
-                detail = "Hermes native prompt admission could not be confirmed."
-
-    return HoumaoManagedAgentRequestAcceptedResponse(
-        success=delivery in {"queued", "handed_off", "completed"},
-        tracked_agent_id=tracked_agent_id,
-        request_id=claim.request_id,
-        request_kind="submit_prompt",
-        detail=detail,
         delivery_state=delivery,
-        evidence_source="tui_native",
+        detail="Local prompt failed." if failed else "Local prompt dispatched.",
+        evidence_source=capabilities.evidence_source,
+        headless_turn_id=request_id if capabilities.mode == "headless" else None,
+        headless_turn_index=done.turn_index if capabilities.mode == "headless" and done else None,
     )
-
-
-def _manager_prompt_readiness(
-    controller: RuntimeSessionController, *, mode: RunMode
-) -> Callable[[], None] | None:
-    """Prepare a native readiness check to run while reserving the input slot."""
-
-    if mode == "web" and isinstance(controller.backend_session, (DshWebSession, KimiWebSession)):
-        return lambda: _require_manager_web_ready(controller)
-    if mode == "service":
-        return lambda: _require_manager_service_ready(controller)
-    if mode != "tui":
-        return None
-    manifest = controller.require_managed_control_owner()
-    if manifest.tmux is None or manifest.tmux.socket_path is None:
-        raise OwnerAdmissionError("unavailable", "The terminal has no recorded owner socket.")
-    tracker = _local_tui_runtime_for_controller(controller, manifest=manifest)
-    with controller.execution_scope():
-        deadline = monotonic() + 2.0
-        state = tracker.refresh_once()
-        _require_manager_terminal_ready(state, require_stable=False)
-        while not state.stability.stable and monotonic() < deadline:
-            sleep(0.25)
-            state = tracker.refresh_once()
-            _require_manager_terminal_ready(state, require_stable=False)
-        _require_manager_terminal_ready(state)
-
-    def recheck() -> None:
-        """Close the observation-to-admission window before any terminal mutation."""
-
-        with controller.execution_scope():
-            _require_manager_terminal_ready(tracker.refresh_once())
-
-    return recheck
-
-
-def _require_manager_service_ready(controller: RuntimeSessionController) -> None:
-    """Require current idle native service evidence before admitting a prompt."""
-
-    observed = controller.observe_managed_service()
-    if observed.owner_available is not True or observed.connection_ready is not True:
-        raise OwnerAdmissionError("unavailable", "The native service connection is unavailable.")
-    if observed.can_accept_prompt_now is not True:
-        raise OwnerAdmissionError("not_ready", "The native service cannot admit a prompt now.")
-
-
-def _require_manager_web_ready(controller: RuntimeSessionController) -> None:
-    """Require ready evidence from the controller's exact native Web identity."""
-
-    backend = controller.backend_session
-    if isinstance(backend, (DshWebSession, KimiWebSession)):
-        manifest = controller.require_managed_control_owner()
-        metadata = web_attach_metadata_from_state(manifest.backend_state)
-        with controller.execution_scope():
-            observed = WebObservation(
-                metadata=metadata,
-                state=backend.observe_web_state,
-                history=backend.observe_web_history,
-            ).refresh()
-        if observed.availability != "available":
-            raise OwnerAdmissionError("unavailable", "The native Web session is unavailable.")
-        if not observed.can_accept_prompt_now:
-            raise OwnerAdmissionError("not_ready", "The native Web session is busy.")
-
-
-def _require_manager_terminal_ready(
-    state: HoumaoTerminalStateResponse, *, require_stable: bool = True
-) -> None:
-    """Require the shared terminal readiness criteria and an empty composer."""
-
-    reasons = terminal_prompt_not_ready_reasons(state, require_stable=require_stable)
-    if state.surface.pending_input != "no":
-        reasons.append(f"surface.pending_input={state.surface.pending_input!r}")
-    if reasons:
-        raise OwnerAdmissionError(
-            "not_ready", f"The terminal is not ready to accept a prompt ({', '.join(reasons)})."
-        )
 
 
 def open_managed_agent_browser(target: ManagedAgentTarget) -> SessionControlResult:
     """Open the owner's Kimi Web UI through an explicit local manager action."""
 
+    authority = _running_agent_authority(target, operation="open the native browser")
+    if _read_running_agent_manifest(authority).gateway_mode == "managed":
+        _require_live_gateway_client_for_controller(authority)
     controller = _require_live_local_controller(target, operation="open the native browser")
     backend = controller.backend_session
     if not isinstance(backend, KimiWebSession):
@@ -3053,55 +2859,56 @@ def open_managed_agent_browser(target: ManagedAgentTarget) -> SessionControlResu
     return result
 
 
-def interrupt_managed_agent(target: ManagedAgentTarget) -> object:
-    """Interrupt one managed agent through the resolved control path."""
+def _bare_turn_prefix(generation: str) -> str:
+    """Associate private one-off turn artifacts with their original native generation."""
+
+    return "bare-" + sha256(generation.encode()).hexdigest()[:32] + "-"
+
+
+def interrupt_managed_agent(
+    target: ManagedAgentTarget, *, dispatch: Literal["immediate", "queued"] = "immediate"
+) -> object:
+    """Interrupt through the live gateway or immediately on a same-host bare agent."""
 
     if target.mode == "executor":
-        executor_result = _executor_payload(target, "interrupt")
-        assert target.executor_locator is not None
-        return {
-            **executor_result,
-            "execution_context": target.executor_locator.binding.model_dump(mode="json"),
-        }
-    if _target_uses_pair_api(target):
-        assert target.client is not None
-        from houmao.server.models import HoumaoManagedAgentInterruptRequest
-
-        return pair_request(
-            target.client.submit_managed_agent_request,
-            target.agent_ref,
-            HoumaoManagedAgentInterruptRequest(),
+        return _executor_payload(target, "interrupt", {"dispatch": dispatch})
+    if (
+        _target_uses_pair_api(target)
+        or _read_running_agent_manifest(
+            _running_agent_authority(target, operation="interrupt managed agent")
+        ).gateway_mode
+        == "managed"
+    ):
+        return gateway_interrupt(target, dispatch=dispatch)
+    if dispatch != "immediate":
+        raise click.ClickException(
+            "gateway_required: A bare agent accepts only immediate local interrupts."
         )
-
-    controller = _require_live_local_controller(target, operation="interrupt managed agent")
-    try:
-        capabilities = controller.control_capabilities()
-        capabilities.require("interrupt")
-        if capabilities.mode == "headless" and capabilities.backend != "hermes_headless":
-            generation = controller.registry_generation_id
-            if generation is None:
-                raise SessionManifestError("The selected owner has no current generation.")
-            manifest_path = controller.manifest_path
-            guard = (
-                guard_owner_operation(manifest_path, generation)
-                if owner_operation_guard_exists(manifest_path)
-                else nullcontext()
+    controller = _require_live_local_controller(
+        target, operation="interrupt local agent", existing_only=True
+    )
+    capabilities = controller.control_capabilities()
+    capabilities.require("interrupt")
+    manifest = controller.require_managed_control_owner()
+    if isinstance(controller.backend_session, HermesTuiSession):
+        with controller.execution_scope():
+            result = controller.backend_session.interrupt_bare_admission()
+    elif capabilities.mode == "headless" and manifest.backend != "hermes_headless":
+        generation = manifest.registry_generation_id
+        assert generation is not None
+        root = headless_turn_artifacts_root(controller.manifest_path)
+        live = [
+            turn
+            for turn in root.glob(_bare_turn_prefix(generation) + "*")
+            if turn.is_dir() and not turn.is_symlink() and headless_artifact_process_alive(turn)
+        ]
+        if len(live) > 1:
+            raise click.ClickException(
+                "Several bare headless turns are active. Interrupt requires one attributable native worker."
             )
-            with guard:
-                attempt = observe_owner_prompt(manifest_path, generation)
-                result = (
-                    interrupt_owned_headless_attempt(attempt.turn_dir)
-                    if attempt is not None
-                    else SessionControlResult(
-                        status="ok",
-                        action="interrupt",
-                        detail="No in-flight managed headless request.",
-                    )
-                )
-        else:
-            result = controller.interrupt()
-    except (BrainLaunchRuntimeError, OSError) as exc:
-        raise click.ClickException(str(exc)) from None
+        result = interrupt_owned_headless_attempt(live[0]) if live else controller.interrupt()
+    else:
+        result = controller.interrupt()
     return HoumaoManagedAgentActionResponse(
         success=result.status == "ok",
         tracked_agent_id=target.identity.tracked_agent_id,
@@ -3430,13 +3237,14 @@ def relaunch_managed_agent(
     target: ManagedAgentTarget,
     *,
     relaunch_chat_session: RelaunchChatSessionSelection | None = None,
+    full: bool = False,
 ) -> HoumaoManagedAgentActionResponse:
     """Relaunch one tmux-backed managed agent through the resolved runtime authority."""
 
     _raise_external_unsupported(target, operation="agents single ... relaunch")
 
     if target.mode == "executor":
-        arguments: JsonObject = {}
+        arguments: JsonObject = {"full": True} if full else {}
         if relaunch_chat_session is not None:
             arguments["chat_session"] = {
                 "mode": relaunch_chat_session.mode,
@@ -3503,8 +3311,8 @@ def relaunch_managed_agent(
                 )
             )
             else (
-                controller.relaunch(chat_session=relaunch_chat_session)
-                if relaunch_chat_session is not None
+                controller.relaunch(chat_session=relaunch_chat_session, full=full)
+                if relaunch_chat_session is not None or full
                 else controller.relaunch()
             )
         )
@@ -3796,108 +3604,6 @@ def gateway_terminal_entry(
     return ticket
 
 
-def attach_gateway(
-    target: ManagedAgentTarget,
-    *,
-    background: bool = False,
-    tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None = None,
-    plugin_config: GatewayPluginConfiguration | None = None,
-    plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
-    access_config_path: Path | None = None,
-) -> GatewayStatusV1:
-    """Attach or reuse a live gateway for one managed agent."""
-
-    _raise_external_unsupported(target, operation="agents single ... gateway attach")
-    if target.mode == "executor":
-        if plugin_config is not None or plugin_config_overrides:
-            raise click.ClickException(
-                "Gateway plugin configuration is unsupported through the finite execution transport."
-            )
-        arguments: JsonObject = {
-            "background": background,
-            "tui_tracking_timing_overrides": tui_tracking_timing_overrides.model_dump(mode="json")
-            if tui_tracking_timing_overrides is not None
-            else None,
-        }
-        if access_config_path is not None:
-            try:
-                arguments["access_config_path"] = validate_gateway_access_config_path(
-                    str(access_config_path)
-                )
-            except ValueError as exc:
-                raise click.ClickException(str(exc)) from None
-        return _executor_gateway_status(target, "gateway_attach", arguments)
-    if (
-        target.identity.transport == "web"
-        and tui_tracking_timing_overrides is not None
-        and tui_tracking_timing_overrides.has_values()
-    ):
-        raise click.ClickException(
-            "Gateway TUI timing overrides are unsupported for the Web native surface."
-        )
-
-    target = _local_gateway_target_for_passive_pair(target, operation="attach")
-    execution_mode_override: GatewayCurrentExecutionMode = (
-        "detached_process" if background else "tmux_auxiliary_window"
-    )
-    if target.mode == "server":
-        if access_config_path is not None:
-            raise click.ClickException("Gateway access configuration requires owner-side attach.")
-        if plugin_config is not None or plugin_config_overrides:
-            raise click.ClickException(
-                "Gateway plugin configuration requires local runtime authority on the owning host."
-            )
-        assert target.client is not None
-        return pair_request(
-            target.client.attach_managed_agent_gateway,
-            target.agent_ref,
-            HoumaoManagedAgentGatewayAttachRequest(
-                execution_mode=execution_mode_override,
-                tui_tracking_timings=tui_tracking_timing_overrides,
-            ),
-        )
-
-    controller = _require_live_local_controller(target, operation="attach gateway")
-    deployment = None
-    if access_config_path is not None:
-        try:
-            validate_gateway_access_config_path(str(access_config_path))
-            deployment = load_gateway_access_config(
-                controller.launch_plan.working_directory / access_config_path
-            )
-        except (ValueError, SessionManifestError) as exc:
-            raise click.ClickException(str(exc)) from None
-    result = controller.attach_gateway(
-        execution_mode_override=execution_mode_override,
-        tui_tracking_timing_overrides=tui_tracking_timing_overrides,
-        plugin_config=plugin_config,
-        plugin_config_overrides=plugin_config_overrides,
-        access_config=deployment,
-    )
-    if result.status != "ok":
-        raise click.ClickException(result.detail)
-    return _gateway_status_for_controller(controller)
-
-
-def detach_gateway(target: ManagedAgentTarget) -> GatewayStatusV1:
-    """Detach one live gateway for the resolved managed agent."""
-
-    _raise_external_unsupported(target, operation="agents single ... gateway detach")
-    if target.mode == "executor":
-        return _executor_gateway_status(target, "gateway_detach")
-
-    target = _local_gateway_target_for_passive_pair(target, operation="detach")
-    if target.mode == "server":
-        assert target.client is not None
-        return pair_request(target.client.detach_managed_agent_gateway, target.agent_ref)
-
-    controller = _require_live_local_controller(target, operation="detach gateway")
-    result = controller.detach_gateway()
-    if result.status != "ok":
-        raise click.ClickException(result.detail)
-    return _gateway_status_for_controller(controller)
-
-
 def gateway_prompt(
     target: ManagedAgentTarget,
     *,
@@ -3905,60 +3611,40 @@ def gateway_prompt(
     admission_policy: GatewayPromptAdmissionPolicy = "ready_only",
     model: str | None = None,
     reasoning_level: int | None = None,
-) -> GatewayPromptControlResultV1:
-    """Submit one direct gateway prompt for a managed agent."""
+    dispatch: Literal["immediate", "queued"] = "immediate",
+    chat_session: GatewayChatSessionSelectorV1 | None = None,
+) -> GatewayPromptControlResultV1 | GatewayAcceptedRequestV1:
+    """Submit the requested dispatch policy under the selected gateway's authority."""
 
-    execution_model = _resolve_execution_model_override(
-        model=model,
-        reasoning_level=reasoning_level,
-    )
-    _require_headless_execution_override_target(
-        target=target,
-        execution_model=execution_model,
+    execution = _resolve_execution_model_override(model=model, reasoning_level=reasoning_level)
+    _require_headless_execution_override_target(target=target, execution_model=execution)
+    payload = HoumaoManagedAgentGatewayPromptControlRequest(
+        prompt=prompt,
+        admission_policy=admission_policy,
+        execution=_execution_override_payload(execution),
+        dispatch=dispatch,
+        chat_session=chat_session,
     )
     if _target_uses_pair_api(target):
         assert target.client is not None
         try:
-            return target.client.control_managed_agent_gateway_prompt(
-                target.agent_ref,
-                HoumaoManagedAgentGatewayPromptControlRequest(
-                    prompt=prompt,
-                    admission_policy=admission_policy,
-                    execution=_execution_override_payload(execution_model),
-                ),
-            )
+            if dispatch == "queued":
+                return target.client.queue_managed_agent_gateway_prompt(target.agent_ref, payload)
+            return target.client.control_managed_agent_gateway_prompt(target.agent_ref, payload)
         except CaoApiError as exc:
             raise GatewayPromptControlCliError(
-                _prompt_control_error_from_cao(
-                    exc,
-                    admission_policy=admission_policy,
-                )
+                _prompt_control_error_from_cao(exc, admission_policy=admission_policy)
             ) from exc
 
     authority = _running_agent_authority(target, operation="submit gateway prompt")
+    client = _require_live_gateway_client_for_controller(authority)
     try:
-        client = _require_live_gateway_client_for_controller(authority)
-        return client.control_prompt(
-            GatewayPromptControlRequestV1(
-                prompt=prompt,
-                admission_policy=admission_policy,
-                execution=_execution_override_payload(execution_model),
-            )
-        )
+        if dispatch == "queued":
+            return client.queue_prompt(payload)
+        return client.control_prompt(payload)
     except GatewayHttpError as exc:
         raise GatewayPromptControlCliError(
-            _prompt_control_error_from_gateway_http(
-                exc,
-                admission_policy=admission_policy,
-            )
-        ) from exc
-    except click.ClickException as exc:
-        raise GatewayPromptControlCliError(
-            GatewayPromptControlErrorV1(
-                admission_policy=admission_policy,
-                error_code="unavailable",
-                detail=exc.message or str(exc),
-            )
+            _prompt_control_error_from_gateway_http(exc, admission_policy=admission_policy)
         ) from exc
 
 
@@ -4040,22 +3726,21 @@ def _prompt_control_error_code_from_status(status_code: int | None) -> str:
     return "dispatch_failed"
 
 
-def gateway_interrupt(target: ManagedAgentTarget) -> GatewayAcceptedRequestV1:
-    """Submit a gateway interrupt for one managed agent."""
+def gateway_interrupt(
+    target: ManagedAgentTarget,
+    *,
+    dispatch: Literal["immediate", "queued"] = "immediate",
+) -> GatewayAcceptedRequestV1:
+    """Send the selected interrupt policy to the verified gateway."""
 
+    payload = GatewayInterruptControlRequestV1(dispatch=dispatch)
     if _target_uses_pair_api(target):
         assert target.client is not None
         return pair_request(
-            target.client.submit_managed_agent_gateway_request,
-            target.agent_ref,
-            HoumaoManagedAgentGatewayRequestCreate(
-                kind="interrupt",
-                payload=GatewayRequestPayloadInterruptV1(),
-            ),
+            target.client.interrupt_managed_agent_gateway, target.agent_ref, payload
         )
-
-    controller = _require_live_local_controller(target, operation="submit gateway interrupt")
-    return controller.interrupt_via_gateway()
+    authority = _running_agent_authority(target, operation="submit gateway interrupt")
+    return _require_live_gateway_client_for_controller(authority).control_interrupt(payload)
 
 
 def gateway_send_keys(
@@ -4988,10 +4673,20 @@ def _resolve_mail_expected_binding(
     else:
         authority = _running_agent_authority(target, operation=f"resolve {channel} mail")
         payload = _read_running_agent_manifest(authority)
-        slot = getattr(payload.launch_plan.mailboxes, channel)
-        if slot.binding is None:
+        if payload.gateway_mode == "managed":
+            if expected_binding_id is not None:
+                # The signed operation checks this exact binding at the gateway.
+                return expected_binding_id
+            client = _require_live_gateway_client_for_controller(authority, private=True)
+            try:
+                binding = getattr(client.mail_status(), channel)
+            except GatewayHttpError as exc:
+                raise click.ClickException(exc.detail) from None
+        else:
+            binding = getattr(payload.launch_plan.mailboxes, channel).binding
+        if binding is None:
             raise click.ClickException(f"Target has no configured {channel} mailbox.")
-        current_id = slot.binding.binding_id
+        current_id = binding.binding_id
     if expected_binding_id is not None and expected_binding_id != current_id:
         raise click.ClickException("Mailbox binding changed; resolve the selected channel again.")
     return str(current_id)
@@ -5173,7 +4868,7 @@ def mail_status(target: ManagedAgentTarget) -> object:
         )
 
     authority = _running_agent_authority(target, operation="show managed-agent mail status")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = client.mail_status()
@@ -5231,7 +4926,7 @@ def mail_list(
         )
 
     authority = _running_agent_authority(target, operation="list managed-agent mail")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = client.list_mail(
@@ -5302,7 +4997,7 @@ def mail_peek(
         )
 
     authority = _running_agent_authority(target, operation="peek managed-agent mail")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = client.peek_mail(
@@ -5363,7 +5058,7 @@ def mail_read(
         )
 
     authority = _running_agent_authority(target, operation="read managed-agent mail")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = client.read_mail(
@@ -5435,9 +5130,7 @@ def mail_send(
         )
 
     authority = _running_agent_authority(target, operation="send managed-agent mail")
-    gateway_client = _live_gateway_client_for_controller(
-        authority, private=True, require_available=True
-    )
+    gateway_client = _email_gateway_client(authority, private=True)
     if gateway_client is not None:
         return verified_mail_receipt(
             channel=channel,
@@ -5457,53 +5150,23 @@ def mail_send(
             ),
         )
 
-    if (
-        target.identity.transport != "tui"
-        or _local_manager_mail_authority_error(
-            authority, channel=channel, expected_binding_id=expected_binding_id
-        )
-        is None
-    ):
-        return verified_mail_receipt(
-            channel=channel,
-            binding_id=expected_binding_id,
-            execution_path="manager_direct",
-            payload=_local_manager_mail_send(
-                authority,
-                to_recipients=to_recipients,
-                cc_recipients=cc_recipients,
-                subject=subject,
-                body_content=body_content,
-                attachments=attachments,
-                notify_block=notify_block,
-                notify_auth=notify_auth,
-                channel=channel,
-                expected_binding_id=expected_binding_id,
-            ),
-        )
-
-    # Preserve the submission-only fallback when verified direct or gateway-backed
-    # execution is unavailable for a live TUI-managed session. The TUI submission
-    # path cannot deliver the typed `notify_block`/`notify_auth` envelope fields
-    # because the live agent composes the canonical envelope itself; senders that
-    # need that delivery path should encode the block as a `houmao-notify` body
-    # fence so the agent's send tooling extracts it at composition time.
-    submission = _run_local_mail_prompt(
-        controller=_require_live_local_controller(target, operation="submit TUI mail"),
-        operation="send",
-        args={
-            "to": to_recipients,
-            "cc": cc_recipients,
-            "subject": subject,
-            "body_content": body_content,
-            "attachments": [attachment.model_dump(mode="json") for attachment in attachments],
-        },
+    return verified_mail_receipt(
         channel=channel,
-        expected_binding_id=expected_binding_id,
+        binding_id=expected_binding_id,
+        execution_path="manager_direct",
+        payload=_local_manager_mail_send(
+            authority,
+            to_recipients=to_recipients,
+            cc_recipients=cc_recipients,
+            subject=subject,
+            body_content=body_content,
+            attachments=attachments,
+            notify_block=notify_block,
+            notify_auth=notify_auth,
+            channel=channel,
+            expected_binding_id=expected_binding_id,
+        ),
     )
-    receipt = submitted_mail_receipt(submission, channel=channel, binding_id=expected_binding_id)
-    receipt.update(to=to_recipients, cc=cc_recipients, subject=subject)
-    return receipt
 
 
 def mail_post(
@@ -5550,9 +5213,7 @@ def mail_post(
         target,
         operation="post operator-origin managed-agent mail",
     )
-    gateway_client = _live_gateway_client_for_controller(
-        authority, private=False, require_available=True
-    )
+    gateway_client = _email_gateway_client(authority, private=False)
     if gateway_client is not None:
         return verified_mail_receipt(
             channel=channel,
@@ -5571,33 +5232,21 @@ def mail_post(
             ),
         )
 
-    if (
-        target.identity.transport != "tui"
-        or _local_manager_mail_authority_error(
-            authority, channel=channel, expected_binding_id=expected_binding_id
-        )
-        is None
-    ):
-        return verified_mail_receipt(
+    return verified_mail_receipt(
+        channel=channel,
+        binding_id=expected_binding_id,
+        execution_path="manager_direct",
+        payload=_local_manager_mail_post(
+            authority,
+            subject=subject,
+            body_content=body_content,
+            reply_policy=reply_policy,
+            attachments=attachments,
+            notify_block=notify_block,
+            notify_auth=notify_auth,
             channel=channel,
-            binding_id=expected_binding_id,
-            execution_path="manager_direct",
-            payload=_local_manager_mail_post(
-                authority,
-                subject=subject,
-                body_content=body_content,
-                reply_policy=reply_policy,
-                attachments=attachments,
-                notify_block=notify_block,
-                notify_auth=notify_auth,
-                channel=channel,
-                expected_binding_id=expected_binding_id,
-            ),
-        )
-
-    raise click.ClickException(
-        "operator-origin mailbox post requires authoritative manager or gateway mail authority; "
-        "live TUI submission fallback is intentionally unsupported"
+            expected_binding_id=expected_binding_id,
+        ),
     )
 
 
@@ -5641,9 +5290,7 @@ def mail_reply(
         )
 
     authority = _running_agent_authority(target, operation="reply to managed-agent mail")
-    gateway_client = _live_gateway_client_for_controller(
-        authority, private=True, require_available=True
-    )
+    gateway_client = _email_gateway_client(authority, private=True)
     if gateway_client is not None:
         return verified_mail_receipt(
             channel=channel,
@@ -5662,44 +5309,22 @@ def mail_reply(
             ),
         )
 
-    if (
-        target.identity.transport != "tui"
-        or _local_manager_mail_authority_error(
-            authority, channel=channel, expected_binding_id=expected_binding_id
-        )
-        is None
-    ):
-        return verified_mail_receipt(
-            channel=channel,
-            binding_id=expected_binding_id,
-            parent_message_ref=message_ref,
-            execution_path="manager_direct",
-            payload=_local_manager_mail_reply(
-                authority,
-                message_ref=message_ref,
-                body_content=body_content,
-                attachments=attachments,
-                notify_block=notify_block,
-                notify_auth=notify_auth,
-                channel=channel,
-                expected_binding_id=expected_binding_id,
-            ),
-        )
-
-    submission = _run_local_mail_prompt(
-        controller=_require_live_local_controller(target, operation="submit TUI mail"),
-        operation="reply",
-        args={
-            "message_ref": message_ref,
-            "body_content": body_content,
-            "attachments": [attachment.model_dump(mode="json") for attachment in attachments],
-        },
+    return verified_mail_receipt(
         channel=channel,
-        expected_binding_id=expected_binding_id,
+        binding_id=expected_binding_id,
+        parent_message_ref=message_ref,
+        execution_path="manager_direct",
+        payload=_local_manager_mail_reply(
+            authority,
+            message_ref=message_ref,
+            body_content=body_content,
+            attachments=attachments,
+            notify_block=notify_block,
+            notify_auth=notify_auth,
+            channel=channel,
+            expected_binding_id=expected_binding_id,
+        ),
     )
-    receipt = submitted_mail_receipt(submission, channel=channel, binding_id=expected_binding_id)
-    receipt["parent_message_ref"] = message_ref
-    return receipt
 
 
 def mail_mark(
@@ -5738,9 +5363,7 @@ def mail_mark(
         )
 
     authority = _running_agent_authority(target, operation="mark managed-agent mail")
-    gateway_client = _live_gateway_client_for_controller(
-        authority, private=True, require_available=True
-    )
+    gateway_client = _email_gateway_client(authority, private=True)
     if gateway_client is not None:
         return build_verified_mail_command_result(
             operation="mark",
@@ -5756,52 +5379,18 @@ def mail_mark(
             ),
         )
 
-    if target.identity.transport != "tui":
-        return build_verified_mail_command_result(
-            operation="mark",
-            execution_path="manager_direct",
-            payload=_local_manager_mail_mark(
-                authority,
-                message_refs=message_refs,
-                read=read,
-                answered=answered,
-                archived=archived,
-                channel=channel,
-                expected_binding_id=expected_binding_id,
-            ),
-        )
-
-    direct_mail_error = _local_manager_mail_authority_error(
-        authority,
-        channel=channel,
-        expected_binding_id=expected_binding_id,
-    )
-    if direct_mail_error is None:
-        return build_verified_mail_command_result(
-            operation="mark",
-            execution_path="manager_direct",
-            payload=_local_manager_mail_mark(
-                authority,
-                message_refs=message_refs,
-                read=read,
-                answered=answered,
-                archived=archived,
-                channel=channel,
-                expected_binding_id=expected_binding_id,
-            ),
-        )
-
-    return _run_local_mail_prompt(
-        controller=_require_live_local_controller(target, operation="submit TUI mail"),
+    return build_verified_mail_command_result(
         operation="mark",
-        args={
-            "message_refs": message_refs,
-            "read": read,
-            "answered": answered,
-            "archived": archived,
-        },
-        channel=channel,
-        expected_binding_id=expected_binding_id,
+        execution_path="manager_direct",
+        payload=_local_manager_mail_mark(
+            authority,
+            message_refs=message_refs,
+            read=read,
+            answered=answered,
+            archived=archived,
+            channel=channel,
+            expected_binding_id=expected_binding_id,
+        ),
     )
 
 
@@ -5837,7 +5426,7 @@ def mail_move(
         )
 
     authority = _running_agent_authority(target, operation="move managed-agent mail")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = _gateway_mail_move(
@@ -5895,7 +5484,7 @@ def mail_archive(
         )
 
     authority = _running_agent_authority(target, operation="archive managed-agent mail")
-    client = _live_gateway_client_for_controller(authority, private=True, require_available=True)
+    client = _email_gateway_client(authority, private=True)
     if client is not None:
         try:
             result = _gateway_mail_archive(
@@ -6008,29 +5597,6 @@ def _mail_discovery_gateway(authority: _VerifiedManifest) -> LiveGatewayBindingR
     )
 
 
-def _local_manager_mail_authority_error(
-    authority: _RunningAgentAuthority,
-    *,
-    channel: MailboxChannel,
-    expected_binding_id: str | None = None,
-) -> click.ClickException | None:
-    """Return one direct-mail authority error, or `None` when direct execution is ready."""
-
-    try:
-        _local_mailbox_adapter(
-            authority,
-            channel=channel,
-            expected_binding_id=expected_binding_id,
-        )
-    except AttributeError:
-        return click.ClickException(
-            "Manager-owned local mail authority is unavailable for this runtime controller."
-        )
-    except click.ClickException as exc:
-        return exc
-    return None
-
-
 def _normalized_live_mail_payload(
     *,
     target: ManagedAgentTarget,
@@ -6076,49 +5642,9 @@ def submit_headless_turn(
     model: str | None = None,
     reasoning_level: int | None = None,
 ) -> HoumaoHeadlessTurnAcceptedResponse:
-    """Submit one headless turn for a managed agent."""
+    """Reject the retired submission leaf before any native action."""
 
-    _raise_external_unsupported(target, operation="agents single ... turn submit")
-    if target.identity.transport != "headless":
-        raise click.ClickException("This command requires headless mode.")
-
-    execution_model = _resolve_execution_model_override(
-        model=model,
-        reasoning_level=reasoning_level,
-    )
-    _require_headless_execution_override_target(
-        target=target,
-        execution_model=execution_model,
-    )
-    if target.mode == "server":
-        assert target.client is not None
-        return pair_request(
-            target.client.submit_headless_turn,
-            target.agent_ref,
-            HoumaoHeadlessTurnRequest(
-                prompt=prompt,
-                execution=_execution_override_payload(execution_model),
-            ),
-        )
-
-    controller = _require_live_local_controller(
-        target, operation="submit headless turn", existing_only=True
-    )
-    outcome = _dispatch_owned_manager_prompt(
-        controller,
-        tracked_agent_id=target.identity.tracked_agent_id,
-        prompt=prompt,
-        execution_model=execution_model,
-    )
-    snapshot = _turn_snapshot_from_id(controller=controller, turn_id=outcome.request_id)
-    return HoumaoHeadlessTurnAcceptedResponse(
-        success=outcome.success,
-        tracked_agent_id=target.identity.tracked_agent_id,
-        turn_id=outcome.request_id,
-        turn_index=snapshot.turn_index,
-        status=_managed_agent_turn_status(snapshot.status),
-        detail=outcome.detail,
-    )
+    raise click.ClickException("Use control prompt --text TEXT for headless submission.")
 
 
 def headless_turn_status(
@@ -6134,7 +5660,7 @@ def headless_turn_status(
         assert target.client is not None
         return pair_request(target.client.get_headless_turn_status, target.agent_ref, turn_id)
 
-    authority = _running_agent_authority(target, operation="show headless turn status")
+    authority = read_selected_manifest(target)
     snapshot = _turn_snapshot_from_id(controller=authority, turn_id=turn_id)
     return HoumaoHeadlessTurnStatusResponse(
         tracked_agent_id=target.identity.tracked_agent_id,
@@ -6166,7 +5692,7 @@ def headless_turn_events(
         assert target.client is not None
         return pair_request(target.client.get_headless_turn_events, target.agent_ref, turn_id)
 
-    authority = _running_agent_authority(target, operation="show headless turn events")
+    authority = read_selected_manifest(target)
     snapshot = _turn_snapshot_from_id(controller=authority, turn_id=turn_id)
     events = _load_turn_events(
         snapshot,
@@ -6198,7 +5724,7 @@ def headless_turn_artifact_text(
             artifact_name=artifact_name,
         )
 
-    authority = _running_agent_authority(target, operation="read headless turn artifact")
+    authority = read_selected_manifest(target)
     snapshot = _turn_snapshot_from_id(controller=authority, turn_id=turn_id)
     if artifact_name == "stdout":
         artifact_path = snapshot.stdout_path
@@ -6673,9 +6199,11 @@ def _live_gateway_client_for_controller(
         endpoint = GatewayEndpoint(host=status.gateway_host, port=status.gateway_port)
         try:
             GatewayClient(endpoint=endpoint).health()
-        except GatewayHttpError as exc:
+        except GatewayHttpError:
             if require_available:
-                raise click.ClickException(exc.detail) from None
+                raise click.ClickException(
+                    "gateway_dead: Inspect saved artifacts or relaunch the agent."
+                ) from None
             return None
     scope = get_managed_agent_scope_context()
     try:
@@ -6752,22 +6280,39 @@ def _gateway_inspection_unavailable(
     """Report a failed gateway observation without claiming detachment."""
 
     reason = str(cause) if isinstance(cause, SessionManifestError) else "Endpoint is unavailable."
-    return click.ClickException(f"Gateway status unavailable for `{authority.agent_id}`. {reason}")
+    return click.ClickException(
+        f"gateway_dead: Inspect saved artifacts or relaunch. Gateway status unavailable for `{authority.agent_id}`. {reason}"
+    )
 
 
 def _require_live_gateway_client_for_controller(
     authority: _RunningAgentAuthority,
+    *,
+    private: bool = False,
 ) -> GatewayClient:
-    """Return a verified live gateway client or fail with attach guidance."""
+    """Require a live listener for the immutable managed runtime."""
 
-    client = _live_gateway_client_for_controller(authority)
+    if _read_running_agent_manifest(authority).gateway_mode == "bare":
+        raise click.ClickException(
+            "gateway_required: Bare sessions support immediate same-host control and one-off email. "
+            "Launch without --no-gateway to host gateway services."
+        )
+    client = _live_gateway_client_for_controller(authority, private=private, require_available=True)
     if client is None:
         raise click.ClickException(
-            "No live gateway is attached to the managed agent. "
-            "Run `houmao-mgr agents single --agent-id <id> gateway attach` or "
-            "`houmao-mgr agents self gateway attach` and retry."
+            "gateway_dead: Inspect saved state, usage, or turn logs, or relaunch the agent."
         )
     return client
+
+
+def _email_gateway_client(
+    authority: _RunningAgentAuthority, *, private: bool
+) -> GatewayClient | None:
+    """Select direct mailbox access only for an explicitly bare manifest."""
+
+    if _read_running_agent_manifest(authority).gateway_mode == "bare":
+        return None
+    return _require_live_gateway_client_for_controller(authority, private=private)
 
 
 def _local_tui_runtime_for_controller(
@@ -6913,227 +6458,12 @@ def _load_turn_events(
     return entries
 
 
-def _run_local_mail_prompt(
-    *,
-    channel: MailboxChannel,
-    expected_binding_id: str,
-    controller: RuntimeSessionController,
-    operation: str,
-    args: dict[str, Any],
-) -> dict[str, Any]:
-    """Run one submission-only mailbox fallback through the current owner slot."""
-
-    try:
-        mailbox = ensure_mailbox_command_ready(
-            controller.launch_plan,
-            channel=channel,
-            expected_binding_id=expected_binding_id,
-            tmux_session_name=controller.tmux_session_name,
-        )
-    except MailboxCommandError as exc:
-        raise click.ClickException(str(exc)) from exc
-    prefer_live_gateway = _live_gateway_client_for_controller(controller) is not None
-    prompt_args = _enrich_local_mail_prompt_args(
-        mailbox=mailbox,
-        operation=operation,
-        args={**args, "channel": channel, "expected_binding_id": expected_binding_id},
-    )
-    prompt_request = prepare_mail_prompt(
-        launch_plan=controller.launch_plan,
-        channel=channel,
-        expected_binding_id=expected_binding_id,
-        operation=cast(Any, operation),
-        args=prompt_args,
-        prefer_live_gateway=prefer_live_gateway,
-        tmux_session_name=controller.tmux_session_name,
-    )
-
-    def send_owned(request: MailPromptRequest) -> list[SessionEvent]:
-        """Retain the mailbox-specific event projection after a guarded native send."""
-
-        backend = controller.backend_session
-        generation = controller.registry_generation_id
-        try:
-            capabilities = controller.control_capabilities()
-            capabilities.require("prompt")
-            if (
-                generation is None
-                or capabilities.mode != "tui"
-                or not isinstance(backend, (LocalInteractiveSession, CaoRestSession))
-            ):
-                raise BackendExecutionError("The selected owner does not support TUI mail prompts.")
-            readiness = _manager_prompt_readiness(controller, mode="tui")
-            if readiness is None:
-                raise BackendExecutionError("Verified terminal readiness is unavailable.")
-            with controller.execution_scope():
-                identity = (
-                    backend.plugin_execution_identity()
-                    if isinstance(backend, LocalInteractiveSession)
-                    else None
-                )
-            claim = reserve_owner_prompt(
-                controller.manifest_path,
-                generation,
-                request_id=request.request_id,
-                origin="manager_mail",
-                readiness=readiness,
-            )
-        except OwnerAdmissionError as exc:
-            if exc.code in {"not_ready", "uncertain"}:
-                raise BackendExecutionError(f"Managed terminal is busy. {exc}") from exc
-            raise
-        except (OSError, SessionManifestError, TmuxCommandError) as exc:
-            raise BackendExecutionError(str(exc)) from exc
-
-        dispatch: HeadlessDispatchControl | None = None
-        attempted = False
-        try:
-            if isinstance(backend, LocalInteractiveSession):
-
-                def allowed() -> bool:
-                    """Recheck the exact TUI and its readiness before literal paste."""
-
-                    if not claim.active():
-                        return False
-                    try:
-                        with controller.execution_scope():
-                            if dispatch is not None and not dispatch.m_input_started.is_set():
-                                readiness()
-                            return backend.plugin_execution_identity() == identity
-                    except (BrainLaunchRuntimeError, OSError, TmuxCommandError):
-                        return False
-
-                dispatch = HeadlessDispatchControl.from_callbacks(
-                    allowed=allowed,
-                    confirmed=claim.handoff,
-                    deadline=monotonic() + 10,
-                    manifest_path=claim.manifest_path,
-                    generation_id=claim.generation_id,
-                )
-                backend.configure_request_dispatch(dispatch)
-            elif not claim.active():
-                raise BackendExecutionError("The managed terminal owner changed before submission.")
-
-            attempted = True
-            events = controller.send_mail_prompt(request)
-            if dispatch is not None:
-                if not dispatch.m_handoff_confirmed.is_set():
-                    raise BackendExecutionError("Native terminal handoff could not be verified.")
-            elif any(event.kind == "submitted" for event in events) and claim.active():
-                claim.handoff()
-                if any(
-                    event.kind == "done"
-                    and (event.payload or {}).get("canonical_runtime_status") == "completed"
-                    for event in events
-                ):
-                    claim.finish("settled", evidence="terminal_tracker")
-            else:
-                raise BackendExecutionError("Native terminal handoff could not be verified.")
-            return events
-        except BaseException:
-            input_may_have_started = attempted and (
-                dispatch is None or dispatch.m_input_started.is_set()
-            )
-            claim.finish("uncertain" if input_may_have_started else "failed")
-            raise
-        finally:
-            if isinstance(backend, LocalInteractiveSession):
-                backend.configure_request_dispatch(None)
-
-    return run_mail_prompt(
-        send_prompt=None,
-        send_mail_prompt=send_owned,
-        prompt_request=prompt_request,
-        mailbox=mailbox,
-    )
-
-
-def _enrich_local_mail_prompt_args(
-    *,
-    mailbox: object,
-    operation: str,
-    args: dict[str, Any],
-) -> dict[str, Any]:
-    """Attach runtime-resolved mailbox principal records when available."""
-
-    enriched = dict(args)
-    if operation != "send" or not isinstance(mailbox, FilesystemMailboxResolvedConfig):
-        return enriched
-
-    enriched["resolved_sender"] = {
-        "principal_id": mailbox.principal_id,
-        "address": mailbox.address,
-    }
-    enriched["resolved_to"] = _resolve_registered_mail_principals(
-        mailbox_root=mailbox.filesystem_root,
-        addresses=_string_sequence(args.get("to")),
-        field_name="to",
-    )
-    enriched["resolved_cc"] = _resolve_registered_mail_principals(
-        mailbox_root=mailbox.filesystem_root,
-        addresses=_string_sequence(args.get("cc")),
-        field_name="cc",
-    )
-    return enriched
-
-
-def _resolve_registered_mail_principals(
-    *,
-    mailbox_root: Path,
-    addresses: tuple[str, ...],
-    field_name: str,
-) -> list[dict[str, str]]:
-    """Resolve active mailbox registrations into managed-principal payloads."""
-
-    principals: list[dict[str, str]] = []
-    seen_addresses: set[str] = set()
-    for address in addresses:
-        normalized = address.strip()
-        if not normalized or normalized in seen_addresses:
-            continue
-        seen_addresses.add(normalized)
-        try:
-            registration = load_active_mailbox_registration(mailbox_root, address=normalized)
-        except (FileNotFoundError, MailboxBootstrapError) as exc:
-            raise click.ClickException(
-                f"Filesystem mailbox send requires an active registration for `{field_name}` "
-                f"recipient `{normalized}`: {exc}"
-            ) from exc
-        principal_payload = {
-            "principal_id": registration.owner_principal_id,
-            "address": registration.address,
-        }
-        if registration.display_name:
-            principal_payload["display_name"] = registration.display_name
-        if registration.manifest_path_hint:
-            principal_payload["manifest_path_hint"] = registration.manifest_path_hint
-        if registration.role:
-            principal_payload["role"] = registration.role
-        principals.append(principal_payload)
-    return principals
-
-
-def _string_sequence(value: object) -> tuple[str, ...]:
-    """Normalize one optional string sequence payload."""
-
-    if not isinstance(value, list):
-        return ()
-    return tuple(item for item in value if isinstance(item, str) and item.strip())
-
-
 def _managed_agent_turn_status(status: str) -> ManagedAgentTurnStatus:
     """Normalize one local runtime status into the public managed-agent enum."""
 
     if status in {"active", "completed", "failed", "interrupted", "unknown"}:
         return cast(ManagedAgentTurnStatus, status)
     return "unknown"
-
-
-def _new_request_id(*, prefix: str) -> str:
-    """Return one stable request id for direct local command responses."""
-
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"{prefix}-{timestamp}-{uuid.uuid4().hex[:10]}"
 
 
 def _require_local_filesystem_mailbox_target(

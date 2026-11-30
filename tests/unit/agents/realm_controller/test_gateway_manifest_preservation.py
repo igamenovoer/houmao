@@ -129,9 +129,9 @@ def test_gateway_controls_preserve_newer_native_conversation(
     if operation == "ensure":
         controller.ensure_gateway_capability()
     elif operation == "attach":
-        assert controller.attach_gateway().status == "ok"
+        assert controller._start_gateway().status == "ok"
     elif operation == "detach":
-        assert controller.detach_gateway().status == "ok"
+        assert controller._stop_gateway().status == "ok"
     else:
         controller.gateway_status()
     assert manifest.read_bytes() == original
@@ -189,3 +189,49 @@ def test_dsh_headless_manifest_preserves_newer_turn_across_stale_writes(tmp_path
     ).payload
     assert restarted["headless"]["session_id"] is None
     assert restarted["backend_state"]["turn_index"] == 0
+
+
+@pytest.mark.parametrize(
+    "change", ["authorized", "foreign_pane", "unobserved_process", "new_generation", "rotated_key"]
+)
+def test_headless_recovery_advances_only_an_authorized_same_surface_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Retain the old evidence if a competing owner or unrelated process replaced the pane."""
+
+    from types import SimpleNamespace
+    from houmao.agents.realm_controller import gateway_relaunch
+
+    previous = gateway_relaunch._RecoveryEvidence(
+        generation="original",
+        self_key="key",
+        registration_revision=1,
+        surface_digest="original-surface",
+        pane_pid=100,
+        pane_birth="proc:1234",
+        configuration_digest="original-registration",
+    )
+    path = tmp_path / "relaunch-continuity.json"
+    gateway_relaunch._save_evidence(path, previous)
+    paths = SimpleNamespace(gateway_root=tmp_path, desired_config_path=tmp_path / "desired")
+    expected = (201, "proc:5678")
+    changes = {"pane_pid": expected[0], "pane_birth": expected[1]}
+    if change == "foreign_pane":
+        changes["surface_digest"] = "replacement"
+    if change == "unobserved_process":
+        changes["pane_birth"] = "proc:9999"
+    if change == "new_generation":
+        changes["generation"] = "replacement"
+    if change == "rotated_key":
+        changes["self_key"] = "replacement"
+    current = previous.model_copy(update=changes)
+    monkeypatch.setattr(gateway_relaunch, "_body_evidence", lambda *_: current)
+    monkeypatch.setattr(
+        gateway_relaunch,
+        "load_gateway_desired_config",
+        lambda _: SimpleNamespace(desired_plugins=object()),
+    )
+    assert gateway_relaunch.headless_turn_predecessor(None, paths) is None
+    gateway_relaunch.record_headless_turn_successor(None, paths, previous, expected)
+    retained = gateway_relaunch._RecoveryEvidence.model_validate_json(path.read_bytes())
+    assert retained == (current if change == "authorized" else previous)

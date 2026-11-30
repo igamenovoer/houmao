@@ -507,11 +507,11 @@ def _ready(base_url: str) -> bool:
     return state.get("can_accept_prompt_now") is True
 
 
-def _attach_running(controller: Any) -> str:
-    """Attach with persisted settings and wait for the selected example."""
+def _relaunch_running(controller: Any) -> str:
+    """Relaunch through the runtime and wait for its persisted plugin selection."""
 
-    attached = controller.attach_gateway()
-    _require(attached.status == "ok", "Normal gateway restart failed")
+    relaunched = controller.relaunch()
+    _require(relaunched.status == "ok", "Normal managed relaunch failed")
     status = controller.gateway_status()
     base_url = f"http://{status.gateway_host}:{status.gateway_port}"
     _bind_self(base_url, controller)
@@ -562,13 +562,26 @@ def _drop_success_reply(base_url: str, cursor: Path, count_file: Path) -> None:
             body=request.data,
             headers=dict(request.header_items()),
         )
-        _wait(
-            lambda: (
-                int(count_file.read_text(encoding="utf-8")) == 3
-                and cursor.read_text(encoding="utf-8").strip() == "lost-reply"
-            ),
-            "The deliberately unobserved success was not actually handed off",
-        )
+        try:
+            _wait(
+                lambda: (
+                    int(count_file.read_text(encoding="utf-8")) == 3
+                    and cursor.read_text(encoding="utf-8").strip() == "lost-reply"
+                ),
+                "The deliberately unobserved success was not actually handed off",
+            )
+        except QualificationError:
+            response = connection.getresponse()
+            raw = response.read()
+            try:
+                payload = json.loads(raw)
+                detail = payload.get("detail", {})
+                code = detail.get("error_code") if isinstance(detail, dict) else None
+            except (ValueError, AttributeError):
+                code = None
+            raise QualificationError(
+                f"Lost-response setup failed at HTTP {response.status}, code {code}"
+            ) from None
         # Deliberately do not call getresponse(): the sender never observes
         # the completed application reply, despite the confirmed handoff.
     finally:
@@ -771,15 +784,11 @@ def _installed_run(source_root: Path, work_root: Path) -> dict[str, object]:
             backend="codex_headless",
             working_directory=root,
             agent_name="plugin-qualification-" + uuid.uuid4().hex[:10],
+            gateway_host="127.0.0.1",
+            gateway_execution_mode_override=mode,
+            gateway_plugins=_configuration("shared-fixture-account"),
         )
         try:
-            attach = controller.attach_gateway(
-                host_override="127.0.0.1",
-                port_override=0,
-                execution_mode_override=mode,
-                plugin_config=_configuration("shared-fixture-account"),
-            )
-            _require(attach.status == "ok", "Normal gateway attach failed")
             status = controller.gateway_status()
             base_url = f"http://{status.gateway_host}:{status.gateway_port}"
             _bind_self(base_url, controller)
@@ -922,9 +931,7 @@ def _installed_run(source_root: Path, work_root: Path) -> dict[str, object]:
                 cursor.read_text(encoding="utf-8").strip() == "sender-retained",
                 "A successful source cursor was not persisted",
             )
-            detached = controller.detach_gateway()
-            _require(detached.status == "ok", "Normal gateway-only detach failed")
-            base_url = _attach_running(controller)
+            base_url = _relaunch_running(controller)
             _, restarted_owner = _request(base_url, "/v1/plugins/notifications/owner")
             _require(restarted_owner == owner, "Gateway-only restart changed owner/account binding")
             _require(
@@ -946,7 +953,7 @@ def _installed_run(source_root: Path, work_root: Path) -> dict[str, object]:
             )
             _wait(lambda: _ready(base_url), "Lost-reply sender retry did not complete")
             _kill_gateway_during_handoff(controller, base_url, root, control, control_path)
-            base_url = _attach_running(controller)
+            base_url = _relaunch_running(controller)
             _wait(
                 lambda: _ready(base_url), "A killed gateway did not recover normal body admission"
             )

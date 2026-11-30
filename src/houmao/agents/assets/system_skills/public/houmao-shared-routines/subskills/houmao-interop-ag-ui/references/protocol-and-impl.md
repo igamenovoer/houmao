@@ -25,14 +25,14 @@ metadata:
 
 ## Durable Identity vs Transient Gateway Coordinates
 
-`agent_id` (or an unambiguous `agent_name`) is the durable address of a managed agent. Gateway host and port values are transient transport coordinates that can change across gateway detach/attach or agent relaunch; the Houmao AG-UI workbench binds to `agent_id`/`agent_name` and resolves current live coordinates via `houmao-passive-server`.
+`agent_id` (or an unambiguous `agent_name`) is the durable address of a managed agent. Gateway host and port values are transient transport coordinates that can change across managed agent relaunch; the Houmao AG-UI workbench binds to `agent_id`/`agent_name` and resolves current live coordinates via `houmao-passive-server`.
 
 ## Gateway Client Input Permissions (`request` vs `prompt`)
 
 AG-UI event publishing (`gateway ag-ui publish`) is output-only GUI fanout and never submits agent work. When an AG-UI client or workbench submits input back to a target agent's gateway, two distinct permission actions apply:
 
-- **Attributed work request (`agent.request.submit`)**: allowed by the default `agent-requester` built-in group (`houmao-mgr agents single ... request`); delivers attributed task text under the target agent's existing instructions.
-- **Direct verbatim prompt (`agent.prompt.direct`)**: requires `agent-operator` (or higher) authority (`houmao-mgr agents single ... prompt`); injects a direct operator-level turn.
+- **Attributed work request (`agent.request.submit`)**: allowed by the default `agent-requester` built-in group (`houmao-mgr agents single ... work submit`); delivers attributed task text under the target agent's existing instructions.
+- **Direct verbatim prompt (`agent.prompt.direct`)**: requires `agent-operator` (or higher) authority (`houmao-mgr agents single ... control prompt`); injects a direct operator-level turn.
 
 Route input submission workflows to `houmao-shared-routines->houmao-agent-messaging` and policy grants to `houmao-shared-routines->houmao-agent-access`.
 

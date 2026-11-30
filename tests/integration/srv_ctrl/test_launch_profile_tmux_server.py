@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import pwd
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any
@@ -16,6 +19,7 @@ from typing import Any
 from click.testing import CliRunner, Result
 import pytest
 
+from houmao.agents.realm_controller.models import GatewayControlResult
 from houmao.agents.realm_controller.runtime import RuntimeSessionController
 from houmao.execution import tmux_selection
 from houmao.execution.models import (
@@ -71,6 +75,7 @@ def socket_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pat
         pytest.skip("tmux is required")
     for name in ("TMUX", "TMUX_PANE"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("HOUMAO_GLOBAL_REGISTRY_DIR", str(tmp_path / "registry"))
     monkeypatch.setenv("HOUMAO_GLOBAL_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.chdir(tmp_path)
@@ -154,9 +159,21 @@ def test_native_birth_is_discoverable_until_stop(socket_root: Path, mode: str) -
     )
 
     start = _invoke("project", "agents", "launch", "--profile", "review", "--mode", mode)
-    binding = json.loads(Path(start["manifest_path"]).read_text())["tmux"]
+    manifest = json.loads(Path(start["manifest_path"]).read_text())
+    assert manifest["gateway_mode"] == start["gateway_mode"] == "managed"
+    assert start["gateway_port"] > 0 and int(start["gateway_tmux_window_index"]) >= 1
+    binding = manifest["tmux"]
     assert Path(binding["socket_path"]).is_relative_to(socket_root)
     assert binding["session_name"] in TmuxServer(binding["socket_path"]).list_sessions()
+    from houmao.agents.realm_controller.gateway_client import GatewayClient
+
+    gateway = GatewayClient(base_url=f"http://127.0.0.1:{start['gateway_port']}")
+    page = gateway.capabilities(limit=1)
+    assert page.target.incarnation == manifest["registry_generation_id"]
+    assert len(page.operations) == 1 and page.next_cursor
+    rest = gateway.capabilities(limit=1, cursor=page.next_cursor)
+    assert rest.operations[0].operation_id != page.operations[0].operation_id
+    assert not gateway.capabilities(operation_id="chat.send").operations
     agent_id = start["agent_id"]
     assert [agent["agent_id"] for agent in _invoke("agents", "global", "list")["agents"]] == [
         agent_id
@@ -207,38 +224,521 @@ def test_manager_reports_required_startup_failure_and_can_retry(
     assert server.list_sessions() == {"keeper"}
 
 
-def test_manager_optional_gateway_failure_keeps_native_runtime_usable(
+def test_managed_launch_rolls_back_on_gateway_failure(
     socket_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Report the partial result while allowing normal lifecycle follow-up."""
+    """A failed listener withdraws only its own body, registry record and manifest."""
 
-    def fail_attach(self: RuntimeSessionController, **kwargs: object) -> None:
-        """Fail only the optional attach after required startup has committed."""
+    socket = socket_root / "gateway-required.sock"
+    server = _start_sibling(socket, "keeper")
+    manifests: list[Path] = []
 
-        raise OSError("optional gateway listener unavailable")
+    def fail_start(controller: RuntimeSessionController, **kwargs: object) -> None:
+        manifests.append(controller.manifest_path)
+        assert json.loads(controller.manifest_path.read_text())["gateway_mode"] == "managed"
+        raise OSError("required gateway listener unavailable")
 
-    monkeypatch.setattr(RuntimeSessionController, "attach_gateway", fail_attach)
-    result = CliRunner().invoke(
-        cli,
-        [
-            "--print-json",
-            "project",
-            "agents",
-            "launch",
-            "--profile",
-            "review",
-            "--gateway-port",
-            "41923",
-        ],
+    monkeypatch.setattr(RuntimeSessionController, "_start_gateway", fail_start)
+    result = _launch("--tmux-server", "socket", "--tmux-socket-path", str(socket))
+    assert result.exit_code != 0
+    assert "required gateway listener unavailable" in result.output
+    assert manifests and not manifests[0].exists()
+    assert server.list_sessions() == {"keeper"}
+    assert _invoke("agents", "global", "list")["agents"] == []
+
+
+def _assert_installed_availability_error(scope: list[str], arguments: list[str], code: str) -> None:
+    """Require the installed JSON entrypoint to return the safe error on stderr."""
+
+    result = subprocess.run(
+        ["houmao-mgr", "--print-json", *scope, *arguments],
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
-    assert result.exit_code == 2, (result.output, result.exception)
-    report = json.loads(result.output)
-    assert report["gateway_auto_attach_error"] == "optional gateway listener unavailable"
-    assert Path(report["manifest_path"]).is_file()
-    assert [agent["agent_id"] for agent in _invoke("agents", "global", "list")["agents"]] == [
-        report["agent_id"]
-    ]
+    assert result.returncode != 0 and result.stdout == ""
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] == code and error["dispatch_outcome"] == "not_sent"
+    assert "--help" in error["help_command"]
+
+
+def _assert_unavailable_passive_operations(agent_id: str, code: str) -> None:
+    """Reach the actual ingress for a selected bare target or dead gateway."""
+
+    from fastapi.testclient import TestClient
+    from houmao.passive_server.app import create_app
+
+    root = Path.cwd()
+    service = PassiveServerService(
+        PassiveServerConfig(runtime_root=root / "runtime", registry_root=root / "registry")
+    )
+    service.m_discovery.scan_once()
+    client = TestClient(create_app(service=service))
+    base = f"/houmao/agents/{agent_id}"
+    for method, path, body in (
+        ("GET", "/gateway/memory", None),
+        ("GET", "/gateway/reminders", None),
+        ("GET", "/gateway/mail-notifier/offline", None),
+        ("POST", "/gateway/control/send-keys", {"sequence": "private Canary"}),
+        ("GET", "/email/status", None),
+        ("GET", "/email/offline/messages?expected_binding_id=sample", None),
+        ("POST", "/gateway/work-requests", {"text": "private Canary"}),
+        ("POST", "/gateway/control/prompt", {"prompt": "private Canary"}),
+        ("POST", "/gateway/control/interrupt", {"dispatch": "queued"}),
+    ):
+        response = client.request(method, base + path, json=body)
+        assert response.status_code == 502, (path, response.text)
+        assert response.json().get("code") == code, (path, response.text)
+        assert "error" in response.json(), (path, response.text)
+        error = response.json()["error"]
+        assert error["code"] == code and error["operation"]
+        assert error["dispatch_outcome"] == "not_sent" and error["recovery"]["command"]
+        assert "private Canary" not in response.text
+
+
+def test_bare_launch_is_permanent(socket_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bare session has no listener and cannot acquire one through a live command."""
+
+    from houmao.agents.realm_controller.errors import SessionManifestError
+    from houmao.agents.realm_controller.manifest import update_session_manifest
+
+    report = _invoke("project", "agents", "launch", "--profile", "review", "--no-gateway")
+    manifest = Path(report["manifest_path"])
+    assert report["gateway_mode"] == json.loads(manifest.read_text())["gateway_mode"] == "bare"
+    from types import SimpleNamespace
+    from houmao.srv_ctrl.commands.agents import core
+
+    monkeypatch.setattr(
+        core,
+        "resolve_self_manifest",
+        lambda: SimpleNamespace(payload=SimpleNamespace(gateway_mode="bare")),
+    )
+    capabilities = _invoke("agents", "self", "capabilities")
+    assert capabilities["gateway_mode"] == "bare" and "chat" in capabilities["unavailable"]
+    assert {row["placement"] for row in capabilities["operations"]} == {
+        "host_control_plane",
+        "barebone_one_off",
+    }
+    assert "gateway_port" not in report
+    with pytest.raises(SessionManifestError, match="immutable"):
+        update_session_manifest(manifest, {"gateway_mode": "managed"})
+    scope = ["agents", "single", "--agent-id", report["agent_id"]]
+    for command in (
+        ["files", "mounts"],
+        ["gateway", "reminders", "list"],
+        ["gateway", "mail-notifier", "status", "--channel", "offline"],
+        ["gateway", "send-keys", "--sequence", "private Canary"],
+        ["memory", "memo", "show"],
+        ["control", "interrupt", "--dispatch", "queued"],
+        ["work", "submit", "--unsigned", "--text", "testing"],
+    ):
+        refused = CliRunner().invoke(cli, [*scope, *command])
+        assert refused.exit_code != 0 and "gateway_required" in refused.output, refused.output
+    _assert_installed_availability_error(scope, ["files", "mounts"], "gateway_required")
+    _assert_unavailable_passive_operations(report["agent_id"], "gateway_required")
+    for operation in ("attach", "detach"):
+        result = CliRunner().invoke(
+            cli, ["agents", "single", "--agent-id", report["agent_id"], "gateway", operation]
+        )
+        assert result.exit_code != 0 and "relaunch" in result.output
     assert _invoke("agents", "single", "--agent-id", report["agent_id"], "stop")["success"]
+
+
+def test_bare_headless_interrupt_and_saved_artifacts(socket_root: Path) -> None:
+    """Interrupt one attributable native process and read its saved turn after stop."""
+
+    from houmao.agents.realm_controller.usage_support import headless_artifact_process_alive
+
+    (Path.cwd() / "codex").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then echo "codex-cli 0.167.2"; exit 0; fi\n'
+        """echo '{"type":"thread.started","thread_id":"synthetic-thread"}'\n"""
+        'case "$*" in *finish_token*) exit 0;; esac\n'
+        "exec sleep 40\n",
+        encoding="utf-8",
+    )
+    start = _invoke("project", "agents", "launch", "--profile", "review", "--no-gateway")
+    scope = ["agents", "single", "--agent-id", start["agent_id"]]
+    manifest = Path(start["manifest_path"])
+    root = manifest.parent / "manifest.turn-artifacts"
+    manager = shutil.which("houmao-mgr")
+    assert manager is not None
+    completed = _invoke(*scope, "control", "prompt", "--text", "finish_token")
+    assert completed["delivery_state"] == "completed"
+    assert _invoke(*scope, "turn", "status", completed["headless_turn_id"])["returncode"] == 0
+    with subprocess.Popen(
+        [manager, "--print-json", *scope, "control", "prompt", "--text", "Wait for an interrupt."],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as command:
+        try:
+            deadline = monotonic() + 12
+            while monotonic() < deadline and command.poll() is None:
+                turns = [p for p in root.glob("bare-*") if headless_artifact_process_alive(p)]
+                if turns:
+                    break
+                sleep(0.05)
+            else:
+                problem = (
+                    command.communicate() if command.poll() is not None else "No live artifact"
+                )
+                pytest.fail(str(problem))
+            turn_id = turns[0].name
+            assert _invoke(*scope, "turn", "status", turn_id)["status"] == "active"
+            assert _invoke(*scope, "control", "interrupt")["success"]
+            stdout, stderr = command.communicate(timeout=10)
+            assert command.returncode != 0 and turn_id in stderr, (stdout, stderr)
+        finally:
+            if command.poll() is None:
+                command.terminate()
+            _invoke(*scope, "stop")
+    assert _invoke(*scope, "turn", "status", turn_id)["returncode"] != 0
+    assert _invoke(*scope, "turn", "events", turn_id)["turn_id"] == turn_id
+    for artifact in ("stdout", "stderr"):
+        result = CliRunner().invoke(cli, [*scope, "turn", artifact, turn_id])
+        assert result.exit_code == 0, result.output
+    assert not (manifest.parent / "gateway" / "queue.sqlite").exists()
+
+
+def test_bare_email_poll_and_send_with_offline_adapter(socket_root: Path) -> None:
+    """Exercise one-off email through the explicit bare launch and filesystem store."""
+
+    _invoke(
+        "mailbox",
+        "init",
+        "--mailbox-root",
+        str(Path.cwd() / "mailbox"),
+        "--registry-root",
+        str(Path.cwd() / "registry"),
+    )
+    _invoke(
+        "project",
+        "profile",
+        "set",
+        "--name",
+        "review",
+        "--mail-transport",
+        "filesystem",
+        "--mail-address",
+        "reviewer@houmao.localhost",
+        "--mail-root",
+        str(Path.cwd() / "mailbox"),
+    )
+    start = _invoke("project", "agents", "launch", "--profile", "review", "--no-gateway")
+    scope = ["agents", "single", "--agent-id", start["agent_id"]]
+    try:
+        status = _invoke(*scope, "email", "status")
+        slot = status["offline"]
+        arguments = ["--channel", "offline", "--expected-binding-id", slot["binding_id"]]
+        empty = _invoke(*scope, "email", "list", *arguments)
+        assert empty["messages"] == []
+        receipt = _invoke(
+            *scope,
+            "email",
+            "send",
+            *arguments,
+            "--to",
+            slot["address"],
+            "--subject",
+            "One-off poll",
+            "--body-content",
+            "Saved body",
+        )
+        assert receipt["authoritative"] is True and receipt["execution_path"] == "manager_direct"
+        page = _invoke(
+            *scope, "email", "list", *arguments, "--read-state", "unread", "--limit", "1"
+        )
+        assert page["messages"][0]["subject"] == "One-off poll"
+    finally:
+        _invoke(*scope, "stop")
+
+
+def test_bare_sender_submits_attributed_work_to_managed_peer(socket_root: Path) -> None:
+    """Use the bare owner's configured peer key on a separate managed listener."""
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    sender = _invoke(
+        "project",
+        "agents",
+        "launch",
+        "--profile",
+        "review",
+        "--no-gateway",
+        "--name",
+        "bare-sender",
+    )
+    source = ["agents", "single", "--agent-id", sender["agent_id"]]
+    try:
+        receiver = _invoke(
+            "project", "agents", "launch", "--profile", "review", "--name", "work-target"
+        )
+        target = ["agents", "single", "--agent-id", receiver["agent_id"]]
+        try:
+            private = socket_root / "sender-key"
+            public = socket_root / "sender-key.pub"
+            key = Ed25519PrivateKey.generate()
+            private.touch(mode=0o600)
+            private.write_bytes(
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.OpenSSH,
+                    serialization.NoEncryption(),
+                )
+            )
+            public.write_bytes(
+                key.public_key().public_bytes(
+                    serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+                )
+            )
+            _invoke(*source, "access", "peer-signer", "--key", str(private))
+            _invoke(
+                *target,
+                "access",
+                "principal-add",
+                "requesting-peer",
+                "--kind",
+                "agent",
+                "--label",
+                "Fixture sender",
+                "--logical-agent-id",
+                sender["agent_id"],
+            )
+            _invoke(
+                *target,
+                "access",
+                "credential-enroll",
+                "requesting-peer",
+                "--public-key",
+                str(public),
+            )
+            result = _invoke(
+                *target,
+                "work",
+                "submit",
+                "--source-agent-id",
+                sender["agent_id"],
+                "--text",
+                "/compact\nverbatim task",
+            )
+            assert result["request_kind"] == "submit_work_request" and result["state"] == "accepted"
+            assert sender["gateway_mode"] == "bare"
+        finally:
+            _invoke(*target, "stop")
+    finally:
+        _invoke(*source, "stop")
+
+
+def test_gateway_death_leaves_only_persisted_evidence(socket_root: Path) -> None:
+    """Kill this isolated gateway pane, inspect state, and recover through relaunch."""
+
+    start = _invoke("project", "agents", "launch", "--profile", "review")
+    manifest = Path(start["manifest_path"])
+    saved = json.loads(manifest.read_text())
+    server = TmuxServer(saved["tmux"]["socket_path"], allow_start=False)
+    session = saved["tmux"]["session_name"]
+    index = int(start["gateway_tmux_window_index"])
+    assert index > 0 and Path(server.socket_path).is_relative_to(socket_root)
+    scope = ["agents", "single", "--agent-id", start["agent_id"]]
+    _invoke(*scope, "memory", "memo", "set", "--content", "stored while the gateway was live")
+    memo = Path(saved["runtime"]["memo_file"])
+    original = memo.read_bytes()
+    assert b"stored while the gateway was live" in original
+    server.command(["kill-window", "-t", f"{session}:{index}"]).require_success()
+    assert session in server.list_sessions()
+    for command in (
+        ["files", "mounts"],
+        ["gateway", "reminders", "list"],
+        ["gateway", "mail-notifier", "status", "--channel", "offline"],
+        ["gateway", "send-keys", "--sequence", "private Canary"],
+        ["email", "list", "--channel", "offline"],
+        ["memory", "memo", "show"],
+        ["memory", "memo", "append", "--content", "must be rejected"],
+        ["email", "status"],
+        ["control", "prompt", "--text", "must not enter the terminal"],
+        ["control", "interrupt"],
+        ["work", "submit", "--unsigned", "--text", "testing"],
+    ):
+        result = CliRunner().invoke(cli, [*scope, *command])
+        assert result.exit_code != 0 and "gateway_dead" in result.output, result.output
+    _assert_installed_availability_error(
+        scope, ["email", "list", "--channel", "offline"], "gateway_dead"
+    )
+    _assert_unavailable_passive_operations(start["agent_id"], "gateway_dead")
+    assert memo.read_bytes() == original
+    state = _invoke(*scope, "state")
+    assert state["identity"]["agent_id"] == saved["agent_id"]
+    assert manifest.is_file()
+    relaunched = _invoke(*scope, "relaunch")
+    assert relaunched["success"], relaunched["detail"]
+    assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
+    assert _invoke(*scope, "stop")["success"]
+
+
+def test_full_relaunch_retires_listener_when_successor_start_fails(
+    socket_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retire the predecessor even when the replacement listener cannot start."""
+    start = _invoke("project", "agents", "launch", "--profile", "review")
+    manifest = Path(start["manifest_path"])
+    original = json.loads(manifest.read_text())
+    server = TmuxServer(original["tmux"]["socket_path"], allow_start=False)
+    assert Path(server.socket_path).is_relative_to(socket_root)
+    session = original["tmux"]["session_name"]
+    window = f"{session}:{start['gateway_tmux_window_index']}"
+    scope = ["agents", "single", "--agent-id", start["agent_id"]]
+
+    def refuse_successor(_controller: RuntimeSessionController) -> GatewayControlResult:
+        """Verify the predecessor already exited before refusing the new listener."""
+        assert server.command(["list-panes", "-t", window]).returncode != 0
+        return GatewayControlResult(
+            status="error", action="gateway_attach", detail="Successor listener could not start."
+        )
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(RuntimeSessionController, "_start_gateway", refuse_successor)
+            result = _invoke(*scope, "relaunch", "--full")
+        assert not result["success"] and "Successor listener" in result["detail"]
+        successor = json.loads(manifest.read_text())
+        assert successor["registry_generation_id"] != original["registry_generation_id"]
+        assert successor["gateway_mode"] == "managed"
+        blocked = CliRunner().invoke(cli, [*scope, "memory", "memo", "show"])
+        assert blocked.exit_code != 0 and "gateway_dead" in blocked.output
+        assert _invoke(*scope, "relaunch")["success"]
+        assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
+    finally:
+        _invoke(*scope, "stop")
+
+
+@pytest.mark.parametrize(
+    "replace_registration", [False, True], ids=["full-relaunch", "replaced-actor"]
+)
+def test_relaunch_recovers_only_the_original_registration(
+    socket_root: Path, replace_registration: bool
+) -> None:
+    """Recover a real listener under its original signer and rotate on full relaunch."""
+
+    from houmao.agents.realm_controller.gateway_access_runtime import gateway_access_for_manifest
+
+    pytest.importorskip("houmao_cccc")
+    identity = {"group_id": "group", "actor_id": "reviewer", "actor_generation": "registered"}
+    calls: list[str] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        """Answer the non-consuming receiver binding RPC with the selected Actor identity."""
+
+        def do_POST(self) -> None:
+            """Supply fixture binding proof and refuse unrelated receiver traffic."""
+
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(body["operation"])
+            valid = (
+                body["operation"] == "binding"
+                and self.headers.get("Authorization") == "Bearer fixture"
+            )
+            self.send_response(200 if valid else 503)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {"ok": True, "result": {"protocol_version": 2, **identity}}
+                    if valid
+                    else {"ok": False, "error": {"code": "provider_unavailable"}}
+                ).encode()
+            )
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep fixture HTTP requests private."""
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as receiver:
+        thread = Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{receiver.server_port}"
+            credential = socket_root / "actor.json"
+            credential.write_text(
+                json.dumps(
+                    {
+                        "agent_id": "test-recovery",
+                        "endpoint": endpoint,
+                        **identity,
+                        "token": "fixture",
+                    }
+                )
+            )
+            credential.chmod(0o600)
+            config = socket_root / "plugins.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "gateway": {
+                            "plugins": {
+                                "team": {
+                                    "implementation": "cccc",
+                                    "config": {"endpoint": endpoint, **identity},
+                                    "credential_ref": {"file": str(credential)},
+                                }
+                            }
+                        },
+                    }
+                )
+            )
+            first = _invoke(
+                "project",
+                "agents",
+                "launch",
+                "--profile",
+                "review",
+                "--agent-id",
+                "test-recovery",
+                "--plugins-config",
+                str(config),
+            )
+            manifest = Path(first["manifest_path"])
+            access = gateway_access_for_manifest(manifest)
+            original = access.require_self_registration()
+            saved = json.loads(manifest.read_text())
+            server = TmuxServer(saved["tmux"]["socket_path"], allow_start=False)
+            assert Path(server.socket_path).is_relative_to(socket_root)
+            scope = ["agents", "single", "--agent-id", first["agent_id"]]
+            assert (manifest.parent / "gateway" / "relaunch-continuity.json").is_file()
+            server.command(
+                [
+                    "kill-window",
+                    "-t",
+                    f"{saved['tmux']['session_name']}:{first['gateway_tmux_window_index']}",
+                ]
+            ).require_success()
+            assert _invoke(*scope, "relaunch")["success"]
+            assert gateway_access_for_manifest(manifest).require_self_registration() == original
+            assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
+            assert "binding" in calls
+            if replace_registration:
+                identity["actor_generation"] = "replacement-actor"
+                status = _invoke(*scope, "gateway", "status")
+                server.command(
+                    [
+                        "kill-window",
+                        "-t",
+                        f"{saved['tmux']['session_name']}:{status['gateway_tmux_window_index']}",
+                    ]
+                ).require_success()
+                assert _invoke(*scope, "relaunch")["success"]
+            else:
+                assert _invoke(*scope, "relaunch", "--full")["success"]
+            replacement = gateway_access_for_manifest(manifest).require_self_registration()
+            assert (
+                replacement.generation_id != original.generation_id
+                and replacement.key_id != original.key_id
+            )
+            assert _invoke(*scope, "stop")["success"]
+        finally:
+            receiver.shutdown()
+            thread.join()
 
 
 def test_stdio_owner_launches_and_controls_on_its_recorded_socket(socket_root: Path) -> None:

@@ -4,7 +4,7 @@ Select `--mode service` with Kimi Code 2.6.0 or later. Houmao starts `kimi acp` 
 
 ```bash
 houmao-mgr project agents launch --profile kimi-lab --mode service
-houmao-mgr agents single --agent-id "$agent_id" prompt --prompt 'Inspect the current workspace.'
+houmao-mgr agents single --agent-id "$agent_id" control prompt --text 'Inspect the current workspace.'
 houmao-mgr agents single --agent-id "$agent_id" state
 ```
 
@@ -14,16 +14,14 @@ The manager, authenticated gateway, and AG-UI use the same prompt reservation. T
 
 Houmao sends ordinary text over ACP. Choose the model and permission posture before starting or relaunching. Unattended launch requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native mode. On fresh and exact resumed startup, the owner verifies the selected ACP mode. Kimi calls `manual` permission `default` in ACP. If Kimi asks for a human approval, a plan decision, or a question answer, the owner declines it. The owner advertises an empty client capability set, which keeps filesystem and terminal work with the native process.
 
-## Detach and Exact Continuation
+## Exact Continuation
 
-Gateway detach leaves the service and any active request running. Interrupt targets the current request through the exact owner. Stop closes the owned process. Relaunch creates a new service incarnation and checks the saved Kimi session in the current private home and workspace before resuming it.
+A failed gateway limits the managed agent to saved observations until relaunch. Interrupt targets the current request through the exact owner. Stop closes the owned process. Relaunch creates a new service incarnation and checks the saved Kimi session in the current private home and workspace before resuming it.
 
 ```bash
-houmao-mgr agents single --agent-id "$agent_id" gateway detach
 houmao-mgr agents single --agent-id "$agent_id" stop
 houmao-mgr agents single --agent-id "$agent_id" relaunch \
   --chat-session-mode exact --chat-session-id "$native_session_id"
-houmao-mgr agents single --agent-id "$agent_id" gateway attach --background
 ```
 
 The owner uses ACP `session/resume` when the native build advertises it. Any negotiated history replay happens during binding. Request settlement and qualified per-turn usage come from the exact native journal interval. ACP context occupancy, earlier history, and uncorrelated updates stay outside current request output and usage. If transport loss leaves the outcome uncertain, inspect the original request before attempting another input. [Usage Records](usage-records.md)

@@ -8,6 +8,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -58,6 +59,7 @@ class GatewayRuntimeAccess:
     private_root: Path
     store: AuthorizationStore
     uses_named_hermes_profile: bool = False
+    gateway_mode: Literal["bare", "managed"] = "managed"
 
     @property
     def owner(self) -> GatewayOwner:
@@ -212,6 +214,7 @@ def gateway_access_for_manifest(manifest_path: Path) -> GatewayRuntimeAccess:
     except (SessionManifestError, OSError, ValueError, RuntimeError):
         raise SessionManifestError("Gateway execution authority is unavailable.") from None
     return GatewayRuntimeAccess(
+        gateway_mode=payload.gateway_mode,
         manifest_path=manifest_path,
         execution_binding=binding,
         target=GatewayTarget(owner=owner, incarnation=payload.registry_generation_id),

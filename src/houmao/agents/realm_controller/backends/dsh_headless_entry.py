@@ -37,7 +37,10 @@ def _check_permission(guard: Path, manifest_path: Path, generation: str, attempt
             and payload.get("registry_generation_id") == generation
             and payload.get("attempt_id") == attempt
             and headless_dispatch_permission_allowed(guard)
-            and OwnerPromptClaim(manifest_path, generation, attempt, "headless").active()
+            and (
+                json.loads(manifest_path.read_text(encoding="utf-8")).get("gateway_mode") == "bare"
+                or OwnerPromptClaim(manifest_path, generation, attempt, "headless").active()
+            )
         )
     except (OSError, ValueError, RuntimeError):
         return False

@@ -181,7 +181,7 @@ class GatewayRequestBinding(_AccessModel):
 
     method: str = Field(pattern=r"^[A-Z]{1,16}$")
     path: str = Field(min_length=1, max_length=4096)
-    query: str = Field(default="", max_length=4096)
+    query: str = Field(default="", max_length=32768)
     body_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     @field_validator("path", "query")
@@ -360,4 +360,8 @@ def validate_gateway_base_url(value: str) -> str:
         or any(not 33 <= ord(char) <= 126 for char in path)
     ):
         raise ValueError("invalid gateway base path")
+    if re.search(r"/v1/(?:plugins|work-requests|control|email|endpoint|capabilities)(?:/|$)", path):
+        raise ValueError(
+            "invalid_gateway_url: Use --gateway-base-url https://HOST/PREFIX and select --instance NAME separately."
+        )
     return f"{url.scheme}://{netloc}{url.path.rstrip('/')}"

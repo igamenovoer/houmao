@@ -1,6 +1,6 @@
-# houmao-mgr agents single/self mail
+# houmao-mgr agents single/self email
 
-Managed-agent mailbox discovery and follow-up commands. `houmao-mgr` routes ordinary mailbox actions through pair-owned gateway-backed execution, local manager-owned direct execution when available, or local live-TUI submission fallback when direct authority is unavailable. The dedicated operator-origin `post` action is stricter: it requires authoritative gateway-backed or manager-owned execution and never falls back to TUI submission.
+Use scoped `email` for mailbox discovery, messages, and writes. A managed agent routes these operations through its live gateway. An explicitly bare agent polls and sends through the local mailbox adapter. Gateway loss returns `gateway_dead`. Recover the managed agent through relaunch.
 
 This is the **operator-facing CLI** for ordinary mailbox follow-up. The matching parent-scoped workflows live in the standalone shared-routines sibling and are selected through public actor entrypoints:
 
@@ -11,22 +11,24 @@ This is the **operator-facing CLI** for ordinary mailbox follow-up. The matching
 For the narrative tour of every packaged system skill, see the [System Skills Overview](../../getting-started/system-skills-overview.md).
 
 ```
-houmao-mgr agents single --agent-id <id> mail [OPTIONS] COMMAND [ARGS]...
-houmao-mgr agents single --agent-name <name> mail [OPTIONS] COMMAND [ARGS]...
-houmao-mgr agents self mail [OPTIONS] COMMAND [ARGS]...
+houmao-mgr agents single --agent-id <id> email [OPTIONS] COMMAND [ARGS]...
+houmao-mgr agents single --agent-name <name> email [OPTIONS] COMMAND [ARGS]...
+houmao-mgr agents self email [OPTIONS] COMMAND [ARGS]...
 ```
 
 ## Targeting Rules
 
-- `agents single --agent-id <id> mail ...` and `agents single --agent-name <name> mail ...` explicitly select one managed agent at the group level. Nested mail leaves do not repeat `--agent-id` or `--agent-name`.
-- `agents self mail ...` uses the caller's verified runtime manifest and mailbox binding. The command selects its own runtime and accepts no explicit selectors, `--current-session`, or `--port`.
-- `--port` is only supported on selected-agent `agents single ... mail` commands.
+- `agents single --agent-id <id> email ...` and `agents single --agent-name <name> email ...` explicitly select one managed agent at the group level. Nested mail leaves do not repeat `--agent-id` or `--agent-name`.
+- `agents self email ...` uses the caller's verified runtime manifest and mailbox binding. The command selects its own runtime and accepts no explicit selectors, `--current-session`, or `--port`.
+- `--port` is only supported on selected-agent `agents single ... email` commands.
 - External communication-only targets registered with `houmao-mgr agents external register` are supported through selected-agent targeting; mail operations route through the stored remote pair API and remote agent ref.
 - Current-session targeting remains local tmux-only and does not resolve external records.
 
 ## Channel and Binding Scope
 
-Every lifecycle operation requires `--channel offline|online`. `mail status` and `resolve-live` summarize both channels. Online-first canonical mail identity never selects delivery, and a failed channel never falls back to the other one.
+Every lifecycle operation requires `--channel offline|online`. `email status` and `resolve-live` summarize both channels. Online-first canonical mail identity never selects delivery, and a failed channel never falls back to the other one.
+
+For unread messages, use `--read-state unread`. In an HTTP list query use `read_state=unread`. If a listing rejects `unread_only`, replace that filter and sign the corrected GET once. The notifier accepts `unread_only` as a separate scheduling mode.
 
 Each operation resolves the selected binding once. Supply `--expected-binding-id <id>` from status or a notifier round to pin it explicitly. A replacement binding causes a conflict; the manager does not resend the operation to the replacement. Message and thread references carry owner, channel, and binding scope, so an online reference cannot target offline mail.
 
@@ -37,23 +39,23 @@ Each operation resolves the selected binding once. Supply `--expected-binding-id
 Resolve the current mailbox bindings and optional live gateway metadata for one managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail resolve-live [OPTIONS]
+houmao-mgr agents single --agent-id <id> email resolve-live [OPTIONS]
 ```
 
 | Option | Description |
 |---|---|
 | `--port INTEGER` | Houmao pair authority port to use with an explicit selector. |
 
-JSON output includes the resolved mailbox binding, a `managed_agent` summary, `gateway_available`, and optional `gateway` metadata including `base_url` when a live shared `/v1/mail/*` facade is available. Configured slot summaries live under `mailboxes.offline` and `mailboxes.online`, with a derived `canonical_mail_identity`. Protected credential references are omitted. Mailbox-specific shell export is not part of the supported `resolve-live` contract.
+JSON output includes the resolved mailbox binding, a `managed_agent` summary, `gateway_available`, and optional `gateway` metadata including `base_url` when a live shared `/v1/email/*` facade is available. Configured slot summaries live under `mailboxes.offline` and `mailboxes.online`, with a derived `canonical_mail_identity`. Protected credential references are omitted. Mailbox-specific shell export is not part of the supported `resolve-live` contract.
 
-For a selected local agent, `source: manifest_binding` identifies contact from a verified runtime manifest. If only the shared registry is available, `source: registry_projection` returns the published contact with `availability: unverified`. A live gateway is reported only when its endpoint identifies the selected runtime generation. The recipient's tmux socket is unnecessary for discovery. To deliver, run `agents self mail send` with the recipient address and the explicit `--channel` through your own binding.
+For a selected local agent, `source: manifest_binding` identifies contact from a verified runtime manifest. If only the shared registry is available, `source: registry_projection` returns the published contact with `availability: unverified`. A live gateway is reported only when its endpoint identifies the selected runtime generation. The recipient's tmux socket is unnecessary for discovery. To deliver, run `agents self email send` with the recipient address and the explicit `--channel` through your own binding.
 
 ### `status`
 
 Show mailbox status for one managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail status [OPTIONS]
+houmao-mgr agents single --agent-id <id> email status [OPTIONS]
 ```
 
 | Option | Description |
@@ -65,7 +67,7 @@ houmao-mgr agents single --agent-id <id> mail status [OPTIONS]
 List mailbox contents for one managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail list --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email list --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -86,7 +88,7 @@ Lists return metadata only and page counts (`counts_scope=page`), plus `next_cur
 Peek at one mailbox message without marking it read.
 
 ```
-houmao-mgr agents single --agent-id <id> mail peek --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email peek --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -100,7 +102,7 @@ houmao-mgr agents single --agent-id <id> mail peek --channel <offline|online> [O
 Read one mailbox message and mark it read.
 
 ```
-houmao-mgr agents single --agent-id <id> mail read --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email read --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -114,7 +116,7 @@ houmao-mgr agents single --agent-id <id> mail read --channel <offline|online> [O
 Send one mailbox message for a managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail send --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email send --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -134,7 +136,7 @@ houmao-mgr agents single --agent-id <id> mail send --channel <offline|online> [O
 Post one operator-origin mailbox note into a managed agent inbox.
 
 ```
-houmao-mgr agents single --agent-id <id> mail post --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email post --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -148,14 +150,14 @@ houmao-mgr agents single --agent-id <id> mail post --channel <offline|online> [O
 | `--notify-block-placement [append\|prepend]` | Placement metadata for `--notify-block`. Controls where the auto-mirrored body fence is inserted (prepend before existing body, append after) and where the gateway notifier renders the block (prepend before the inbox opener, append after the mailbox API summary). Defaults to `append`. Ignored when `--notify-block` is omitted. |
 | `--port INTEGER` | Houmao pair authority port to use with an explicit selector. |
 
-`post` is filesystem-only in v1. It delivers from the reserved Houmao-owned sender `HOUMAO-operator@houmao.localhost` into the selected managed agent mailbox and marks the message as operator-origin with explicit reply policy metadata. The default `reply_policy=operator_mailbox` allows replies to that specific operator-origin message back to the reserved operator mailbox. `reply_policy=none` is the explicit no-reply opt-out for one-way operator-origin notes. This action does not allow TUI submission fallback.
+`post` is filesystem-only in v1. It delivers from the reserved Houmao-owned sender `HOUMAO-operator@houmao.localhost` into the selected managed agent mailbox and marks the message as operator-origin with explicit reply policy metadata. The default `reply_policy=operator_mailbox` allows replies to that specific operator-origin message back to the reserved operator mailbox. `reply_policy=none` is the explicit no-reply opt-out for one-way operator-origin notes.
 
 ### `reply`
 
 Reply to one mailbox message for a managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail reply --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email reply --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -173,7 +175,7 @@ Replies to operator-origin parent messages succeed when the parent was posted wi
 Mark selected mailbox messages for a managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail mark --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email mark --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -191,7 +193,7 @@ At least one of `--read/--unread`, `--answered/--unanswered`, or `--archived/--u
 Move selected mailbox messages for a managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail move --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email move --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -205,7 +207,7 @@ houmao-mgr agents single --agent-id <id> mail move --channel <offline|online> [O
 Archive selected mailbox messages for a managed agent.
 
 ```
-houmao-mgr agents single --agent-id <id> mail archive --channel <offline|online> [OPTIONS]
+houmao-mgr agents single --agent-id <id> email archive --channel <offline|online> [OPTIONS]
 ```
 
 | Option | Description |
@@ -213,7 +215,7 @@ houmao-mgr agents single --agent-id <id> mail archive --channel <offline|online>
 | `--message-ref TEXT` | Message reference. Required and repeatable. |
 | `--port INTEGER` | Houmao pair authority port to use with an explicit selector. |
 
-Use `mail status` to check the selected binding's lifecycle capabilities. On a protected binding, ordinary move, archive, and archived-state marks require the separately authorized mailbox owner path. Reading and replying keep their ordinary scope.
+Use `email status` to check the selected binding's lifecycle capabilities. On a protected binding, ordinary move, archive, and archived-state marks require the separately authorized mailbox owner path. Reading and replying keep their ordinary scope.
 
 ## Confirm and Inspect a Mail Write
 
@@ -225,16 +227,16 @@ CLI JSON consumers previously read `message.message_ref`. Read top-level `messag
 
 ```bash
 # Send or reply from the current agent. Use the binding and reference from its receipt.
-pixi run houmao-mgr --print-json agents self mail peek --channel "$channel" \
+pixi run houmao-mgr --print-json agents self email peek --channel "$channel" \
   --expected-binding-id "$binding_id" --message-ref "$receipt_message_ref"
 
 # Operator post. Use the target selected for the write and the target binding from the receipt.
-pixi run houmao-mgr --print-json agents single --agent-id "$recipient_id" mail peek \
+pixi run houmao-mgr --print-json agents single --agent-id "$recipient_id" email peek \
   --channel offline --expected-binding-id "$recipient_binding_id" \
   --message-ref "$post_message_ref"
 ```
 
-For local live-TUI sends and replies, `authoritative: false` identifies a request outcome such as `submitted`, `rejected`, `busy`, `interrupted`, or `tui_error`. The receipt carries a request ID with the original channel and binding. A submission can precede delivery, and only a verified write yields a message reference. Reconcile an uncertain send or reply with `mail list --box sent` on the original writing agent's binding. For an uncertain post, inspect the selected recipient's inbox and archive. Report an inconclusive result as unresolved. Other TUI mailbox operations may still include a non-authoritative `preview_result`.
+A managed session submits email only through its owning gateway. A bare session uses the shared adapter directly. After a lost write response, inspect the selected mailbox and the original binding before deciding how to proceed.
 
 ## Notification-prompt block
 
@@ -243,7 +245,7 @@ For local live-TUI sends and replies, `authoritative: false` identifies a reques
 **Body fence (default authoring path)** — write a Markdown fenced code block with info-string `houmao-notify` inside `--body-content` (or the file passed to `--body-file`). The first such fence is extracted into the canonical `notify_block` field at composition time, with `placement="append"` by default. The fence text remains in the body source so receivers reading the full message see the same content.
 
 ```bash
-pixi run houmao-mgr agents single --agent-name alice mail send --channel offline \
+pixi run houmao-mgr agents single --agent-name alice email send --channel offline \
   --to bob@houmao.localhost \
   --subject "bench results" \
   --body-content $'see attached numbers.\n\n```houmao-notify\nIf speedup ≥ 50x, re-run on official timing path before reporting.\n```'
@@ -252,7 +254,7 @@ pixi run houmao-mgr agents single --agent-name alice mail send --channel offline
 **Explicit `--notify-block` + `--notify-block-placement` flags** — supply the value out of band. The CLI uses the explicit value directly; body-fence extraction is bypassed. The protocol-side **auto-mirror invariant** synthesizes a `houmao-notify` fenced block in the body at the requested placement when the body does not already contain one, so the receiver always finds the same text in the message body even though the channel reaches the wake-up prompt earlier.
 
 ```bash
-pixi run houmao-mgr agents single --agent-name alice mail post --channel offline \
+pixi run houmao-mgr agents single --agent-name alice email post --channel offline \
   --subject "Continue current task" \
   --body-content "Operator note from supervisor." \
   --notify-block "continue current task" \
@@ -271,15 +273,15 @@ Constraints to know:
 
 ```bash
 # Resolve the current session's live mailbox binding from inside the owning tmux session.
-pixi run houmao-mgr agents self mail resolve-live
+pixi run houmao-mgr agents self email resolve-live
 
 # Leave one operator-origin note in the current managed agent mailbox.
-pixi run houmao-mgr agents single --agent-name research mail post --channel offline \
+pixi run houmao-mgr agents single --agent-name research email post --channel offline \
   --subject "Resume after sync" \
   --body-content "Continue from the latest mailbox checkpoint."
 
 # Archive one processed message for an explicit target.
-pixi run houmao-mgr agents single --agent-name research mail archive --channel offline \
+pixi run houmao-mgr agents single --agent-name research email archive --channel offline \
   --expected-binding-id <binding-id> --message-ref <scoped-message-ref>
 ```
 

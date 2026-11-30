@@ -1535,7 +1535,7 @@ def test_passive_headless_creation_and_turn_use_maintained_http_contract(
                     "tracked_agent_id": "captured-passive-id",
                     "manifest_path": "/controlled/manifest",
                 }
-            elif self.path.endswith("/turns"):
+            elif self.path.endswith("/gateway/control/prompt"):
                 response = {"turn_id": "turn-1"}
             else:
                 response = {"status": "ok"}
@@ -1576,7 +1576,10 @@ def test_passive_headless_creation_and_turn_use_maintained_http_contract(
         assert result["turns"][0]["status"] == "completed"
         fixture_launch.stop_run(root)
         assert requests[0][0] == "/houmao/agents/headless/launches"
-        assert requests[1] == ("/houmao/agents/captured-passive-id/turns", {"prompt": "controlled"})
+        assert requests[1] == (
+            "/houmao/agents/captured-passive-id/gateway/control/prompt",
+            {"prompt": "controlled", "dispatch": "queued"},
+        )
         assert requests[-1][0] == "/houmao/agents/captured-passive-id/stop"
         assert "synthetic-fixture-secret" not in json.dumps(requests)
     finally:

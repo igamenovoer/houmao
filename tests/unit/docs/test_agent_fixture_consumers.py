@@ -132,7 +132,9 @@ def test_cccc_burst_requires_a_successful_native_reader(
     assert not verifier["_reader_succeeded"](transcript, script)
 
 
-def test_transcript_capture_retains_selected_kimi_main_journal(tmp_path: Path) -> None:
+def test_transcript_capture_retains_selected_kimi_main_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Keep the launched Kimi session's evidence even if its child writes later."""
 
     helper_path = REPO / "tests/instructional/agent-mail-stalwart/helpers/mail_lab.py"
@@ -166,9 +168,9 @@ def test_transcript_capture_retains_selected_kimi_main_journal(tmp_path: Path) -
     assert (output / "a-transcript-0.jsonl").read_bytes() == journal.read_bytes()
 
     cccc = runpy.run_path(str(REPO / "tests/instructional/agent-cccc/helpers/cccc_lab.py"))
-    cuda = runpy.run_path(
-        str(REPO / "tests/instructional/agent-cccc-cuda-coop/helpers/cuda_coop_lab.py")
-    )
+    cuda_helpers = REPO / "tests/instructional/agent-cccc-cuda-coop/helpers"
+    monkeypatch.syspath_prepend(str(cuda_helpers))
+    cuda = runpy.run_path(str(cuda_helpers / "cuda_coop_lab.py"))
     assert cccc["session_files"](run_dir) == [child_journal, journal]
     assert cccc["session_files"](run_dir, main_only=True) == [journal]
     assert cuda["session_files"](run_dir, client="kimi") == [child_journal, journal]

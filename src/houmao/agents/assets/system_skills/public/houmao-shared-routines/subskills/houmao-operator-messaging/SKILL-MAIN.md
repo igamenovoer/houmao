@@ -45,8 +45,8 @@ This parent-scoped routine is `admin`-only under `houmao-shared-routines` and ac
 
 ## Channel Selection and Help
 
-- **Direct `prompt` (default)**: `agents single ... prompt` (`ready-only` admission when gateway-attached unless `if-no-pending`/`always` is requested; requires `agent-operator` authority on keyed gateways; supported across `tui`, `headless`, `service`, and `web`).
-- **Attributed `request`**: `agents single ... request --text ...` (`agent-requester` default authority; use when submitting attributed work under the target agent's standing instructions without `agent-operator` turn injection).
+- **Direct `prompt` (default)**: `agents single ... control prompt` (`ready-only` admission when gateway-attached unless `if-no-pending`/`always` is requested; requires `agent-operator` authority on keyed gateways; supported across `tui`, `headless`, `service`, and `web`).
+- **Attributed `request`**: `agents single ... work submit --text ...` (`agent-requester` default authority; use when submitting attributed work under the target agent's standing instructions without `agent-operator` turn injection).
 - **`mailbox` packet**: operator `post` (or managed-origin `send`) via `houmao-shared-routines->houmao-agent-email-comms`, selected only when the operator or context asks for mail, inbox, or asynchronous thread delivery.
 - **`houmao-cccc` boundary**: `houmao-cccc` group chat and delivery queues (`houmao-shared-routines->houmao-agent-gateway` / `houmao-adv-usage-pattern`) are separate plugin group-chat channels, not native operator `prompt`, `request`, or `mailbox` packets.
 

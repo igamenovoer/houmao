@@ -9,14 +9,14 @@
 
 If the request does not map cleanly to these steps, use the native planning tool to build a step-by-step plan from this command procedure, its owning skill constraints, available references, and the user request, then execute the plan.
 
-Use `POST /v1/mail/{channel}/list` to inspect the current mailbox state through the live shared gateway facade.
+Use `GET /v1/email/{channel}/messages` to inspect the current mailbox state through the live shared gateway facade.
 
 Listing returns metadata only and does not mark read. Start with 50 results; the hard maximum is 200 and the provider may return fewer. Never add the removed `include_body` field or `--include-body` flag. Use peek/read for selected content.
 
 Use the current channel and binding for an unread page.
 
 ```bash
-houmao-mgr agents self mail list --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
+houmao-mgr agents self email list --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
   --box inbox --read-state unread --not-archived --limit 50
 ```
 

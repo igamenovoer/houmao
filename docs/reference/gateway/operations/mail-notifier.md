@@ -1,6 +1,6 @@
 # Gateway Mail-Notifier
 
-Mail operations select `offline` or `online` explicitly. `GET /v1/mail/status` summarizes both channels; `resolve-live` returns revisioned slots under `mailboxes.offline` and `mailboxes.online`. Every lifecycle request uses schema version 3 and includes `expected_binding_id`, including fresh send/post. Keep notifier rounds pinned to their supplied URL, channel, and binding; stop on mismatch rather than re-resolving and resending. Canonical online-first mail identity never selects delivery.
+Mail operations select `offline` or `online` explicitly. `GET /v1/email/status` summarizes both channels; `resolve-live` returns revisioned slots under `mailboxes.offline` and `mailboxes.online`. Every lifecycle request uses schema version 3 and includes `expected_binding_id`, including fresh send/post. Keep notifier rounds pinned to their supplied URL, channel, and binding; stop on mismatch rather than re-resolving and resending. Canonical online-first mail identity never selects delivery.
 
 The gateway mail-notifier is a gateway-owned background polling loop that checks the agent's mailbox for open inbox work and injects notification prompts into the gateway request queue.
 
@@ -153,7 +153,7 @@ That template includes:
 
 - a concise tool-specific skill-usage block,
 - the exact live gateway URL, selected channel, and expected binding ID,
-- a one-line `/v1/mail/*` endpoint summary for operations supported by the binding.
+- a one-line `/v1/email/*` endpoint summary for operations supported by the binding.
 
 The prompt tells the agent to:
 

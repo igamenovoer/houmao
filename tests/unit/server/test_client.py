@@ -27,7 +27,6 @@ from houmao.passive_server.models import (
     PassiveHealthResponse,
     PassiveHeadlessLaunchRequest,
     PassiveHeadlessLaunchResponse,
-    PassiveHeadlessTurnRequest,
 )
 from houmao.mailbox.protocol import HOUMAO_OPERATOR_MAILBOX_REPLY_POLICY_VALUE
 from houmao.server.client import HoumaoServerClient
@@ -39,12 +38,10 @@ from houmao.server.pair_client import (
 from houmao.server.models import (
     HoumaoHeadlessLaunchRequest,
     HoumaoHeadlessLaunchResponse,
-    HoumaoHeadlessTurnAcceptedResponse,
     HoumaoHeadlessTurnRequest,
     HoumaoManagedAgentDetailResponse,
     HoumaoManagedAgentGatewayPromptControlRequest,
     HoumaoManagedAgentGatewayPromptControlResponse,
-    HoumaoManagedAgentIdentity,
     HoumaoManagedAgentGatewayRequestAcceptedResponse,
     HoumaoManagedAgentGatewayRequestCreate,
     HoumaoManagedAgentMailActionResponse,
@@ -847,12 +844,12 @@ def test_mark_and_archive_managed_agent_mail_post_json_body(monkeypatch, client_
     assert recorded == [
         {
             "method": "POST",
-            "path": "/houmao/agents/HOUMAO%20gpu%2F1/mail/offline/mark",
+            "path": "/houmao/agents/HOUMAO%20gpu%2F1/email/offline/mark",
             "kwargs": {"json_body": mark_request.model_dump(mode="json")},
         },
         {
             "method": "POST",
-            "path": "/houmao/agents/HOUMAO%20gpu%2F1/mail/offline/archive",
+            "path": "/houmao/agents/HOUMAO%20gpu%2F1/email/offline/archive",
             "kwargs": {"json_body": archive_request.model_dump(mode="json")},
         },
     ]
@@ -1042,6 +1039,68 @@ def test_passive_bound_client_caps_response_reads(monkeypatch, status: int) -> N
     assert sizes == [len(body)]
 
 
+@pytest.mark.parametrize("selector", ["signed", "unsigned", "raw"])
+@pytest.mark.parametrize("code", ["gateway_dead", "gateway_required", "unrecognized"])
+def test_availability_refusal_keeps_only_safe_code_and_recovery(
+    monkeypatch, selector, code
+) -> None:
+    """Pass the proxy's availability code to the manager without reflecting untrusted detail."""
+
+    import click
+    from houmao.agents.realm_controller.gateway_client import GatewayClient
+    from houmao.srv_ctrl.commands.agents.access import _access_errors
+    from houmao.srv_ctrl.commands.common import pair_request
+
+    base = "http://127.0.0.1:9891"
+    path = "/houmao/agents/agent/gateway/reminders"
+
+    def fail(outgoing, **kwargs):
+        assert outgoing.full_url == base + path
+        body = json.dumps({"code": code, "detail": "private message body"}).encode()
+        raise error.HTTPError(outgoing.full_url, 502, "Bad gateway", {}, BytesIO(body))
+
+    with pytest.raises(click.ClickException) as refused:
+        if selector == "raw":
+            transport = GatewayClient(base_url=base)
+            monkeypatch.setattr(transport.m_opener, "open", fail)
+            with _access_errors():
+                from houmao.agents.realm_controller.gateway_models import GatewayReminderListV1
+
+                transport._request_model("GET", path, GatewayReminderListV1)
+        else:
+            client = PassiveServerClient(
+                base, binding=_bound_authority(base) if selector == "signed" else None
+            )
+            if client.m_signed_transport is not None:
+                descriptor = {
+                    "target": {
+                        "owner": {"agent_id": "agent", "context_id": "context"},
+                        "incarnation": "generation",
+                    },
+                    "presence_id": "passive",
+                    "admin_mode": "keyed",
+                    "challenge_path": "/houmao/agents/agent/auth/challenge",
+                }
+                monkeypatch.setattr(
+                    client.m_signed_transport,
+                    "_open_request",
+                    lambda **_: json.dumps(descriptor).encode(),
+                )
+                monkeypatch.setattr(
+                    client.m_signed_transport, "_signed_headers", lambda *a, **kw: {}
+                )
+                monkeypatch.setattr(client.m_signed_transport.m_opener, "open", fail)
+            else:
+                monkeypatch.setattr(request, "urlopen", fail)
+            pair_request(client.list_managed_agent_gateway_reminders, "agent")
+    assert "private message body" not in refused.value.message
+    if code != "unrecognized":
+        assert refused.value.message.startswith(code + ":")
+        assert "launch" in refused.value.message.lower()
+    else:
+        assert code not in refused.value.message
+
+
 def _bound_authority(base_url: str, *, ca_bundle: Path | None = None) -> GatewayClientBinding:
     """Build a caller binding for requests that never need the signing key."""
 
@@ -1171,49 +1230,6 @@ def test_passive_server_client_routes_state_detail_and_history_to_compatibility_
     ]
 
 
-def test_passive_server_client_submit_headless_turn_normalizes_response(monkeypatch) -> None:
-    client = PassiveServerClient("http://127.0.0.1:9891")
-    recorded: dict[str, object] = {}
-    request_model = HoumaoHeadlessTurnRequest(prompt="hello")
-    response_payload = {
-        "status": "ok",
-        "tracked_agent_id": "tracked-alpha",
-        "turn_id": "turn-0001",
-        "turn_index": 1,
-        "turn_status": "completed",
-        "detail": "accepted",
-    }
-
-    def _request_root_model(method: str, path: str, model: type[object], **kwargs):
-        recorded["method"] = method
-        recorded["path"] = path
-        recorded["kwargs"] = kwargs
-        return model.model_validate(response_payload)
-
-    monkeypatch.setattr(client, "_request_root_model", _request_root_model)
-
-    response = client.submit_headless_turn("HOUMAO gpu/1", request_model)
-
-    assert response == HoumaoHeadlessTurnAcceptedResponse(
-        success=True,
-        tracked_agent_id="tracked-alpha",
-        turn_id="turn-0001",
-        turn_index=1,
-        status="completed",
-        detail="accepted",
-    )
-    assert recorded == {
-        "method": "POST",
-        "path": "/houmao/agents/HOUMAO%20gpu%2F1/turns",
-        "kwargs": {
-            "json_body": PassiveHeadlessTurnRequest(
-                prompt=request_model.prompt,
-                chat_session=request_model.chat_session,
-            ).model_dump(mode="json")
-        },
-    }
-
-
 def test_passive_server_client_launch_passive_headless_agent_posts_request_model(
     monkeypatch,
 ) -> None:
@@ -1262,48 +1278,26 @@ def test_passive_server_client_launch_passive_headless_agent_posts_request_model
     }
 
 
-def test_passive_server_client_normalizes_headless_managed_prompt_submission(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "method, request_model",
+    [
+        ("submit_headless_turn", HoumaoHeadlessTurnRequest(prompt="private input")),
+        (
+            "submit_managed_agent_request",
+            HoumaoManagedAgentSubmitPromptRequest(prompt="private input"),
+        ),
+    ],
+)
+def test_passive_client_retires_detached_submission_before_network(
+    monkeypatch, method, request_model
 ) -> None:
     client = PassiveServerClient("http://127.0.0.1:9891")
-    identity = HoumaoManagedAgentIdentity(
-        tracked_agent_id="tracked-alpha",
-        transport="headless",
-        tool="claude",
-        session_name=None,
-        terminal_id=None,
-        runtime_session_id="tracked-alpha",
-        tmux_session_name="HOUMAO-alpha",
-        tmux_window_name="agent",
-        manifest_path="/tmp/manifest.json",
-        session_root="/tmp/session-root",
-        agent_name="HOUMAO-alpha",
-        agent_id="published-alpha",
-    )
-
-    monkeypatch.setattr(client, "get_managed_agent", lambda agent_ref: identity)
     monkeypatch.setattr(
-        client,
-        "submit_headless_turn",
-        lambda agent_ref, request_model: HoumaoHeadlessTurnAcceptedResponse(
-            success=True,
-            tracked_agent_id="tracked-alpha",
-            turn_id="turn-0001",
-            turn_index=1,
-            status="completed",
-            detail=f"accepted:{request_model.prompt}:{agent_ref}",
-        ),
+        client, "_request_root_model", lambda *_a, **_k: pytest.fail("detached request")
     )
-
-    response = client.submit_managed_agent_request(
-        "published-alpha",
-        HoumaoManagedAgentSubmitPromptRequest(prompt="hello"),
-    )
-
-    assert response.request_id == "headless-turn:turn-0001"
-    assert response.headless_turn_id == "turn-0001"
-    assert response.headless_turn_index == 1
-    assert response.detail == "accepted:hello:published-alpha"
+    with pytest.raises(ValueError, match="gateway.*control prompt") as exc:
+        getattr(client, method)("agent", request_model)
+    assert "private input" not in str(exc.value)
 
 
 def test_passive_server_client_gateway_send_keys_and_mail_notifier_routes(monkeypatch) -> None:

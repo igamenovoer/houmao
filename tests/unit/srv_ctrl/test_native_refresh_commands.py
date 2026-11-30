@@ -302,13 +302,15 @@ def test_self_native_home_requires_current_session_authority(
     fallback.assert_not_called()
 
 
-def test_detached_local_reads_and_automatic_refresh_never_mutate(
+def test_bare_local_reads_and_automatic_refresh_never_mutate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Local authority permits passive reads and qualified future results without attach."""
 
     target = _target(tmp_path)
-    monkeypatch.setattr(helpers, "gateway_paths_from_manifest_path", lambda _: None)
+    monkeypatch.setattr(
+        helpers, "_read_running_agent_manifest", lambda _: SimpleNamespace(gateway_mode="bare")
+    )
     monkeypatch.setattr(helpers, "inspect_native_home", lambda _: _home())
     observation = _observation(automatic=True)
     monkeypatch.setattr(helpers, "observe_common_plugins", lambda _: observation)
@@ -320,13 +322,15 @@ def test_detached_local_reads_and_automatic_refresh_never_mutate(
     cast(Any, target.controller).backend_session.refresh_common_plugins.assert_not_called()
 
 
-def test_detached_local_reload_returns_typed_attachment_limitation(
+def test_bare_local_reload_returns_typed_gateway_limitation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A native reload capability does not authorize bypassing gateway admission."""
 
     target = _target(tmp_path)
-    monkeypatch.setattr(helpers, "gateway_paths_from_manifest_path", lambda _: None)
+    monkeypatch.setattr(
+        helpers, "_read_running_agent_manifest", lambda _: SimpleNamespace(gateway_mode="bare")
+    )
     observation = _observation()
     observation.native_reload = True
     monkeypatch.setattr(helpers, "observe_common_plugins", lambda _: observation)
@@ -344,8 +348,10 @@ def test_attached_gateway_unavailability_never_falls_back_to_local_control(
     """An attached authority's refusal cannot authorize another control route."""
 
     target = _target(tmp_path)
-    monkeypatch.setattr(helpers, "gateway_paths_from_manifest_path", lambda _: Mock())
-    monkeypatch.setattr(helpers, "_live_gateway_client_for_controller", lambda _: None)
+    monkeypatch.setattr(
+        helpers, "_read_running_agent_manifest", lambda _: SimpleNamespace(gateway_mode="managed")
+    )
+    monkeypatch.setattr(helpers, "_live_gateway_client_for_controller", lambda _, **_options: None)
     monkeypatch.setattr(
         helpers,
         "_gateway_status_for_controller",
@@ -359,7 +365,7 @@ def test_attached_gateway_unavailability_never_falls_back_to_local_control(
         "check": helpers.managed_agent_common_plugin_state,
         "refresh": helpers.refresh_managed_agent,
     }[operation]
-    with pytest.raises(click.ClickException, match="attached gateway is unavailable"):
+    with pytest.raises(click.ClickException, match="gateway_dead"):
         action(target)
     fallback.assert_not_called()
 
@@ -382,8 +388,12 @@ def test_reused_gateway_port_cannot_select_another_native_execution(
     )
     client = Mock(spec=GatewayClient)
     client.get_native_home.return_value = actual
-    monkeypatch.setattr(helpers, "gateway_paths_from_manifest_path", lambda _: Mock())
-    monkeypatch.setattr(helpers, "_live_gateway_client_for_controller", lambda _: client)
+    monkeypatch.setattr(
+        helpers, "_read_running_agent_manifest", lambda _: SimpleNamespace(gateway_mode="managed")
+    )
+    monkeypatch.setattr(
+        helpers, "_live_gateway_client_for_controller", lambda _, **_options: client
+    )
     inspect = Mock(return_value=expected)
     monkeypatch.setattr(helpers, "inspect_native_home", inspect)
     fallback = Mock(side_effect=AssertionError("no local fallback"))
@@ -413,8 +423,12 @@ def test_attached_refresh_binds_gateway_to_verified_native_authority(
     client = Mock(spec=GatewayClient)
     client.get_native_home.return_value = expected
     client.refresh_native.return_value = _result("automatic")
-    monkeypatch.setattr(helpers, "gateway_paths_from_manifest_path", lambda _: Mock())
-    monkeypatch.setattr(helpers, "_live_gateway_client_for_controller", lambda _: client)
+    monkeypatch.setattr(
+        helpers, "_read_running_agent_manifest", lambda _: SimpleNamespace(gateway_mode="managed")
+    )
+    monkeypatch.setattr(
+        helpers, "_live_gateway_client_for_controller", lambda _, **_options: client
+    )
     monkeypatch.setattr(helpers, "inspect_native_home", lambda _: expected)
     assert helpers.refresh_managed_agent(target).outcome == "automatic"
     client.bind_native_home.assert_called_once_with(expected)

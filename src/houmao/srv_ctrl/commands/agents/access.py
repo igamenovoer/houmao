@@ -16,7 +16,12 @@ import click
 from pydantic import TypeAdapter
 
 from houmao.ag_ui.authorization import supports_ag_ui_permission
-from houmao.agents.realm_controller.errors import GatewayHttpError, SessionManifestError
+from houmao.agents.realm_controller.errors import (
+    GATEWAY_AVAILABILITY_GUIDANCE,
+    GatewayHttpError,
+    SessionManifestError,
+    gateway_availability_code,
+)
 from houmao.agents.realm_controller.gateway_access_runtime import (
     GatewayRuntimeAccess,
     gateway_access_for_manifest,
@@ -100,6 +105,8 @@ from houmao.passive_server.models import PassiveProofEndpoint
 from houmao.srv_ctrl.commands.common import (
     ManagedAgentScopeContext,
     get_managed_agent_scope_context,
+    set_managed_agent_scope_context,
+    resolve_managed_agent_selector,
 )
 from houmao.srv_ctrl.commands.managed_agents import resolve_owner_gateway_access
 from houmao.srv_ctrl.commands.output import emit
@@ -135,6 +142,13 @@ def _access_errors() -> Iterator[None]:
     except GatewayAccessError as error:
         raise click.ClickException(f"{error.detail} ({error.code})") from None
     except (GatewayHttpError, CaoApiError) as error:
+        code = (
+            gateway_availability_code(error.status_code, {"code": error.error_code})
+            if isinstance(error, GatewayHttpError)
+            else gateway_availability_code(error.status_code, error.payload)
+        )
+        if code is not None:
+            raise click.ClickException(f"{code}: {GATEWAY_AVAILABILITY_GUIDANCE[code]}") from None
         if error.status_code is not None:
             raise click.ClickException(
                 f"Gateway refused the operation (HTTP {error.status_code})."
@@ -877,12 +891,18 @@ def _verified_endpoint(
     scope = _selected()
     if url is None:
         if any(value is not None for value in (context_id, generation, presence, ca_bundle)):
-            raise click.UsageError("Explicit gateway coordinates require --url.")
+            raise click.UsageError("Explicit gateway coordinates require --gateway-base-url.")
         endpoint, _ = _local_verified_endpoint(_owner_access())
         return endpoint
+    try:
+        url = validate_gateway_base_url(url)
+    except ValueError:
+        raise click.ClickException(
+            "invalid_gateway_url: Use --gateway-base-url https://HOST/PREFIX and select --instance NAME separately."
+        ) from None
     if not (scope.agent_id and context_id and generation and presence):
         raise click.UsageError(
-            "With --url, select --agent-id, --context-id, --generation, and --presence."
+            "With --gateway-base-url, select --agent-id, --context-id, --generation, and --presence."
         )
     expected = GatewayTarget(
         owner=GatewayOwner(agent_id=scope.agent_id, context_id=context_id),
@@ -895,16 +915,27 @@ def _verified_endpoint(
 def _local_verified_endpoint(access: GatewayRuntimeAccess) -> tuple[_VerifiedEndpoint, int]:
     """Match a local listener to the already-verified owner manifest."""
 
+    if access.gateway_mode == "bare":
+        raise click.ClickException(
+            "gateway_required: Launch without --no-gateway to receive gateway operations."
+        )
     paths = gateway_paths_from_manifest_path(access.manifest_path)
-    if paths is None:
-        raise click.ClickException("No gateway is attached to the selected target.")
+    if paths is None or not paths.current_instance_path.is_file():
+        raise click.ClickException("gateway_dead: Inspect saved artifacts or relaunch the agent.")
     instance = load_gateway_current_instance(paths.current_instance_path)
     retained = instance.endpoint_descriptor
     if retained is None or retained.target != access.target:
         raise click.ClickException(_ENDPOINT_REFUSED)
     base_url = owner_gateway_base_url(instance.port)
     access.require_current()
-    descriptor = _probe_endpoint(base_url, None, access.target, retained.presence_id)
+    try:
+        descriptor = _probe_endpoint(base_url, None, access.target, retained.presence_id)
+    except GatewayHttpError as exc:
+        if exc.status_code is None:
+            raise click.ClickException(
+                "gateway_dead: Inspect saved artifacts or relaunch the agent."
+            ) from None
+        raise
     return _VerifiedEndpoint(base_url, None, descriptor), instance.port
 
 
@@ -912,7 +943,11 @@ def _endpoint_options(command: Callable[..., None]) -> Callable[..., None]:
     """Expose explicit remote coordinates and independent certificate trust."""
 
     options = (
-        click.option("--url", help="Trusted gateway base URL. Omit for the verified local target."),
+        click.option(
+            "--gateway-base-url",
+            "url",
+            help="Verified gateway base URL with its optional reverse proxy prefix.",
+        ),
         click.option("--context-id", help="Expected remote execution context ID."),
         click.option("--generation", help="Expected remote runtime incarnation."),
         click.option("--presence", help="Expected remote listener presence ID."),
@@ -1022,7 +1057,7 @@ def set_default_group(
     """Set one of the five built-in groups through a single chosen path."""
 
     if sum((url is not None, retained, passive_url is not None)) > 1:
-        raise click.UsageError("Choose one of --url, --passive-url, or --retained.")
+        raise click.UsageError("Choose one of --gateway-base-url, --passive-url, or --retained.")
     payload = DefaultPermissionGroupRequest(group=group)
     with _access_errors():
         if retained:
@@ -1103,7 +1138,7 @@ def set_default_fallback(
     """Set fallback for PRINCIPAL without changing independent unsigned admission."""
 
     if sum((url is not None, retained, passive_url is not None)) > 1:
-        raise click.UsageError("Choose one of --url, --passive-url, or --retained.")
+        raise click.UsageError("Choose one of --gateway-base-url, --passive-url, or --retained.")
     enabled = setting == "enabled"
     with _access_errors():
         principal = _IDENTIFIER.validate_python(principal)
@@ -1359,7 +1394,9 @@ def remove_admin(
         emit({"key_id": key_id, "admin_mode": mode, "removed": True})
 
 
-@single_access_group.command(name="request")
+@click.command(name="call")
+@click.option("--agent-id", help="Authoritative target agent ID.")
+@click.option("--agent-name", help="Locally registered target agent name.")
 @_endpoint_options
 @click.argument("method", type=click.Choice(("GET", "POST", "PUT", "PATCH", "DELETE")))
 @click.argument("path")
@@ -1368,6 +1405,8 @@ def remove_admin(
     "--source-agent-id", help="Choose a verified local source agent, including a stopped source."
 )
 def signed_peer_request(
+    agent_id: str | None,
+    agent_name: str | None,
     url: str | None,
     context_id: str | None,
     generation: str | None,
@@ -1380,6 +1419,13 @@ def signed_peer_request(
 ) -> None:
     """Call a supported gateway JSON operation using the source's enrolled peer key."""
 
+    agent_id, agent_name = resolve_managed_agent_selector(agent_id=agent_id, agent_name=agent_name)
+    set_managed_agent_scope_context(
+        ctx=click.get_current_context(),
+        scope_context=ManagedAgentScopeContext(
+            scope="single", agent_id=agent_id, agent_name=agent_name
+        ),
+    )
     try:
         payload = json.load(body) if body is not None else None
     except (OSError, ValueError):

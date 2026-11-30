@@ -41,6 +41,9 @@ class ProjectLaunchRequest(BaseModel):
     gateway_port: int | None = Field(default=None, ge=1, le=65535)
     gateway_background: bool = False
     gateway_admin_seed_path: Path | None = None
+    gateway_access_config: Path | None = None
+    plugins_config: Path | None = None
+    plugin_config_overrides: tuple[str, ...] = ()
     gateway_tui_watch_poll_interval_seconds: float | None = Field(default=None, gt=0)
     gateway_tui_stability_threshold_seconds: float | None = Field(default=None, gt=0)
     gateway_tui_completion_stability_seconds: float | None = Field(default=None, gt=0)
@@ -59,7 +62,9 @@ class ProjectLaunchRequest(BaseModel):
     force_mode: ManagedLaunchForceMode | None = None
     tool_params: str | None = None
 
-    @field_validator("env_set", "runtime_set", "managed_header_section", mode="before")
+    @field_validator(
+        "env_set", "runtime_set", "managed_header_section", "plugin_config_overrides", mode="before"
+    )
     @classmethod
     def _repeatable_option(cls, value: object) -> object:
         """Accept JSON arrays and the empty repeatable option accepted by v1."""
@@ -76,7 +81,13 @@ class ProjectLaunchRequest(BaseModel):
         return False if value is None else value
 
     @field_validator(
-        "workdir", "mail_root", "mail_account_dir", "gateway_admin_seed_path", mode="before"
+        "workdir",
+        "mail_root",
+        "mail_account_dir",
+        "gateway_admin_seed_path",
+        "gateway_access_config",
+        "plugins_config",
+        mode="before",
     )
     @classmethod
     def _path(cls, value: object) -> object:
@@ -114,6 +125,13 @@ class ProjectLaunchRequest(BaseModel):
             raise ValueError("`--no-gateway` and `--gateway-port` cannot be combined.")
         if self.no_gateway and self.gateway_background:
             raise ValueError("`--no-gateway` and `--gateway-background` cannot be combined.")
+        if self.no_gateway and (
+            self.plugins_config
+            or self.plugin_config_overrides
+            or self.gateway_access_config
+            or self.gateway_admin_seed_path
+        ):
+            raise ValueError("--no-gateway conflicts with gateway access and plugin configuration.")
         if self.no_gateway and self.gateway_tracking_overrides().has_values():
             raise ValueError("`--no-gateway` cannot be combined with gateway TUI timing overrides.")
         if self.mail_transport == "email":

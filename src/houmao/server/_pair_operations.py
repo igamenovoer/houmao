@@ -9,6 +9,11 @@ from urllib import parse
 from pydantic import BaseModel
 
 from houmao.agents.realm_controller.gateway_models import (
+    GatewayAcceptedRequestV1,
+    GatewayPromptControlRequestV1,
+    GatewayInterruptControlRequestV1,
+)
+from houmao.agents.realm_controller.gateway_models import (
     GatewayMemoryActionResponseV1,
     GatewayMemoryMemoResponseV1,
     GatewayMemoryMemoWriteRequestV1,
@@ -49,6 +54,30 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 class ManagedPairOperations(ABC):
     """Map shared managed operations onto each client's own request transport."""
+
+    def queue_managed_agent_gateway_prompt(
+        self, agent_ref: str, request_model: GatewayPromptControlRequestV1
+    ) -> GatewayAcceptedRequestV1:
+        """Submit typed queued control to the selected live gateway."""
+
+        return self._request_root_model(
+            "POST",
+            f"/houmao/agents/{parse.quote(agent_ref, safe='')}/gateway/control/prompt",
+            GatewayAcceptedRequestV1,
+            json_body=request_model.model_dump(mode="json"),
+        )
+
+    def interrupt_managed_agent_gateway(
+        self, agent_ref: str, request_model: GatewayInterruptControlRequestV1
+    ) -> GatewayAcceptedRequestV1:
+        """Forward a typed interrupt to the selected live gateway."""
+
+        return self._request_root_model(
+            "POST",
+            f"/houmao/agents/{parse.quote(agent_ref, safe='')}/gateway/control/interrupt",
+            GatewayAcceptedRequestV1,
+            json_body=request_model.model_dump(mode="json"),
+        )
 
     @abstractmethod
     def _request_root_json(
@@ -401,12 +430,12 @@ class ManagedPairOperations(ABC):
         *,
         channel: MailChannel,
     ) -> HoumaoManagedAgentMailMessageResponse:
-        """Call `POST /houmao/agents/{agent_ref}/mail/{channel}/peek`."""
+        """Call `POST /houmao/agents/{agent_ref}/email/{channel}/peek`."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/peek",
+            f"/houmao/agents/{escaped}/email/{channel}/peek",
             HoumaoManagedAgentMailMessageResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -418,12 +447,12 @@ class ManagedPairOperations(ABC):
         *,
         channel: MailChannel,
     ) -> HoumaoManagedAgentMailMessageResponse:
-        """Call `POST /houmao/agents/{agent_ref}/mail/{channel}/read`."""
+        """Call `POST /houmao/agents/{agent_ref}/email/{channel}/read`."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/read",
+            f"/houmao/agents/{escaped}/email/{channel}/read",
             HoumaoManagedAgentMailMessageResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -435,12 +464,12 @@ class ManagedPairOperations(ABC):
         *,
         channel: MailChannel,
     ) -> HoumaoManagedAgentMailLifecycleResponse:
-        """Call `POST /houmao/agents/{agent_ref}/mail/{channel}/mark`."""
+        """Call `POST /houmao/agents/{agent_ref}/email/{channel}/mark`."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/mark",
+            f"/houmao/agents/{escaped}/email/{channel}/mark",
             HoumaoManagedAgentMailLifecycleResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -452,12 +481,12 @@ class ManagedPairOperations(ABC):
         *,
         channel: MailChannel,
     ) -> HoumaoManagedAgentMailLifecycleResponse:
-        """Call `POST /houmao/agents/{agent_ref}/mail/{channel}/move`."""
+        """Call `POST /houmao/agents/{agent_ref}/email/{channel}/move`."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/move",
+            f"/houmao/agents/{escaped}/email/{channel}/move",
             HoumaoManagedAgentMailLifecycleResponse,
             json_body=request_model.model_dump(mode="json"),
         )
@@ -469,12 +498,12 @@ class ManagedPairOperations(ABC):
         *,
         channel: MailChannel,
     ) -> HoumaoManagedAgentMailLifecycleResponse:
-        """Call `POST /houmao/agents/{agent_ref}/mail/{channel}/archive`."""
+        """Call `POST /houmao/agents/{agent_ref}/email/{channel}/archive`."""
 
         escaped = parse.quote(agent_ref, safe="")
         return self._request_root_model(
             "POST",
-            f"/houmao/agents/{escaped}/mail/{channel}/archive",
+            f"/houmao/agents/{escaped}/email/{channel}/archive",
             HoumaoManagedAgentMailLifecycleResponse,
             json_body=request_model.model_dump(mode="json"),
         )

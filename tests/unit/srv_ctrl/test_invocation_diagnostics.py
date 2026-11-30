@@ -15,8 +15,8 @@ from houmao.srv_ctrl.commands.agents import access, core, turn
 from houmao.srv_ctrl.commands.main import main
 from houmao.srv_ctrl.commands.output import PRINT_STYLE_ENV_VAR
 
-_REQUEST_PATH = ["agents", "single", "access", "request"]
-_SELECTED_REQUEST = ["agents", "single", "--agent-id", "private-target", "access", "request"]
+_REQUEST_PATH = ["internals", "gateway", "call"]
+_SELECTED_REQUEST = [*_REQUEST_PATH, "--agent-id", "private-target"]
 _MANUAL_PATH = ["manual", "start", "first-agent"]
 
 
@@ -32,12 +32,11 @@ def test_nested_help_works_from_an_empty_directory(tmp_path: Path) -> None:
     )
     assert help_result.returncode == 0, help_result.stderr
     assert not help_result.stderr
-    assert "houmao-mgr agents single access request" in help_result.stdout
+    assert "houmao-mgr internals gateway call" in help_result.stdout
     assert "{GET|POST|PUT|PATCH|DELETE}" in help_result.stdout
     assert "PATH" in help_result.stdout
     assert "--source-agent-id" in help_result.stdout
-    assert "Options for houmao-mgr agents single" in help_result.stdout
-    assert "Choose one of --agent-id or --agent-name." in " ".join(help_result.stdout.split())
+    assert "--agent-id" in help_result.stdout and "--agent-name" in help_result.stdout
     assert not list(tmp_path.iterdir())
 
     execution = subprocess.run(
@@ -178,11 +177,11 @@ def test_print_flag_spelling_as_option_or_positional_data(
     """The same token can be an option value or a literal after the terminator."""
 
     monkeypatch.delenv(PRINT_STYLE_ENV_VAR, raising=False)
-    monkeypatch.setattr(core, "resolve_current_session_managed_agent_target", object)
+    monkeypatch.setattr(core, "resolve_managed_agent_target", lambda **_: object())
     monkeypatch.setattr(
         core, "prompt_managed_agent", lambda target, **kwargs: {"text": kwargs["prompt"]}
     )
-    assert main(["agents", "self", "prompt", "--prompt", "--print-json"]) == 0
+    assert main(["agents", "self", "control", "prompt", "--text", "--print-json"]) == 0
     result = capsys.readouterr()
     assert result.out.split() == ["text", "--print-json"]
     assert not result.err
@@ -249,14 +248,11 @@ def test_print_flag_spelling_as_option_or_positional_data(
         ),
         (
             [
-                "agents",
-                "single",
+                *_REQUEST_PATH,
                 "--agent-id",
                 "private-id",
                 "--agent-name",
                 "private-name",
-                "access",
-                "request",
                 "GET",
                 "/private-path",
             ],

@@ -95,10 +95,13 @@ def collect_actor_mail_check(
     env = build_demo_environment(paths=paths)
     command = [
         "agents",
-        "mail",
-        "list",
+        "single",
         "--agent-name",
         state.agent_name,
+        "email",
+        "list",
+        "--channel",
+        "offline",
         "--limit",
         str(limit),
     ]

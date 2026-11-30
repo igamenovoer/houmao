@@ -552,7 +552,6 @@ def get_specialist(
         manager_cli_command(
             [
                 "project",
-                "easy",
                 "specialist",
                 "get",
                 "--name",
@@ -631,6 +630,7 @@ def launch_instance(
     session_name: str,
     mail_root: Path,
     timeout_seconds: float,
+    gateway_foreground: bool = False,
 ) -> dict[str, Any]:
     """Launch one TUI managed-agent instance from the selected specialist."""
 
@@ -638,13 +638,15 @@ def launch_instance(
         manager_cli_command(
             [
                 "project",
-                "easy",
-                "instance",
+                "agents",
                 "launch",
                 "--specialist",
                 specialist_name,
                 "--name",
                 instance_name,
+                "--agent-id",
+                instance_name,
+                *([] if gateway_foreground else ["--gateway-background"]),
                 "--session-name",
                 session_name,
                 "--mail-transport",
@@ -715,14 +717,13 @@ def get_instance(
     instance_name: str,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    """Inspect one running managed-agent instance through `project easy`."""
+    """Inspect one running managed-agent instance through `project agents`."""
 
     payload = run_json_command(
         manager_cli_command(
             [
                 "project",
-                "easy",
-                "instance",
+                "agents",
                 "get",
                 "--name",
                 instance_name,
@@ -773,7 +774,7 @@ def query_agent_state(
     """Query one managed-agent summary view and persist the result."""
 
     payload = run_json_command(
-        manager_cli_command(["agents", "state", "--agent-name", agent_name]),
+        manager_cli_command(["agents", "single", "--agent-name", agent_name, "state"]),
         cwd=paths.project_dir,
         stdout_path=paths.logs_dir / "agent-state.stdout",
         stderr_path=paths.logs_dir / "agent-state.stderr",
@@ -789,7 +790,6 @@ def register_live_mailbox_binding(
     paths: DemoPaths,
     env: Mapping[str, str],
     agent_name: str,
-    mailbox_principal_id: str,
     mailbox_address: str,
     mailbox_root: Path,
     timeout_seconds: float,
@@ -800,18 +800,16 @@ def register_live_mailbox_binding(
         manager_cli_command(
             [
                 "agents",
-                "mailbox",
-                "register",
+                "single",
                 "--agent-name",
                 agent_name,
+                "mailbox",
+                "offline",
+                "join",
                 "--mailbox-root",
                 str(mailbox_root),
-                "--principal-id",
-                mailbox_principal_id,
                 "--address",
                 mailbox_address,
-                "--mode",
-                "force",
             ]
         ),
         cwd=paths.project_dir,
@@ -824,31 +822,6 @@ def register_live_mailbox_binding(
     return payload
 
 
-def attach_gateway(
-    *,
-    paths: DemoPaths,
-    env: Mapping[str, str],
-    agent_name: str,
-    timeout_seconds: float,
-    foreground: bool = False,
-) -> dict[str, Any]:
-    """Attach the live gateway for the selected managed agent."""
-
-    command = ["agents", "gateway", "attach", "--agent-name", agent_name]
-    if foreground:
-        command.append("--foreground")
-    payload = run_json_command(
-        manager_cli_command(command),
-        cwd=paths.project_dir,
-        stdout_path=paths.logs_dir / "gateway-attach.stdout",
-        stderr_path=paths.logs_dir / "gateway-attach.stderr",
-        env=env,
-        timeout_seconds=timeout_seconds,
-    )
-    write_json(paths.gateway_attach_path, payload)
-    return payload
-
-
 def gateway_status(
     *,
     paths: DemoPaths,
@@ -858,14 +831,16 @@ def gateway_status(
 ) -> dict[str, Any]:
     """Query the live gateway status for one managed agent."""
 
-    return run_json_command(
-        manager_cli_command(["agents", "gateway", "status", "--agent-name", agent_name]),
+    status = run_json_command(
+        manager_cli_command(["agents", "single", "--agent-name", agent_name, "gateway", "status"]),
         cwd=paths.project_dir,
         stdout_path=paths.logs_dir / "gateway-status.stdout",
         stderr_path=paths.logs_dir / "gateway-status.stderr",
         env=env,
         timeout_seconds=timeout_seconds,
     )
+    write_json(paths.gateway_status_path, status)
+    return status
 
 
 def enable_notifier(
@@ -882,11 +857,14 @@ def enable_notifier(
         manager_cli_command(
             [
                 "agents",
+                "single",
+                "--agent-name",
+                agent_name,
                 "gateway",
                 "mail-notifier",
                 "enable",
-                "--agent-name",
-                agent_name,
+                "--channel",
+                "offline",
                 "--interval-seconds",
                 str(interval_seconds),
             ]
@@ -910,7 +888,7 @@ def enable_notifier_with_retry(
     timeout_seconds: float,
     attempts: int = 3,
 ) -> dict[str, Any]:
-    """Enable notifier polling with one bounded retry window after attach."""
+    """Enable notifier polling with one bounded retry window after launch."""
 
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
@@ -949,7 +927,17 @@ def notifier_status(
 
     return run_json_command(
         manager_cli_command(
-            ["agents", "gateway", "mail-notifier", "status", "--agent-name", agent_name]
+            [
+                "agents",
+                "single",
+                "--agent-name",
+                agent_name,
+                "gateway",
+                "mail-notifier",
+                "status",
+                "--channel",
+                "offline",
+            ]
         ),
         cwd=paths.project_dir,
         stdout_path=paths.logs_dir / "notifier-status.stdout",
@@ -970,7 +958,17 @@ def disable_notifier(
 
     return run_json_command(
         manager_cli_command(
-            ["agents", "gateway", "mail-notifier", "disable", "--agent-name", agent_name]
+            [
+                "agents",
+                "single",
+                "--agent-name",
+                agent_name,
+                "gateway",
+                "mail-notifier",
+                "disable",
+                "--channel",
+                "offline",
+            ]
         ),
         cwd=paths.project_dir,
         stdout_path=paths.logs_dir / "notifier-disable.stdout",
@@ -1013,9 +1011,7 @@ def capture_gateway_console(
         raise DemoRuntimeError("gateway status did not include a tmux session name")
     window_index = status_payload.get("gateway_tmux_window_index")
     if window_index is None:
-        raise DemoRuntimeError(
-            "gateway is not attached in a watchable auxiliary tmux window for this demo"
-        )
+        raise DemoRuntimeError("gateway has no live auxiliary tmux window for this demo")
     try:
         pane = resolve_tmux_pane(session_name=session_name, window_index=str(window_index))
         full_text = capture_tmux_pane(target=pane.pane_id)
@@ -1038,10 +1034,10 @@ def stop_instance(
     instance_name: str,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    """Stop one managed-agent instance through `project easy`."""
+    """Stop one managed-agent instance through `project agents`."""
 
     return run_json_command(
-        manager_cli_command(["project", "easy", "instance", "stop", "--name", instance_name]),
+        manager_cli_command(["project", "agents", "stop", "--name", instance_name]),
         cwd=paths.project_dir,
         stdout_path=paths.logs_dir / "instance-stop.stdout",
         stderr_path=paths.logs_dir / "instance-stop.stderr",

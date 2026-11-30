@@ -11,6 +11,6 @@ houmao-mgr --print-json project --project-dir "$repo" agents launch \
   --specialist "$specialist" --name "$name" --workdir "$workdir"
 ```
 
-Save the returned ID as `agent_id` and inspect it with `houmao-mgr --print-json agents single --agent-id "$agent_id" state`. If launch reports a gateway attachment error alongside an ID, inspect the existing worker before retrying. Use the verified ID to dispatch work when requested.
+Save the returned ID as `agent_id` and inspect it with `houmao-mgr --print-json agents single --agent-id "$agent_id" state`. A failed gateway startup rolls back the launch. Inspect the reported startup error before launching again. Use the verified ID to dispatch work when requested.
 
 For syntax, run `houmao-mgr project agents launch --help`. [Quickstart](https://igamenovoer.github.io/houmao/getting-started/quickstart/)

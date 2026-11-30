@@ -8,7 +8,7 @@ Install the example in the same Python environment that runs `houmao-mgr` and th
 
 ```bash
 pixi run python -m pip install --no-deps ./examples/gateway-plugin
-pixi run houmao-mgr agents single --agent-id AGENT_ID gateway attach --plugins-config examples/gateway-plugin/config.example.yaml
+pixi run houmao-mgr project agents launch --profile "$profile" --plugins-config examples/gateway-plugin/config.example.yaml
 ```
 
 When `houmao-mgr` belongs to another environment, install the example with that environment's Python. Installing it in the provider CLI's home or in a separate shell environment does not make it available to the gateway child.

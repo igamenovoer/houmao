@@ -30,7 +30,7 @@ For independently signed JSON calls, use `houmao-shared-routines->houmao-agent-a
 
 | Surface | Direct Live Gateway (`/v1/...`) | Pair-Managed (`/houmao/agents/{agent_ref}/gateway/...`) |
 | --- | --- | --- |
-| Lifecycle & queue | `POST /v1/requests`, `POST /v1/control/prompt`, `POST /v1/control/send-keys` | `POST .../attach`, `POST .../detach`, `POST .../requests`, `POST .../control/{prompt,send-keys}` |
+| Work and direct control | `POST /v1/work-requests`, `POST /v1/control/prompt`, `POST /v1/control/interrupt` | `POST .../work-requests`, `POST .../control/{prompt,interrupt}` |
 | `tui` mode | `GET /v1/control/tui/{state,history}`, `POST /v1/control/tui/note-prompt` | `GET .../tui/{state,history}`, `POST .../tui/note-prompt` |
 | `headless` mode | `GET /v1/control/headless/state`, `POST /v1/control/headless/next-prompt-session` | `GET .../control/headless/state`, `POST .../control/headless/next-prompt-session` |
 | `service` mode | `GET /v1/control/service/state`, `GET /v1/control/service/requests/{request_id}` | `GET .../control/service/state`, `GET .../control/service/requests/{request_id}` |
@@ -39,6 +39,6 @@ For independently signed JSON calls, use `houmao-shared-routines->houmao-agent-a
 
 ## Shared Mailbox Facade and Gateway Plugins (`houmao-cccc`)
 
-- **Shared mailbox (`/v1/mail/*`, `schema_version: 3`)**: `GET /v1/mail/status` and `POST /v1/mail/{channel}/{list,peek,read,send,post,reply,mark,move,archive}` with pinned `expected_binding_id` (`offline` vs `online` isolated; details in `houmao-shared-routines->houmao-agent-email-comms`). Use `supported_operations` for the current binding. On protected bindings, ordinary gateway `move`, `archive`, and archived-state `mark` are unavailable. The separately authorized mailbox owner handles placement through the backend.
+- **Shared mailbox (`/v1/email/*`, `schema_version: 3`)**: `GET /v1/email/status` and `GET /v1/email/{channel}/messages` and `POST /v1/email/{channel}/{peek,read,send,post,reply,mark,move,archive}` with pinned `expected_binding_id` (`offline` vs `online` isolated; details in `houmao-shared-routines->houmao-agent-email-comms`). Use `supported_operations` for the current binding. On protected bindings, ordinary gateway `move`, `archive`, and archived-state `mark` are unavailable. The separately authorized mailbox owner handles placement through the backend.
 - **Protected rule relay**: `POST /v1/mail/{channel}/policy/apply` requires gateway administration and an independently owner-signed rule update. Send `expected_binding_id` and `signed_update`. The signature covers the operation, backend, binding, expected revision, operation ID, and exact normalized sender rules. Check the applied revision independently with the trusted backend. Treat refused, unsupported, and uncertain results as separate outcomes.
-- **Gateway plugins (`/v1/plugins/{instance}/*`)**: attached plugins (configured via `--plugins-config` and `--plugin-config-override INSTANCE=JSON`) mount under `/v1/plugins/{instance}/*`. For `houmao-cccc` (default instance `cccc`), routes expose binding/capabilities/members/connection plus `delivery`, `chat`, and `mail` operations driven through the `houmao-cccc` CLI.
+- Installed services expose `/v1/plugins/{instance}/*`. Use `agents self capabilities` to find an authorized instance. Ordinary CCCC chat runs under `/chat` and deferred Mail under `/mail`.

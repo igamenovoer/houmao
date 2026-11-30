@@ -89,15 +89,15 @@ Agent routes use `{agent_ref}` for either an exact agent id or an unambiguous ag
 
 ## Selected-Agent Access
 
-The passive server resolves the selected agent's retained owner policy before handling a protected operation. A valid empty admin roster allows anonymous private and admin calls. Registering the first key requires proof on both route classes. Removing the final key restores anonymous access. The policy applies to managed headless agents with no discovery entry and to known agents after gateway detach. An unavailable owner policy returns `503`. Discovery shows whether a gateway is available and can lag behind policy changes.
+The passive server resolves the retained owner policy before a protected operation. An unavailable policy returns HTTP 503. Discovery can lag a change in listener availability.
 
-Discovery and proof endpoint metadata are public. Each protected operation uses the selected target's retained policy. A valid empty administrator roster admits unsigned requests for every supported client action. A keyed roster requires signed proof and permission for the exact action. Direct state, turns, stop, and other retained operations keep their protection when the gateway is detached.
+Discovery and proof endpoint metadata are public. The server admits each protected operation against the selected target’s current policy, including reads of saved turn artifacts.
 
 For signed requests, get the canonical target and passive listener from `GET /houmao/agents/{agent_ref}/auth/endpoint`. Send `POST` to its `challenge_path` with `purpose` set to `caller`, the caller's public key fingerprint in `key_id`, and a `request` with the intended method, escaped path, raw query, and SHA-256 of the exact body bytes. Check the returned issuer, target, generation, listener, purpose, key and request before signing. Send the challenge ID in `Houmao-Challenge` and the signature in `Houmao-Signature`. [Gateway Access and Remote Deployment](../gateway/operations/access.md)
 
 Python callers can pass a `GatewayClientBinding` to `PassiveServerClient` for this exchange. Bind it to the passive server's base URL and the expected agent and execution context. A bound client signs selected protected requests and leaves discovery calls unsigned.
 
-A proxy sends a one-use owner-local relay for the exact downstream operation and live gateway listener. The gateway rechecks the admitted signed or anonymous caller. The passive server also rechecks current policy before direct access or handoff. First enrollment retires earlier anonymous admissions, including if the roster later reopens. HTTP 401 supplies the passive challenge location, HTTP 403 indicates insufficient authority, and HTTP 503 indicates unavailable policy. After admission, gateway attach and detach return HTTP 501 with the scoped manager command. Operations that require an attached gateway return HTTP 502 when it is unavailable.
+The gateway verifies the one-use relay for the exact signed operation and listener. HTTP 401 supplies the passive challenge, HTTP 403 indicates insufficient authority, and HTTP 502 indicates the live gateway is unavailable. Retired submissions and lifecycle routes return HTTP 410 before target resolution.
 
 For a server-managed gateway, passive launch provisions owner service authority for the current target's backing inspection, prompt handoff, and interrupt. This authority survives admin enrollment and is restricted to those backing operations on the selected managed controller. Keep the global passive listener on an owner-only interface or network, including its launch and shutdown routes. Publish the per-agent gateway through a verified HTTPS proxy for remote access. [Gateway deployment and trust](../gateway/operations/access.md)
 
@@ -157,11 +157,11 @@ A service response can report a live owner and an unavailable native connection 
 }
 ```
 
-If the source has not initialized, the route returns `503`. An observation with missing completion evidence reports an uncertain outcome. A known native Web session can still be observed after gateway detach through its verified owner.
+A source that has not initialized returns HTTP 503. An observation with missing completion evidence reports an uncertain outcome. Gateway loss limits managed observation to saved evidence.
 
 ### Gateway Proxy
 
-Gateway routes proxy to the agent-owned gateway when one is attached. Gateway attach and detach are intentionally same-host operations and are not performed remotely by passive-server.
+Gateway routes forward operations to the selected live listener. A new launch selects the permanent mode. Use host-side relaunch to recover a dead gateway.
 
 | Method | Path | Description |
 |---|---|---|
@@ -169,7 +169,8 @@ Gateway routes proxy to the agent-owned gateway when one is attached. Gateway at
 | `GET` | `/houmao/agents/{agent_ref}/gateway/native-home` | Authoritative native-home descriptor from the agent gateway. |
 | `GET` | `/houmao/agents/{agent_ref}/gateway/control/refresh` | Passive skill/MCP capabilities, freshness, native boundaries, and health. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/refresh` | One observe-first refresh through the agent-owned gateway. |
-| `POST` | `/houmao/agents/{agent_ref}/gateway/requests` | Create a gateway request. |
+| `POST` | `/houmao/agents/{agent_ref}/gateway/work-requests` | Submit quoted, attributed work. |
+| `POST` | `/houmao/agents/{agent_ref}/gateway/control/interrupt` | Submit an immediate or queued interrupt. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/prompt` | Submit a prompt through live-gateway control. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/send-keys` | Send raw gateway control input. |
 | `GET` | `/houmao/agents/{agent_ref}/gateway/control/headless/state` | Inspect live headless control posture through the gateway. |
@@ -177,8 +178,6 @@ Gateway routes proxy to the agent-owned gateway when one is attached. Gateway at
 | `GET` | `/houmao/agents/{agent_ref}/gateway/tui/state` | Gateway-owned TUI state. |
 | `GET` | `/houmao/agents/{agent_ref}/gateway/tui/history` | Gateway-owned TUI state history. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/tui/note-prompt` | Record explicit prompt provenance on the gateway tracker. |
-| `POST` | `/houmao/agents/{agent_ref}/gateway/attach` | Returns not implemented; run local `houmao-mgr agents single --agent-id <id> gateway attach` or `houmao-mgr agents self gateway attach` on the host that owns the agent. |
-| `POST` | `/houmao/agents/{agent_ref}/gateway/detach` | Returns not implemented; run local gateway detach on the host that owns the agent. |
 
 Native-home and refresh projections use the shared [native refresh contracts](../gateway/operations/native-refresh.md). GET preserves normal pending/unknown observations as HTTP 200. POST preserves typed no-op, automatic, confirmed, busy, restart-required, unsupported, partial, and uncertain outcomes, including already-applied effects and native-only diagnostics. It accepts only `schema_version` and an optional finite positive `timeout_seconds` up to 120 seconds (default 30). A missing or unreachable gateway returns HTTP 502. The passive server makes no local freshness decision, reads no native home material, and performs no automatic attachment, relaunch, replacement process, or retry.
 
@@ -214,27 +213,25 @@ Native-home and refresh projections use the shared [native refresh contracts](..
 
 ### Mail Proxy
 
-Mail lifecycle routes preserve the explicit channel and `expected_binding_id` while proxying through the agent gateway. Summary status reports both configured slots and canonical identity. An upstream binding or scope conflict ends the request with a safe `502` response. Remote offline membership and storage access use the separate registry-only service.
+The email proxy preserves the channel and binding. The list query signs `expected_binding_id`, filters, and the cursor. A binding or scope conflict returns HTTP 409. Use the separate registry service for remote offline membership.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/houmao/agents/{agent_ref}/mail/status` | Mailbox status. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/list` | List mailbox messages. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/peek` | Peek at one message. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/read` | Read one message. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/send` | Send a message. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/post` | Post an operator-origin message. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/reply` | Reply to a message. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/mark` | Mark messages. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/move` | Move messages. |
-| `POST` | `/houmao/agents/{agent_ref}/mail/{channel}/archive` | Archive messages. |
+| `GET` | `/houmao/agents/{agent_ref}/email/status` | Mailbox status. |
+| `GET` | `/houmao/agents/{agent_ref}/email/{channel}/messages` | List mailbox messages. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/peek` | Peek at one message. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/read` | Read one message. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/send` | Send a message. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/post` | Post an operator-origin message. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/reply` | Reply to a message. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/mark` | Mark messages. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/move` | Move messages. |
+| `POST` | `/houmao/agents/{agent_ref}/email/{channel}/archive` | Archive messages. |
 
 ### Managed-Agent Requests
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/houmao/agents/{agent_ref}/requests` | Submit a passive-server managed-agent prompt request. |
-| `POST` | `/houmao/agents/{agent_ref}/interrupt` | Interrupt a target agent. |
 | `POST` | `/houmao/agents/{agent_ref}/stop` | Stop a target agent when the resolved authority supports it. |
 
 ### Passive-Server-Owned Headless Agents
@@ -243,7 +240,6 @@ Mail lifecycle routes preserve the explicit channel and `expected_binding_id` wh
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/houmao/agents/headless/launches` | Launch a passive-server-owned headless agent. |
-| `POST` | `/houmao/agents/{agent_ref}/turns` | Submit a headless turn. |
 | `GET` | `/houmao/agents/{agent_ref}/turns/{turn_id}` | Inspect turn status. |
 | `GET` | `/houmao/agents/{agent_ref}/turns/{turn_id}/events` | Read structured turn events. |
 | `GET` | `/houmao/agents/{agent_ref}/turns/{turn_id}/artifacts/{name}` | Read a turn artifact such as stdout or stderr. |
@@ -257,13 +253,13 @@ Common examples:
 ```bash
 houmao-mgr agents global list --port 9891
 houmao-mgr agents single --agent-name <name> state --port 9891
-houmao-mgr agents single --agent-name <name> prompt --port 9891 --prompt "Summarize your status."
+houmao-mgr agents single --agent-name <name> control prompt --port 9891 --text "Summarize your status."
 houmao-mgr agents single --agent-name <name> gateway status --port 9891
-houmao-mgr agents single --agent-name <name> mail list --channel offline --port 9891 --read-state unread
-houmao-mgr agents single --agent-name <name> turn submit --port 9891 --prompt "Run the next step."
+houmao-mgr agents single --agent-name <name> email list --channel offline --port 9891 --read-state unread
+houmao-mgr agents single --agent-name <name> control prompt --port 9891 --text "Run the next step."
 ```
 
-Use local `houmao-mgr agents single --agent-id <id> gateway attach|detach` or `houmao-mgr agents self gateway attach|detach` on the host that owns the tmux session; passive-server does not remotely spawn or tear down gateway processes.
+A managed target requires its live gateway. If it stops, inspect saved artifacts or run `houmao-mgr agents single --agent-id ID relaunch`. A bare target supports same-host immediate control and one-off email.
 
 ## Runtime Layout
 

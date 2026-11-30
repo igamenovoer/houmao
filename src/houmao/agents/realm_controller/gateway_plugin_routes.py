@@ -8,6 +8,10 @@ import re
 from typing import cast
 
 from fastapi import APIRouter
+from fastapi.routing import APIRoute
+from pydantic import BaseModel
+
+from houmao.gateway.plugins.commands import ManagedCommand
 from starlette.routing import BaseRoute, Route
 
 from houmao.gateway.plugins.routes import PLUGIN_ROUTE_ACTION_FIELD
@@ -47,6 +51,7 @@ class PluginRoutePermission:
 
     action: str
     resource: str
+    additional_actions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,12 +140,29 @@ def plugin_route_declarations(
             raise PluginRouteError(
                 "invalid_route_action", "Plugin route action must use its implementation namespace"
             )
+        metadata = getattr(route, "openapi_extra", None) or {}
+        additional = metadata.get("x-houmao-additional-actions", [])
+        if (
+            not isinstance(additional, list)
+            or any(
+                not isinstance(item, str)
+                or not item.startswith(f"plugin.{implementation}.")
+                or _ACTION.fullmatch(item) is None
+                for item in additional
+            )
+            or len(set([action, *additional])) != 1 + len(additional)
+        ):
+            raise PluginRouteError(
+                "invalid_route_action", "Invalid additional plugin route permission"
+            )
         declarations.append(
             PluginRouteDeclaration(
                 owner=instance_id,
                 path=prefix + route.path,
                 methods=frozenset(method.upper() for method in route.methods),
-                permission=PluginRoutePermission(action=action, resource=resource),
+                permission=PluginRoutePermission(
+                    action=action, resource=resource, additional_actions=tuple(additional)
+                ),
             )
         )
     return tuple(declarations)
@@ -269,3 +291,62 @@ def _default_lifespan(lifespan: object) -> bool:
         nested = values.get("nested_context")
         return _default_lifespan(cast(object, original)) and _default_lifespan(cast(object, nested))
     return False
+
+
+def validate_command_inputs(router: APIRouter, operation: ManagedCommand) -> None:
+    """Match every optional command parameter to the actual FastAPI handler contract."""
+
+    route = next(
+        (
+            r
+            for r in router.routes
+            if isinstance(r, APIRoute)
+            and r.path == operation.path
+            and operation.method in r.methods
+        ),
+        None,
+    )
+    if route is None:
+        raise PluginRouteError("command_route_mismatch", "Missing typed command handler")
+    depend = route.dependant
+    actual = {
+        "path": {field.alias for field in depend.path_params},
+        "query": {field.alias for field in depend.query_params},
+        "body": set(),
+    }
+    required_query = {
+        field.alias for field in depend.query_params if field.field_info.is_required()
+    }
+    mapped_query = {
+        p.wire_name or p.name for p in operation.parameters if p.location == "query" and p.required
+    }
+    if not required_query <= mapped_query:
+        raise PluginRouteError("command_input_mismatch", "Required query inputs are missing")
+    required_body: set[str] = set()
+    for field in depend.body_params:
+        model = field.field_info.annotation
+        if not isinstance(model, type) or not issubclass(model, BaseModel):
+            raise PluginRouteError(
+                "command_input_mismatch", "Use a typed body for managed operations"
+            )
+        actual["body"].update(model.model_fields)
+        required_body.update(k for k, v in model.model_fields.items() if v.is_required())
+    provided = {
+        p.wire_name or p.name for p in operation.parameters if p.location == "body" and p.required
+    }
+    for name, enabled in (
+        ("operation_id", operation.managed_operation_id),
+        ("expected_binding_id", operation.binding_precondition),
+        ("expected_cursor", operation.cursor_precondition),
+    ):
+        if enabled:
+            provided.add(name)
+    if (
+        not required_body <= provided
+        or not provided <= actual["body"]
+        or any(
+            p.location != "local" and (p.wire_name or p.name) not in actual[p.location]
+            for p in operation.parameters
+        )
+    ):
+        raise PluginRouteError("command_input_mismatch", "Managed inputs do not match the handler")

@@ -210,7 +210,7 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
     assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[3])
     source = Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src"
     monkeypatch.syspath_prepend(str(source))
-    package = importlib.import_module("houmao_cccc")
+    package = importlib.import_module("houmao_cccc.definition")
     monkeypatch.setattr(
         "houmao.agents.realm_controller.gateway_plugin_host.load_plugin_definition",
         lambda _name: LoadedPluginDefinition(
@@ -350,7 +350,7 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
                         },
                     )
                     assert attached.status_code == 200, "Normal Stalwart attachment failed"
-                    state = (await client.get("/v1/mail/status")).json()
+                    state = (await client.get("/v1/email/status")).json()
                     assert state["canonical_mail_identity"]["channel"] == "online"
                     assert state["offline"] and state["online"]
                     mail_state.append(state)
@@ -381,7 +381,7 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
                 # This is separate from the selected pre-request outage below.
                 proxy.m_drop_submission.set()
                 uncertain = await clients[0].post(
-                    "/v1/mail/online/send",
+                    "/v1/email/online/send",
                     json={
                         "expected_binding_id": mail_state[0]["online"]["binding_id"],
                         "to": [_account(False)[1]],
@@ -403,9 +403,9 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
 
                 proxy.set_outage(True)
                 for client, state in zip(clients, mail_state, strict=True):
-                    outage = await client.post(
-                        "/v1/mail/online/list",
-                        json={
+                    outage = await client.get(
+                        "/v1/email/online/messages",
+                        params={
                             "expected_binding_id": state["online"]["binding_id"],
                             "limit": 1,
                         },
@@ -424,12 +424,14 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
                     },
                 )
                 assert sent.status_code == 200
-                event = sent.json()["event"]
-                assert event["data"]["message_mode"] == "mail"
+                receipt = sent.json()
+                assert receipt["status"] == "stored"
                 peek = (await clients[1].get(prefix + "/mail/peek", params={"limit": 1})).json()
-                assert peek["messages"][0]["id"] == event["id"] and not peek["consumed"]
+                event = peek["messages"][0]
+                assert event["event_ref"] and not peek["consumed"]
+                assert event["data"]["message_mode"] == "mail"
                 read = await clients[1].post(
-                    prefix + "/mail/read",
+                    prefix + "/mail/consume",
                     json={
                         "expected_binding_id": bindings[1],
                         "operation_id": uuid.uuid4().hex,
@@ -452,10 +454,11 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
                         "text": "Deferred reply.",
                     },
                 )
-                assert (
-                    reply.status_code == 200
-                    and reply.json()["event"]["data"]["reply_to"] == event["id"]
-                )
+                assert reply.status_code == 200 and reply.json()["status"] == "stored"
+                replies = (await clients[0].get(prefix + "/mail/peek", params={"limit": 2})).json()[
+                    "messages"
+                ]
+                assert any(row["data"].get("reply_to") == event["id"] for row in replies)
                 assert proxy.requests == before_requests, "CCCC Mail contacted the email provider"
                 clock[0] += timedelta(seconds=61)
                 for runtime in runtimes:
@@ -483,7 +486,7 @@ def test_actual_deferred_mail_survives_selected_stalwart_outage_and_preserves_re
                             ):
                                 break
                             await asyncio.sleep(0.25)
-                    now = (await client.get("/v1/mail/status")).json()
+                    now = (await client.get("/v1/email/status")).json()
                     assert now["canonical_mail_identity"] == state["canonical_mail_identity"]
                     assert now["offline"]["binding_id"] == state["offline"]["binding_id"]
                     assert now["online"]["binding_id"] == state["online"]["binding_id"]

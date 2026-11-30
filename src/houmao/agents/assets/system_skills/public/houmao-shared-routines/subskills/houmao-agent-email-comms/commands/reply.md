@@ -12,14 +12,14 @@ If the request does not map cleanly to these steps, use the native planning tool
 Reply using the opaque message reference and the current channel and binding.
 
 ```bash
-houmao-mgr agents self mail reply --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
+houmao-mgr agents self email reply --channel "$MAIL_CHANNEL" --expected-binding-id "$BINDING_ID" \
   --message-ref "$MESSAGE_REF" --body-content "$BODY"
 ```
 
 Report the first receipt's status and top-level `message_ref`. The receipt's `parent_message_ref` identifies the message you replied to. Set `REPLY_REF` from the verified receipt's `message_ref` when you need the new reply's details.
 
 ```bash
-houmao-mgr --print-json agents self mail peek --channel "$MAIL_CHANNEL" \
+houmao-mgr --print-json agents self email peek --channel "$MAIL_CHANNEL" \
   --expected-binding-id "$BINDING_ID" --message-ref "$REPLY_REF"
 ```
 

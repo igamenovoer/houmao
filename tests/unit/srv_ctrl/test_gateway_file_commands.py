@@ -30,7 +30,7 @@ _BASE = "b" * 40
 _CANDIDATE = "c" * 40
 _SELECT = ["agents", "single", "--agent-id", "writer", "files"]
 _REMOTE = [
-    "--url",
+    "--gateway-base-url",
     _URL,
     "--context-id",
     _TARGET.owner.context_id,
@@ -188,6 +188,7 @@ def test_owner_local_open_mount_and_draft(
 
     manifest = tmp_path / "manifest.json"
     current = tmp_path / "current.json"
+    current.touch()
     capability = "s" * 43
     secret = tmp_path / "draft-capability"
     secret.touch(mode=0o600)
@@ -222,6 +223,7 @@ def test_owner_local_open_mount_and_draft(
         assert (agent_id, agent_name) == ("writer", None)
         return SimpleNamespace(
             manifest_path=manifest,
+            gateway_mode="managed",
             target=_TARGET,
             require_current=lambda: transport.events.append("owner"),
         )
@@ -423,11 +425,13 @@ def test_file_cli_refuses_unverified_or_unauthorized_connection(
     assert transport.events == ["verify", "mounts"]
     assert "binding" in transport.calls[0][2]
 
-    monkeypatch.setattr(access, "_owner_access", lambda: SimpleNamespace(manifest_path=key))
+    monkeypatch.setattr(
+        access, "_owner_access", lambda: SimpleNamespace(manifest_path=key, gateway_mode="managed")
+    )
     monkeypatch.setattr(access, "gateway_paths_from_manifest_path", lambda path: None)
     detached = _command("mounts")
     assert detached.exit_code == 1
-    assert "No gateway is attached" in detached.output
+    assert "gateway_dead" in detached.output
     assert transport.events[-1] == "mounts"
     assert len(transport.calls) == 1
 
