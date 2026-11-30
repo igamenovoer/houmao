@@ -96,6 +96,8 @@ gh release create v0.4.0 --verify-tag --generate-notes
 8. Confirm that the `docs` workflow run triggered by the same release completes successfully and that GitHub Pages reflects the release tag content.
 9. Confirm that the `Sync Houmao Skills` workflow publishes the same tag in `igamenovoer/houmao-skills`. For a stable release, confirm that its `main` branch now contains the released root-level skills; for a prerelease, confirm that `main` still points to the latest stable release.
 
+If the public docs still link to a branch after the release workflow succeeds, redeploy the published tag with `gh workflow run docs.yml --ref main -f release_tag=v3.2.1`. Substitute the tag you are releasing, then verify a source link on the live site.
+
 For clarity and conventional GitHub release handling, use `v0.4.0` as the public tag name.
 
 Release candidates should be published as GitHub prereleases, for example `v0.11.0rc1`. A prerelease still publishes the Python package and docs from the release tag. The skills workflow publishes the same prerelease tag in `igamenovoer/houmao-skills` but does not advance the mirror's stable `main` branch. Users can install that prerelease explicitly with a source such as `https://github.com/igamenovoer/houmao-skills#v0.11.0rc1`.

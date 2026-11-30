@@ -10,6 +10,11 @@ on:
       - published
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag to redeploy to GitHub Pages
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -24,11 +29,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      MKDOCS_REPO_REF: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
+      MKDOCS_REPO_REF: ${{ inputs.release_tag || github.event.release.tag_name || github.ref_name }}
 
     steps:
+      - name: Verify the published release tag
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          published_tag=$(gh release view --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft --jq 'select(.isDraft == false) | .tagName' -- "$RELEASE_TAG")
+          test "$published_tag" = "$RELEASE_TAG"
+
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -44,17 +61,17 @@ jobs:
         run: mkdocs build --strict
 
       - name: Set up GitHub Pages
-        if: github.event_name == 'push' || github.event_name == 'release'
+        if: github.event_name == 'push' || github.event_name == 'release' || inputs.release_tag != ''
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        if: github.event_name == 'push' || github.event_name == 'release'
+        if: github.event_name == 'push' || github.event_name == 'release' || inputs.release_tag != ''
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
-    if: github.event_name == 'push' || github.event_name == 'release'
+    if: github.event_name == 'push' || github.event_name == 'release' || inputs.release_tag != ''
     needs: build
     runs-on: ubuntu-latest
     environment:
