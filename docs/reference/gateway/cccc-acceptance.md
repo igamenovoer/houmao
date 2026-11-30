@@ -1,6 +1,22 @@
 # CCCC Chat Acceptance Map
 
-## Receiver v2 Delivery
+## Managed Chat Inbox Qualification
+
+The [two-agent round trip](../../../tests/instructional/agent-cccc/cases/two-agent-chat-round-trip.md) checks native notice admission, explicit body retrieval, recipient acknowledgment, and an agent-authored reply against the same CCCC event. Inspect both actual tool output and the provider's recipient records. The [busy-turn burst case](../../../tests/instructional/agent-cccc/cases/gateway-queue-wait-and-read.md) checks bounded reads and coalesced count notices. The [installed runner](../../../scripts/qualification/cccc/real_agents.py) also exercises agent-authored reads, acknowledgment, and replies from separately installed wheels.
+
+The live qualification used receiver protocol 2 with `chat_inbox_notices_v1` from CCCC source revision `d12732ebd6dfdbc260a59a286bd5e510d04d4832`. The verified executable SHA-256 was `0bfb0e22c60d06b68c0daf403f91660981241f64b2b733cc02cb80317ebc828b`. The inbox patch SHA-256 was `b729ec19ee1a90703bbbe732d4aba8d8917801ff643ff9e016b0136a0d38060b`. [Tracked receiver build](../../../extern/tracked/cccc-receiver/upstream.json) · [Inbox patch](../../../extern/tracked/cccc-receiver/patches/0005-managed-chat-inbox-notices.patch)
+
+On November 29, 2026 UTC, two fixture-managed Kimi Web 2.8.0 agents using `Qwen/Qwen3.8-27B-FP8` passed the installed-wheel smoke against the inbox-enabled receiver. The receiver's native journal contains one 336-byte notice with commands to list, open, and reply. Both agents ran those CLI operations through managed self. The explicit detail result contained the marker from the original event, and the provider recorded that exact event as acknowledged. The native reply `f99726c571e14e86a204064a6af06397` named `463463173a6d4b8ba624e61e9d0fa355` as its parent. Cleanup stopped both owned agents and deleted their dedicated Group. The private qualification directory retains the sanitized result and native notice confirmation.
+
+Houmao `3.1.0` and `houmao-cccc` `0.3.0` passed the installed Chat and Mail suites in both gateway process modes. Chat verified in-turn reads for scheduled pull, push ASAP, and timed push. It reconstructed an oversized Unicode body, acknowledged a later item independently, and recovered a committed acknowledgment after losing its response and replacing the gateway. Direct Actor pull and acknowledgment also passed. Mail recovered the original ordered read receipt after a lost response and gateway restart. [Installed Chat](../../../tests/integration/cccc/test_installed_distribution.py) · [Installed Mail](../../../tests/integration/cccc/test_installed_mail_distribution.py)
+
+The final installed runs and the focused retry check used the verified provider executable SHA-256 `86fe3d7b555753423d5376f8cf6b998e32ba1bc0e460fc538eb1f63634c1e27f` with inbox patch SHA-256 `3e937446d4459c6c4aba552593b1c0b6535caf928f1a6a6f1b6d835b9a279380`. The installed signed CLI returned `inbox_retry_conflict` for a message awaiting its first notice in both gateway process modes. The original event stayed unread with its existing recipient record. After recording a retryable refusal, the installed CLI obtained exactly one confirmed retry notice for the original event.
+
+Six email coexistence and transport checks passed against the inbox receiver and stock CCCC. The separate real-service case used an isolated Stalwart 0.15.5 instance with two ordinary accounts. A loopback fault proxy interrupted Stalwart while CCCC Mail remained available and email reminder state stayed intact. [Email slots and transport](../../../tests/integration/cccc/test_email_coexistence.py) · [Stalwart coexistence](../../../tests/integration/cccc/test_mail_email_coexistence.py)
+
+The records below describe earlier receiver contracts. Qualify the inbox contract against a matching receiver with `chat_inbox_notices_v1` and record the result for the selected build.
+
+## Historical Receiver v2 Delivery
 
 The `add-cccc-push-pull-delivery` change introduces pending chat, scheduled pull, push ASAP, timed push batches, and gatewayless pull. The v2 checks use CCCC 0.4.56 at upstream `d12732ebd6dfdbc260a59a286bd5e510d04d4832`, prepared with all three tracked patches and built using the native Pixi workspace. The preparation selection SHA-256 is `6fc5ace28ac59bde73ce914e0d59e7fd422113204d303d4145e3ccde5cb69531`. Patch `0003-queued-receiver-v2.patch` has SHA-256 `8f43e68af7e6c3eeb2c65492101afb321bc64a99ba65a1332bab3d7fedbc2907`. [Provider manifest](../../../extern/tracked/cccc-receiver/upstream.json) · [Tracked v2 patch](../../../extern/tracked/cccc-receiver/patches/0003-queued-receiver-v2.patch)
 
@@ -13,7 +29,7 @@ The `add-cccc-push-pull-delivery` change introduces pending chat, scheduled pull
 | Installed Mail | Houmao `3.0.0rc8` and `houmao-cccc` `0.3.0` wheels passed both gateway process modes. The installed CLI recovered authoritative read receipts after a discarded response and gateway restart. [Mail recovery evidence](cccc-mail-acceptance.md) |
 | Two real managed agents | Two DSH Web agents used self-hosted `Qwen/Qwen3.8-27B-FP8`. Their native transcript recorded one fenced prompt with two messages, two handles, and the original ordered timestamps. Each reply used its exact native parent and each incoming message had one accepted receipt. The same real pair also verified ASAP waiting through a busy turn and pending delivery after gateway reattachment. [Instructional suite](../../../tests/instructional/agent-cccc/README.md) |
 
-## Gateway Queue Access
+## Historical Gateway Queue Access
 
 On 2026-11-25, two fixture-managed DSH Web agents exercised both waiting paths on self-hosted `Qwen/Qwen3.8-27B-FP8`. Both gateways used independently installed Houmao `3.0.0rc8` and `houmao-cccc` `0.3.0`. The optional wheel SHA-256 was `7dee348098e40433c579946564379d9c3e1f34eb1beb1b024723562807a0b391`. The queue-capable protocol-v2 receiver was prepared from upstream `d12732ebd6dfdbc260a59a286bd5e510d04d4832` with the four tracked patches. Its executable SHA-256 was `45332b80e52d0e1e07428726d2163fae0e6263e4323a570b91d4d536c877d68a`. [Maintained scenario](../../../tests/instructional/agent-cccc/cases/gateway-queue-wait-and-read.md)
 

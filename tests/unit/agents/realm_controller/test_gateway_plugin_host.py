@@ -23,6 +23,7 @@ from houmao.agents.realm_controller.gateway_plugin_host import (
 )
 from houmao.gateway.plugins import (
     GatewayPluginConfiguration,
+    PluginChatInboxNotice,
     PluginContext,
     PluginCredentialReference,
     PluginDefinition,
@@ -1036,7 +1037,7 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
             ],
         ),
     )
-    assert event.presentation is not None
+    assert isinstance(event.presentation, PluginRequestPresentation)
     selection = PluginInstanceConfiguration(
         implementation="cccc", config={"group_id": "test-group", "actor_id": "reviewer"}
     )
@@ -1075,10 +1076,12 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
             assert prompt.count(begin) == prompt.count(end) == 1
             _, _, fence = prompt.partition(begin)
             messages = json.loads(fence.split(end)[0])["messages"]
-            assert messages == [message.model_dump() for message in event.presentation.messages]
+            presentation = event.presentation
+            assert isinstance(presentation, PluginRequestPresentation)
+            assert messages == [message.model_dump() for message in presentation.messages]
             forged = event.model_copy(
                 update={
-                    "presentation": event.presentation.model_copy(
+                    "presentation": presentation.model_copy(
                         update={
                             "binding": PluginRequestBinding(group_id="test-group", actor_id="wrong")
                         }
@@ -1088,6 +1091,66 @@ def test_projected_request_uses_host_binding_and_complete_escaped_fence(
             with pytest.raises(PluginDispatchError) as invalid:
                 context.events.validate(forged)
             assert invalid.value.error_code == "invalid_event"
+        finally:
+            await host.stop()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("instance", "count", "max_bytes"),
+    [("cccc", 1, 4096), ("team", 9_223_372_036_854_775_807, 1024), ("team", 9, 220)],
+)
+def test_host_renders_bounded_chat_inbox_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, instance: str, count: int, max_bytes: int
+) -> None:
+    """Exercise the rendering that the native handoff validates for the bound instance."""
+
+    selection = PluginInstanceConfiguration(
+        implementation="cccc", config={"group_id": "group-private", "actor_id": "recipient-private"}
+    )
+    host, app, plugins = _make_host(
+        tmp_path,
+        monkeypatch,
+        selections={instance: selection},
+        prepare=lambda plugin: plugin.router.routes.clear(),
+        bounds={"max_event_bytes": max_bytes},
+    )
+    host.stage(app)
+    event = PluginEvent(
+        source_event_id="private-event-id",
+        metadata={"canary": "private-message-body"},
+        presentation=PluginChatInboxNotice(unread_count=count),
+    )
+
+    async def exercise() -> None:
+        """Validate the prompt budget before permitting ordinary dispatch."""
+
+        await host.start(port=43000)
+        try:
+            await _wait_state(host, instance, "running")
+            context = plugins[instance].m_context
+            if max_bytes == 220:
+                assert len(event.model_dump_json().encode()) < max_bytes
+                with pytest.raises(PluginDispatchError) as error:
+                    context.events.validate(event)
+                assert error.value.error_code == "event_too_large"
+                return
+            context.events.validate(event)
+            prompt = host.render_event(event, instance_id=instance, binding_id=context.binding_id)
+            noun = "message" if count == 1 else "messages"
+            assert prompt.startswith(f"You have {count} unread CCCC {noun}.\n")
+            select = "" if instance == "cccc" else f" --instance {instance}"
+            for command in (
+                f"houmao-cccc{select} chat inbox",
+                "houmao-cccc chat details --handle HANDLE",
+                "houmao-cccc chat reply --handle HANDLE --operation-id REPLY_ID",
+            ):
+                assert command in prompt
+            assert len(prompt.encode()) <= 1024
+            assert "private-" not in prompt and "-private" not in prompt
+            assert context.binding_id not in prompt
+            assert "http" not in prompt
         finally:
             await host.stop()
 

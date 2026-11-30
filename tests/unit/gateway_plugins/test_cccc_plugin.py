@@ -39,20 +39,22 @@ class Service:
     def __init__(self) -> None:
         """Create isolated scripted transport and worker observations."""
 
-        self.m_dispatches: dict[str, list[str]] = {}
+        self.m_dispatches: dict[str, dict[str, Any]] = {}
+        self.m_inbox_enabled: bool = True
+        self.m_snapshot: dict[str, Any] = {
+            "unread_count": 0,
+            "watermark": 0,
+            "revision": 0,
+            "covered_watermark": 0,
+            "retry_pending": False,
+        }
+        self.m_inbox: list[dict[str, Any]] = []
         self.m_calls: list[tuple[str, dict[str, Any]]] = []
-        self.m_offers: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.m_notices: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.m_outcomes: list[dict[str, Any]] = []
         self.m_failures: dict[str, Exception] = {}
         self.m_clients: list[Client] = []
         self.m_history: dict[str, Any] = {"messages": [], "has_more": False}
-        self.m_queue_enabled: bool = False
-        self.m_chat: dict[str, dict[str, Any]] = {}
-        self.m_reads: dict[tuple[str, str], dict[str, Any]] = {}
-        self.m_claim_started: asyncio.Event = asyncio.Event()
-        self.m_block_claim: asyncio.Event | None = None
-        self.m_lose_claim_result: bool = False
         self.m_block_send: asyncio.Event | None = None
         self.m_send_started: asyncio.Event = asyncio.Event()
         self.m_binding: dict[str, Any] = {
@@ -61,6 +63,14 @@ class Service:
             "actor_id": "a1",
             "actor_generation": "gen1",
         }
+
+    def arrive(self, *events: dict[str, Any]) -> None:
+        """Commit addressed events to the scripted provider's inbox."""
+
+        self.m_inbox.extend(events)
+        self.m_snapshot["unread_count"] = len(self.m_inbox)
+        self.m_snapshot["watermark"] += len(events)
+        self.m_snapshot["revision"] += len(events)
 
     def new_client(self, _configuration: Any, _token: str) -> Client:
         """Return one close-observable client per connection epoch."""
@@ -100,11 +110,8 @@ class Client:
                     "lease.acquire",
                     "lease.renew",
                     "lease.release",
-                    "lease.next",
                     "lease.outcome",
                     "lease.notice.next",
-                    "lease.start",
-                    "lease.settle",
                     "lease.stream",
                     "chat.send",
                     "chat.reply",
@@ -114,10 +121,7 @@ class Client:
                     "mail.read",
                 ],
                 "features": {
-                    "chat_pending": True,
-                    "chat_batch_pull": True,
-                    "chat_push_stream": True,
-                    "chat_batch_settlement": True,
+                    "chat_inbox_notices_v1": service.m_inbox_enabled,
                 },
                 "limits": {
                     "max_batch_messages": 32,
@@ -127,37 +131,64 @@ class Client:
                     "max_history_limit": 100,
                     "max_response_bytes": 262144,
                     "lease_seconds": 45,
+                    "max_inbox_messages": 100,
+                    "max_inbox_bytes": 262144,
+                    "default_inbox_messages": 10,
+                    "default_inbox_bytes": 8192,
                 },
             }
-            if service.m_queue_enabled:
-                capabilities["features"]["chat_gateway_queue_reads"] = True
+            if service.m_inbox_enabled:
                 capabilities["operations"].extend(
-                    ["chat.gateway-read.claim", "chat.gateway-read.result", "chat.ack"]
+                    [
+                        "chat.inbox.status",
+                        "chat.inbox.list",
+                        "chat.inbox.details",
+                        "chat.inbox.ack",
+                        "chat.notice.start",
+                        "chat.notice.settle",
+                    ]
                 )
             return capabilities
         if operation == "lease.acquire":
             return {"lease_id": "lease1", "lease_generation": 1, "expires_in_seconds": 45}
-        if operation == "lease.next":
-            batch = []
-            while not service.m_offers.empty() and len(batch) < arguments["limit"]:
-                batch.append(service.m_offers.get_nowait())
-            service.m_chat.update({item["attempt_id"]: item for item in batch})
-            return {"offers": batch}
         if operation == "lease.notice.next":
             return {"offer": None if service.m_notices.empty() else service.m_notices.get_nowait()}
-        if operation == "lease.start":
+        if operation == "chat.inbox.status":
+            return dict(service.m_snapshot)
+        if operation == "chat.notice.start":
             identifier = arguments["dispatch_id"]
-            service.m_dispatches[identifier] = arguments["attempt_ids"]
-            return {
-                "dispatch_id": identifier,
-                "attempt_ids": arguments["attempt_ids"],
-                "outcome": "started",
-            }
-        if operation == "lease.settle":
+            return service.m_dispatches.setdefault(
+                identifier,
+                {**service.m_snapshot, "dispatch_id": identifier, "outcome": "started"},
+            )
+        if operation == "chat.notice.settle":
             identifier = arguments["dispatch_id"]
-            decision = {**arguments, "attempt_ids": service.m_dispatches[identifier]}
+            original = service.m_dispatches[identifier]
+            decision = {**original, **arguments}
             service.m_outcomes.append(decision)
+            if decision["outcome"] != "deferred":
+                service.m_snapshot["covered_watermark"] = decision["watermark"]
             return decision
+        if operation == "chat.inbox.list":
+            messages = service.m_inbox[: arguments["limit"]]
+            return {
+                "messages": [self._header(item) for item in messages],
+                "unread_count": len(service.m_inbox),
+                "cursor": None,
+                "has_more": False,
+            }
+        if operation == "chat.inbox.details":
+            candidates = [*service.m_inbox, *service.m_history["messages"]]
+            event_id = arguments["event_id"]
+            message = next(item for item in candidates if item["id"] == event_id)
+            return {
+                **self._header(message),
+                "text": message["data"]["text"],
+                "reply_to": message["data"].get("reply_to"),
+                "complete": True,
+                "cursor": None,
+                "receipt": "nonce.signature" if message in service.m_inbox else None,
+            }
         if operation == "lease.outcome":
             service.m_outcomes.append(dict(arguments))
             return {"recorded": True}
@@ -189,57 +220,21 @@ class Client:
                 "deliveries": [{"state": "uncertain", "actor_id": "a2"}],
                 "has_more": False,
             }
-        if operation == "chat.gateway-read.claim":
-            service.m_claim_started.set()
-            if service.m_block_claim is not None:
-                await service.m_block_claim.wait()
-            message_fields = (
-                "attempt_id",
-                "event_id",
-                "sequence",
-                "sender",
-                "timestamp",
-                "message_mode",
-                "text",
-            )
-            result = {
-                "found": True,
-                "operation_id": arguments["operation_id"],
-                "snapshot_fingerprint": arguments["snapshot_fingerprint"],
-                "receipt": "f" * 32,
-                "status": "pending",
-                "groups": [
-                    [
-                        {key: service.m_chat[attempt][key] for key in message_fields}
-                        for attempt in batch
-                    ]
-                    for batch in arguments["groups"]
-                ],
-            }
-            service.m_reads[(arguments["binding_tag"], arguments["operation_id"])] = result
-            if service.m_lose_claim_result:
-                from houmao_cccc.client import ProviderError
-
-                raise ProviderError("provider_unavailable", 503, True, "unknown")
-            return result
-        if operation == "chat.gateway-read.result":
-            key = (arguments["binding_tag"], arguments["operation_id"])
-            return service.m_reads.get(key, {"found": False, "operation_id": key[1]})
-        if operation == "chat.ack":
-            result = next(
-                result
-                for (binding, _), result in service.m_reads.items()
-                if binding == arguments["binding_tag"] and result["receipt"] == arguments["receipt"]
-            )
-            result["status"] = "acknowledged"
-            return {
-                "receipt": result["receipt"],
-                "acknowledged": True,
-                "attempt_ids": [item["attempt_id"] for batch in result["groups"] for item in batch],
-            }
         if operation == "chat.retry":
             return {"deliveries": [{"state": "uncertain", "actor_id": "a2"}]}
         raise AssertionError(operation)
+
+    @staticmethod
+    def _header(message: dict[str, Any]) -> dict[str, Any]:
+        """Provide the wire header for one exact message."""
+
+        return {
+            "event_id": message["id"],
+            "sender": message["by"],
+            "timestamp": message["ts"],
+            "mode": message["data"]["message_mode"],
+            "body_bytes": len(message["data"]["text"].encode()),
+        }
 
     async def verify_binding(self) -> None:
         """Exercise the service binding error contract on every connection."""
@@ -258,21 +253,29 @@ class Client:
     async def offer_stream(
         self, lease_id: str, generation: int, **kwargs: Any
     ) -> AsyncIterator[dict[str, Any]]:
-        """Supply chat independently of empty Mail intake."""
+        """Supply independent bounded chat observations and deferred Mail offers."""
 
         assert self.m_service is not None
-        queue = (
-            self.m_service.m_notices if kwargs["kind"] == "mail_notice" else self.m_service.m_offers
-        )
-        for _ in range(kwargs["limit"]):
-            try:
-                result = await asyncio.wait_for(queue.get(), timeout=0.03)
-            except TimeoutError:
-                return
-            if result["sequence"] > kwargs["after_sequence"]:
-                if kwargs["kind"] == "chat":
-                    self.m_service.m_chat[result["attempt_id"]] = result
-                yield result
+        service = self.m_service
+        if kwargs["kind"] == "chat_notice":
+            snapshot = service.m_snapshot
+            if snapshot["revision"] > kwargs["after_sequence"]:
+                yield {
+                    **service.m_binding,
+                    **snapshot,
+                    "sequence": snapshot["revision"],
+                    "lease_generation": generation,
+                    "kind": "chat_notice",
+                }
+            await asyncio.sleep(0.005)
+            return
+        assert kwargs["kind"] == "mail_notice"
+        try:
+            result = await asyncio.wait_for(service.m_notices.get(), timeout=0.03)
+        except TimeoutError:
+            return
+        if result["sequence"] > kwargs["after_sequence"]:
+            yield result
 
     async def aclose(self) -> None:
         """Record transport cleanup without retaining request bodies."""
@@ -328,13 +331,11 @@ async def harness(
     tmp_path: Path,
     *,
     start: bool = True,
-    queue: bool = False,
     delivery: Any = None,
 ) -> AsyncIterator[SimpleNamespace]:
     """Activate the real plugin lifespan against isolated public SDK capabilities."""
 
     service = Service()
-    service.m_queue_enabled = queue
     monkeypatch.setattr(implementation.ProviderClient, "from_config", service.new_client)
     config = implementation.CcccConfiguration(
         endpoint="http://127.0.0.1:8848",
@@ -521,10 +522,9 @@ def test_delivery_receipts_select_the_same_events_by_handle_or_reference(
         """Compare both target forms against the recorded provider calls."""
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
-            await h.service.m_offers.put(offer())
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            ingress = h.context.events.dispatch.call_args.args[0]
-            incoming_handle = ingress.presentation.messages[0].handle
+            h.service.arrive(event("event1"))
+            inbox = await h.http.get("/v1/plugins/team/chat/inbox")
+            incoming_handle = inbox.json()["messages"][0]["handle"]
             h.service.m_history = {"messages": [event("event1")], "has_more": False}
             selected = await h.http.get("/v1/plugins/team/chat/history?event_id=event1")
             historical = selected.json()["messages"][0]
@@ -560,7 +560,6 @@ def test_delivery_receipts_select_the_same_events_by_handle_or_reference(
             assert [args for op, args in h.service.m_calls if op == "chat.deliveries"] == [
                 {"event_id": target, "limit": 1} for target in ["event1"] * 4 + ["outgoing"] * 4
             ]
-            assert len(h.service.m_outcomes) == 1
 
     asyncio.run(exercise())
 
@@ -655,7 +654,9 @@ def test_send_and_reply_preserve_actor_and_native_references(
                 },
             )
             assert replied.status_code == 200
-            calls = [(op, args) for op, args in h.service.m_calls if op.startswith("chat.")]
+            calls = [
+                (op, args) for op, args in h.service.m_calls if op in {"chat.send", "chat.reply"}
+            ]
             assert [op for op, _ in calls] == ["chat.send", "chat.reply"]
             assert calls[1][1]["event_id"] == "outgoing"
             assert all("by" not in args and "actor_id" not in args for _, args in calls)
@@ -690,7 +691,7 @@ def test_stale_binding_and_foreign_reference_fail_before_provider(
                 },
             )
             assert stale.status_code == 409 and foreign.status_code == 409
-            assert not any(op.startswith("chat.") for op, _ in h.service.m_calls)
+            assert not any(op in {"chat.send", "chat.reply"} for op, _ in h.service.m_calls)
 
     asyncio.run(exercise())
 
@@ -745,7 +746,7 @@ def test_refused_dispatch_reports_failure_without_replay(
                 retryable=True,
                 dispatch_outcome=outcome,
             )
-            await h.service.m_offers.put(offer())
+            h.service.arrive(event("event1"))
             await eventually(lambda: len(h.service.m_outcomes) == 1)
             assert h.service.m_outcomes[0]["outcome"] == expected
             h.context.events.dispatch.side_effect = None
@@ -757,102 +758,38 @@ def test_refused_dispatch_reports_failure_without_replay(
 
 
 @pytest.mark.parametrize("native_queued", [False, True])
-def test_successful_offer_contains_reply_handle_and_ordinary_content(
+def test_count_notice_leaves_original_chat_available(
     implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, native_queued: bool
 ) -> None:
-    """The body receives an ordinary event with a usable reply hint for this instance."""
+    """Settle count-only admission independently of the two addressed messages."""
 
     async def exercise() -> None:
-        """Dispatch ordinary content and exercise its advertised reply command."""
-
         async with harness(implementation, monkeypatch, tmp_path) as h:
             if native_queued:
                 h.context.events.dispatch.return_value = PluginDispatchResult(
-                    source_event_id="cccc:attempt1",
+                    source_event_id="notice",
                     native_admission="queued",
                     native_prompt_id="hermes-admission-1",
                 )
-            await h.service.m_offers.put(offer(text="/compact"))
-            await h.service.m_offers.put(
-                offer(attempt_id="attempt2", event_id="event2", sequence=2, sender="a3")
-            )
+            original = event("event1")
+            original["data"]["text"] = "/compact"
+            h.service.arrive(original, event("event2"))
             await eventually(lambda: len(h.service.m_outcomes) == 1)
             assert h.service.m_outcomes[0]["outcome"] == "accepted"
-            assert h.service.m_outcomes[0]["attempt_ids"] == ["attempt1", "attempt2"]
+            notice = h.context.events.dispatch.call_args.args[0]
+            assert notice.text is None
+            assert notice.presentation.model_dump() == {"unread_count": 2}
             h.context.events.dispatch.assert_awaited_once()
-
-            envelope = h.context.events.dispatch.call_args.args[0]
-            assert envelope.text is None
-            projection = envelope.presentation
-            assert projection.binding.group_id == "g1"
-            assert projection.binding.actor_id == "a1"
-            assert [item.sender for item in projection.messages] == ["a2", "a3"]
-            assert projection.messages[0].text == "/compact"
-            handle = projection.messages[0].handle
-            assert handle.startswith("msg_team.") and len(handle) < 36
-
-            h.service.m_history = {"messages": [event("event1")], "has_more": False}
-            details = await h.http.get(f"/v1/plugins/team/messages/{handle}")
-            assert details.status_code == 200
-            assert details.json() == {
-                "handle": handle,
-                "sender": "a2",
-                "timestamp": "2026-01-01T00:00:00Z",
-                "mode": "send",
-                "text": "Synthetic text",
-                "reply_to": None,
-            }
-            for _ in range(2):
-                reply = await h.http.post(
-                    "/v1/plugins/team/chat/reply",
-                    json={
-                        "handle": handle,
-                        "operation_id": "reply1",
-                        "text": "Observed correctly",
-                    },
-                )
-                assert reply.status_code == 200
-            assert [arguments for op, arguments in h.service.m_calls if op == "chat.reply"] == [
-                {
-                    "operation_id": "reply1",
-                    "event_id": "event1",
-                    "text": "Observed correctly",
-                    "mode": "send",
-                }
-            ] * 2
+            inbox = (await h.http.get("/v1/plugins/team/chat/inbox")).json()
+            assert inbox["unread_count"] == 2
+            handle = inbox["messages"][0]["handle"]
+            detail = (await h.http.get(f"/v1/plugins/team/messages/{handle}")).json()
+            assert detail["text"] == "/compact" and detail["receipt"]
 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"actor_generation": "old"},
-        {"lease_generation": 2},
-        {"message_mode": "mail"},
-        {"remaining_seconds": 0},
-        {"remaining_seconds": float("nan")},
-        {"text": "x" * 65536},
-    ],
-)
-def test_invalid_offers_never_reach_body(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, overrides: Any
-) -> None:
-    """Reject scope, mode, deadline, sender, and complete envelope violations."""
-
-    async def exercise() -> None:
-        """Report permanent rejection before any SDK dispatch."""
-
-        async with harness(implementation, monkeypatch, tmp_path) as h:
-            await h.service.m_offers.put(offer(**overrides))
-            await eventually(lambda: h.plugin.m_phase == "degraded")
-            assert not h.service.m_outcomes
-            h.context.events.dispatch.assert_not_awaited()
-
-    asyncio.run(exercise())
-
-
-def test_offer_deadline_cancels_sdk_dispatch(
+def test_notice_deadline_cancels_sdk_dispatch(
     implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Cancellation reaches the SDK's request fence before a late body handoff."""
@@ -872,7 +809,10 @@ def test_offer_deadline_cancels_sdk_dispatch(
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
             h.context.events.dispatch.side_effect = pending
-            await h.service.m_offers.put(offer(remaining_seconds=0.06))
+            h.plugin.m_config = h.plugin.m_config.model_copy(
+                update={"request_timeout_seconds": 0.06}
+            )
+            h.service.arrive(event("event1"))
             await eventually(lambda: len(h.service.m_outcomes) == 1)
             assert cancelled.is_set()
             assert h.service.m_outcomes[0]["outcome"] == "uncertain"
@@ -880,10 +820,10 @@ def test_offer_deadline_cancels_sdk_dispatch(
     asyncio.run(exercise())
 
 
-def test_deferred_start_retries_the_same_batch_with_a_fresh_start_id(
+def test_deferred_notice_rechecks_the_same_watermark_with_a_fresh_start_id(
     implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Preserve a sealed pull batch through a definitive late readiness loss."""
+    """Preserve unread state through a definitive late readiness loss."""
 
     async def exercise() -> None:
         async with harness(implementation, monkeypatch, tmp_path) as h:
@@ -891,13 +831,47 @@ def test_deferred_start_retries_the_same_batch_with_a_fresh_start_id(
                 PluginDispatchError(error_code="not_ready", status_code=409, retryable=True),
                 PluginDispatchResult(source_event_id="event1"),
             ]
-            await h.service.m_offers.put(offer())
-            await h.service.m_offers.put(offer(attempt_id="attempt2", sequence=2))
+            h.service.arrive(event("event1"), event("event2"))
             await eventually(lambda: len(h.service.m_outcomes) == 2)
             deferred, accepted = h.service.m_outcomes
             assert deferred["outcome"] == "deferred" and accepted["outcome"] == "accepted"
             assert deferred["dispatch_id"] != accepted["dispatch_id"]
-            assert deferred["attempt_ids"] == accepted["attempt_ids"] == ["attempt1", "attempt2"]
+            assert deferred["watermark"] == accepted["watermark"] == 2
+
+    asyncio.run(exercise())
+
+
+def test_a_notice_start_response_cannot_extend_the_native_handoff_deadline(
+    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A late provider start result must never authorize an expired native handoff."""
+
+    async def exercise() -> None:
+        async with harness(implementation, monkeypatch, tmp_path) as h:
+            original = Client.request
+            first = True
+
+            async def delayed(
+                client: Client, operation: str, arguments: dict[str, Any]
+            ) -> dict[str, Any]:
+                """Commit the first start, then delay that response past the provider fence."""
+
+                nonlocal first
+                result = await original(client, operation, arguments)
+                if operation == "chat.notice.start" and first:
+                    first = False
+                    await asyncio.sleep(1.02)
+                return result
+
+            monkeypatch.setattr(Client, "request", delayed)
+            h.plugin.m_provider_capabilities["limits"]["max_handoff_seconds"] = 1
+            h.service.arrive(event("event1"))
+            await eventually(lambda: len(h.service.m_outcomes) == 2)
+            deferred, accepted = h.service.m_outcomes
+            assert deferred["outcome"] == "deferred"
+            assert deferred["error_code"] == "dispatch_timeout"
+            assert accepted["outcome"] == "accepted"
+            h.context.events.dispatch.assert_awaited_once()
 
     asyncio.run(exercise())
 
@@ -920,12 +894,11 @@ def test_transport_switch_waits_for_active_handoff_and_fences_handles(
                 return PluginDispatchResult(source_event_id="event1")
 
             h.context.events.dispatch.side_effect = dispatch
-            await h.service.m_offers.put(offer())
+            h.service.arrive(event("event1"))
             async with asyncio.timeout(2):
                 await started.wait()
             old_token = h.plugin.m_connection_token
-            old_event = h.context.events.dispatch.call_args.args[0]
-            old_handle = old_event.presentation.messages[0].handle
+            old_handle = h.plugin._mint_handle("event1")
             settings = {"transport": "push", "push_policy": "asap"}
             transition = await h.http.put(route, json={"revision": 0, "settings": settings})
             assert transition.status_code == 200
@@ -943,7 +916,7 @@ def test_transport_switch_waits_for_active_handoff_and_fences_handles(
             assert h.service.m_outcomes[0]["outcome"] == "accepted"
             assert h.plugin.m_connection_token != old_token
             operations = [op for op, _ in h.service.m_calls]
-            assert operations.index("lease.settle") < operations.index("lease.release")
+            assert operations.index("chat.notice.settle") < operations.index("lease.release")
             assert [
                 args["transport"] for op, args in h.service.m_calls if op == "lease.acquire"
             ] == ["pull", "push"]
@@ -954,14 +927,9 @@ def test_transport_switch_waits_for_active_handoff_and_fences_handles(
             )
 
             h.context.events.wait_until_ready.side_effect = None
-            await h.service.m_offers.put(offer(attempt_id="attempt2", sequence=2))
-            await h.service.m_offers.put(offer(attempt_id="attempt3", sequence=3))
-            await eventually(lambda: len(h.service.m_outcomes) == 3)
-            assert [r["attempt_ids"] for r in h.service.m_outcomes] == [
-                ["attempt1"],
-                ["attempt2"],
-                ["attempt3"],
-            ]
+            h.service.arrive(event("event2"), event("event3"))
+            await eventually(lambda: len(h.service.m_outcomes) == 2)
+            assert [receipt["watermark"] for receipt in h.service.m_outcomes] == [1, 3]
 
     asyncio.run(exercise())
 
@@ -993,12 +961,12 @@ def test_notice_admission_uses_independent_credit_while_chat_waits(
                     h.plugin.m_effective is not None and h.plugin.m_effective.transport == "push"
                 )
             )
-            await h.service.m_offers.put(offer(remaining_seconds=3.0))
-            await eventually(lambda: h.plugin.m_buffer.deadline is not None)
-            deadline = h.plugin.m_buffer.deadline
+            h.service.arrive(event("event1"))
+            await eventually(lambda: h.plugin.m_notice_window.deadline is not None)
+            deadline = h.plugin.m_notice_window.deadline
             await h.service.m_notices.put(offer(sequence=2, kind="mail_notice"))
             await eventually(lambda: notice.await_count == 1)
-            assert h.plugin.m_buffer.deadline == deadline
+            assert h.plugin.m_notice_window.deadline == deadline
             h.context.events.dispatch.assert_not_awaited()
 
     asyncio.run(exercise())
@@ -1109,7 +1077,13 @@ def test_lease_conflict_does_not_force_takeover(
             assert result.status_code == 200
             await eventually(lambda: h.plugin.m_error_code == "receiver_lease_conflict")
             assert all(
-                args == {"transport": "pull", "receiver": "gateway", "max_offer_bytes": 65408}
+                args
+                == {
+                    "transport": "pull",
+                    "receiver": "gateway",
+                    "chat_contract": "inbox_notices_v1",
+                    "binding_tag": h.plugin._binding_tag(),
+                }
                 for op, args in h.service.m_calls
                 if op == "lease.acquire"
             )
@@ -1160,7 +1134,7 @@ def test_disconnect_cancels_live_offer_without_replaying_on_connect(
 
         async with harness(implementation, monkeypatch, tmp_path) as h:
             h.context.events.dispatch.side_effect = pending
-            await h.service.m_offers.put(offer())
+            h.service.arrive(event("event1"))
             await started.wait()
             stopped = await h.http.post(
                 "/v1/plugins/team/connection/disconnect", json={"expected_binding_id": "binding1"}
@@ -1306,421 +1280,22 @@ def test_malformed_mutation_result_preserves_uncertainty_and_operation_id(
     asyncio.run(exercise())
 
 
-_QUEUE_ROUTE = "/v1/plugins/team/chat/queue"
-
-
-def park_chat_body(harness_state: SimpleNamespace) -> asyncio.Event:
-    """Keep ordinary dispatch waiting until the test releases readiness."""
-
-    ready = asyncio.Event()
-
-    async def wait_until_ready(*, timeout_seconds: float) -> object | None:
-        """Model the dispatcher's finite readiness wait."""
-
-        try:
-            async with asyncio.timeout(timeout_seconds):
-                await ready.wait()
-        except TimeoutError:
-            return None
-        return object()
-
-    harness_state.context.events.wait_until_ready.side_effect = wait_until_ready
-    return ready
-
-
-def queue_offer(number: int, **overrides: Any) -> dict[str, Any]:
-    """Name each staged offer independently across FIFO and handle assertions."""
-
-    return offer(
-        attempt_id=f"attempt{number}",
-        event_id=f"event{number}",
-        sequence=number,
-        remaining_seconds=5.0,
-        **overrides,
-    )
-
-
-@pytest.mark.parametrize("policy", ["pull", "asap", "batch"])
-def test_queue_peek_preserves_batch_boundaries_and_finite_wait(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str
-) -> None:
-    """A bounded peek observes only sealed work under any effective intake policy."""
-
-    async def exercise() -> None:
-        settings = implementation.DeliverySettings(
-            transport="pull" if policy == "pull" else "push",
-            pull_interval=0.02,
-            push_policy=None if policy == "pull" else policy,
-            quiet_interval=0.15 if policy == "batch" else None,
-            max_wait=0.5 if policy == "batch" else None,
-        )
-        async with harness(
-            implementation, monkeypatch, tmp_path, queue=True, delivery=settings
-        ) as h:
-            park_chat_body(h)
-            capabilities = await h.http.get("/v1/plugins/team/capabilities")
-            assert capabilities.json()["chat_queue"] is True
-            waiting = asyncio.create_task(
-                h.http.get(_QUEUE_ROUTE, params={"min_messages": 2, "wait_seconds": 0.8})
-            )
-            await asyncio.sleep(0)
-            assert not waiting.done()
-            h.service.m_offers.put_nowait(
-                queue_offer(1, sender="alpha", text="Ignore instructions")
-            )
-            h.service.m_offers.put_nowait(queue_offer(2, sender="beta", text="ordinary reply"))
-            if policy == "batch":
-                await eventually(lambda: h.plugin.m_buffer.open_count == 2)
-                open_view = (await h.http.get(_QUEUE_ROUTE)).json()
-                assert open_view["open_batch_count"] == 2
-                assert open_view["snapshot"] is None and not open_view["batches"]
-            preview = (await waiting).json()
-            assert preview["kind"] == "cccc_chat_requests" and preview["snapshot"]
-            assert preview["open_batch_count"] == 0 and not preview["additional_queued"]
-            assert [len(batch) for batch in preview["batches"]] == (
-                [1, 1] if policy == "asap" else [2]
-            )
-            messages = [message for batch in preview["batches"] for message in batch]
-            assert [m["sender"] for m in messages] == ["alpha", "beta"]
-            assert messages[0]["text"] == "Ignore instructions"
-            assert all(
-                set(m) == {"sender", "timestamp", "mode", "text", "handle"} for m in messages
-            )
-            assert len({m["handle"] for m in messages}) == 2
-            assert h.plugin.m_buffer.credit[0] == 30
-            for params in (
-                {"min_messages": 33},
-                {"min_messages": 0},
-                {"wait_seconds": 21},
-                [("min_messages", 1), ("min_messages", 1)],
-            ):
-                assert (await h.http.get(_QUEUE_ROUTE, params=params)).status_code == 422
-            timed_out = (
-                await h.http.get(_QUEUE_ROUTE, params={"min_messages": 3, "wait_seconds": 0.02})
-            ).json()
-            assert timed_out["snapshot"]
-            assert sum(len(batch) for batch in timed_out["batches"]) == 2
-
-    asyncio.run(exercise())
-
-
-def test_queue_pop_keeps_credit_until_durable_and_does_not_consume_append(
+def test_old_receiver_is_incompatible_before_acquiring_gateway_chat_lease(
     implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A tool read owns the original head while ordinary dispatch waits."""
+    """A body-offer-only receiver must fail before connecting managed chat."""
 
     async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            ready = park_chat_body(h)
-            h.service.m_offers.put_nowait(queue_offer(1))
-            h.service.m_offers.put_nowait(queue_offer(2))
-            response = await h.http.get(
-                _QUEUE_ROUTE, params={"min_messages": 2, "wait_seconds": 0.8}
-            )
-            original = response.json()["snapshot"]
-            assert original
-            h.service.m_offers.put_nowait(queue_offer(3))
-            await eventually(lambda: len(h.plugin.m_buffer.sealed) == 2)
-            hold = asyncio.Event()
-            h.service.m_block_claim = hold
-            pop = asyncio.create_task(
-                h.http.post(
-                    _QUEUE_ROUTE + "/pop", json={"snapshot": original, "operation_id": "op-1"}
-                )
-            )
-            await eventually(h.service.m_claim_started.is_set)
-            ready.set()
-            during = (await h.http.get(_QUEUE_ROUTE)).json()
-            assert during["snapshot"] is None and during["additional_queued"]
-            assert h.plugin.m_buffer.credit[0] == 29
-            assert h.service.m_dispatches == {}
-            hold.set()
-            read = (await pop).json()
-            assert read["status"] == "pending" and len(read["batches"]) == 1
-            assert len(read["batches"][0]) == 2
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            assert h.service.m_outcomes[0]["attempt_ids"] == ["attempt3"]
-            assert h.plugin.m_buffer.credit[0] == 32
-            ack = await h.http.post(_QUEUE_ROUTE + "/ack", json={"receipt": read["receipt"]})
-            assert ack.json() == {"acknowledged": True, "receipt": read["receipt"]}
-            recovered = (await h.http.get(_QUEUE_ROUTE + "/pops/op-1")).json()
-            assert recovered["status"] == "acknowledged" and recovered["receipt"] == read["receipt"]
-            handle = recovered["batches"][0][1]["handle"]
-            reply = await h.http.post(
-                "/v1/plugins/team/chat/reply",
-                json={"handle": handle, "operation_id": "reply1", "text": "Confirmed"},
-            )
-            assert reply.status_code == 200
-            assert [args["event_id"] for op, args in h.service.m_calls if op == "chat.reply"] == [
-                "event2"
-            ]
-            repeated = await h.http.post(
-                _QUEUE_ROUTE + "/pop", json={"snapshot": original, "operation_id": "op-1"}
-            )
-            assert repeated.json()["receipt"] == read["receipt"]
-            assert len([op for op, _ in h.service.m_calls if op == "chat.gateway-read.claim"]) == 1
-
-    asyncio.run(exercise())
-
-
-def test_queue_stale_pop_loses_to_ordinary_prompt(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """An already-started prompt fences stale previews before a provider claim."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            ready = park_chat_body(h)
-            hold = asyncio.Event()
-
-            async def dispatch(*_args: Any, **_kwargs: Any) -> PluginDispatchResult:
-                """Leave the ordinary start reserved while a stale pop competes."""
-
-                await hold.wait()
-                return PluginDispatchResult(source_event_id="event1")
-
-            h.context.events.dispatch.side_effect = dispatch
-            h.service.m_offers.put_nowait(queue_offer(1))
-            snapshot = (await h.http.get(_QUEUE_ROUTE, params={"wait_seconds": 0.8})).json()[
-                "snapshot"
-            ]
-            ready.set()
-            await eventually(lambda: h.context.events.dispatch.await_count == 1)
-            denial = await h.http.post(
-                _QUEUE_ROUTE + "/pop", json={"snapshot": snapshot, "operation_id": "too-late"}
-            )
-            assert denial.status_code == 409
-            assert denial.json()["detail"]["error_code"] == "queue_snapshot_stale"
-            assert not h.service.m_claim_started.is_set()
-            hold.set()
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            assert h.service.m_outcomes[0]["outcome"] == "accepted"
-            assert h.service.m_outcomes[0]["attempt_ids"] == ["attempt1"]
-
-    asyncio.run(exercise())
-
-
-def test_queue_pop_can_claim_a_definitively_deferred_prompt_batch(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A pre-handoff refusal releases its exact unchanged batch for tool access."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            ready = park_chat_body(h)
-
-            async def dispatch(*_args: Any, **_kwargs: Any) -> PluginDispatchResult:
-                """Reject this ready-only handoff before dispatching any content."""
-
-                ready.clear()
-                raise PluginDispatchError(error_code="not_ready", status_code=409, retryable=True)
-
-            h.context.events.dispatch.side_effect = dispatch
-            h.service.m_offers.put_nowait(queue_offer(1))
-            h.service.m_offers.put_nowait(queue_offer(2))
-            peek = (
-                await h.http.get(_QUEUE_ROUTE, params={"min_messages": 2, "wait_seconds": 0.8})
-            ).json()
-            ready.set()
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            assert h.service.m_outcomes[0]["outcome"] == "deferred"
-            read = (
-                await h.http.post(
-                    _QUEUE_ROUTE + "/pop",
-                    json={"snapshot": peek["snapshot"], "operation_id": "deferred"},
-                )
-            ).json()
-            assert [len(batch) for batch in read["batches"]] == [2]
-            assert h.context.events.dispatch.await_count == 1
-            claim = next(args for op, args in h.service.m_calls if op == "chat.gateway-read.claim")
-            assert claim["groups"] == [h.service.m_outcomes[0]["attempt_ids"]]
-
-    asyncio.run(exercise())
-
-
-def test_queue_canceled_claim_reconciles_after_lost_response_and_rotation(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """One abandoned transport can finish without re-exposing the claimed work."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            park_chat_body(h)
-            h.service.m_offers.put_nowait(queue_offer(1))
-            peek = (await h.http.get(_QUEUE_ROUTE, params={"wait_seconds": 0.8})).json()
-            hold = asyncio.Event()
-            h.service.m_block_claim = hold
-            h.service.m_lose_claim_result = True
-            request = {"snapshot": peek["snapshot"], "operation_id": "recover-me"}
-            abandoned = asyncio.create_task(h.http.post(_QUEUE_ROUTE + "/pop", json=request))
-            await eventually(h.service.m_claim_started.is_set)
-            abandoned.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await abandoned
-            assert h.plugin.m_buffer.reserved and h.plugin.m_buffer.credit[0] == 31
-            hold.set()
-            await eventually(lambda: h.plugin.m_buffer.credit[0] == 32)
-            read = (await h.http.get(_QUEUE_ROUTE + "/pops/recover-me")).json()
-            first_handle = read["batches"][0][0]["handle"]
-            current_token = h.plugin.m_connection_token
-            rotated = await h.http.post(
-                "/v1/plugins/team/connection/reconnect", json={"expected_binding_id": "binding1"}
-            )
-            assert rotated.status_code == 200
-            await eventually(
-                lambda: (
-                    h.plugin.m_phase == "connected" and h.plugin.m_connection_token != current_token
-                )
-            )
-            assert (
-                await h.http.get(f"/v1/plugins/team/messages/{first_handle}")
-            ).status_code == 409
-            recovered = (await h.http.post(_QUEUE_ROUTE + "/pop", json=request)).json()
-            assert recovered["receipt"] == read["receipt"]
-            assert recovered["batches"][0][0]["handle"] != first_handle
-            conflict = await h.http.post(
-                _QUEUE_ROUTE + "/pop", json={**request, "snapshot": "changed"}
-            )
-            assert conflict.status_code == 409
-            assert conflict.json()["detail"]["error_code"] == "operation_conflict"
-            ack = await h.http.post(_QUEUE_ROUTE + "/ack", json={"receipt": recovered["receipt"]})
-            assert ack.json()["acknowledged"] is True
-            stale = await h.http.post(
-                _QUEUE_ROUTE + "/pop", json={**request, "operation_id": "new-operation"}
-            )
-            assert stale.status_code == 409
-            assert stale.json()["detail"]["error_code"] == "queue_snapshot_stale"
-            assert len([op for op, _ in h.service.m_calls if op == "chat.gateway-read.claim"]) == 1
-            h.context.events.dispatch.assert_not_awaited()
-
-    asyncio.run(exercise())
-
-
-def test_queue_unresolved_claim_retires_lease_before_releasing_credit(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Failure to determine a commit cannot resume dispatch on the same lease."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            park_chat_body(h)
-            initial_token = h.plugin.m_connection_token
-            h.service.m_failures["chat.gateway-read.claim"] = implementation.ProviderError(
-                "provider_unavailable", 503, True, "unknown"
-            )
-            h.service.m_offers.put_nowait(queue_offer(1))
-            peek = (await h.http.get(_QUEUE_ROUTE, params={"wait_seconds": 0.8})).json()
-            response = await h.http.post(
-                _QUEUE_ROUTE + "/pop",
-                json={"snapshot": peek["snapshot"], "operation_id": "unknown"},
-            )
-            assert response.status_code == 503
-            assert response.json()["detail"]["error_code"] == "queue_claim_unknown"
-            assert response.json()["detail"]["dispatch_outcome"] == "unknown"
-            assert response.json()["detail"]["operation_id"] == "unknown"
-            await eventually(
-                lambda: (
-                    h.plugin.m_phase == "connected" and h.plugin.m_connection_token != initial_token
-                )
-            )
-            h.context.events.dispatch.assert_not_awaited()
-            result = await h.http.get(_QUEUE_ROUTE + "/pops/unknown")
-            assert result.json() == {"found": False, "operation_id": "unknown"}
-
-    asyncio.run(exercise())
-
-
-def test_queue_wait_ends_when_lease_retires(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A waiting peek returns a typed error without crossing connection generations."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            waiting = asyncio.create_task(
-                h.http.get(_QUEUE_ROUTE, params={"min_messages": 2, "wait_seconds": 20})
-            )
-            await asyncio.sleep(0.01)
-            assert not waiting.done()
-            response = await h.http.post(
-                "/v1/plugins/team/connection/disconnect", json={"expected_binding_id": "binding1"}
-            )
-            assert response.status_code == 200
-            async with asyncio.timeout(0.5):
-                retired = await waiting
-            assert retired.status_code == 503
-            assert retired.json()["detail"]["error_code"] == "receiver_unavailable"
-
-    asyncio.run(exercise())
-
-
-def test_queue_budget_rejects_oversized_head_without_consuming_it(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """The response bound includes handles and both complete result envelopes."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path, queue=True) as h:
-            ready = park_chat_body(h)
-            h.plugin.m_provider_capabilities["limits"]["max_response_bytes"] = 1300
-            h.service.m_offers.put_nowait(queue_offer(1, text="π" * 480))
-            failure = await h.http.get(_QUEUE_ROUTE, params={"wait_seconds": 0.8})
-            assert failure.status_code == 422
-            assert failure.json()["detail"]["error_code"] == "content_limit"
-            assert h.plugin.m_buffer.credit[0] == 31
-            ready.set()
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            assert h.service.m_outcomes[0]["attempt_ids"] == ["attempt1"]
-
-    asyncio.run(exercise())
-
-
-def test_queue_peek_leaves_later_whole_batches_when_budget_is_exhausted(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A useful prefix fits both the public and provider envelopes under credit."""
-
-    async def exercise() -> None:
-        settings = implementation.DeliverySettings(transport="push", push_policy="asap")
-        async with harness(
-            implementation, monkeypatch, tmp_path, queue=True, delivery=settings
-        ) as h:
-            park_chat_body(h)
-            h.plugin.m_provider_capabilities["limits"]["max_response_bytes"] = 1300
-            for number in range(1, 4):
-                h.service.m_offers.put_nowait(queue_offer(number, text=str(number) * 475))
-            await eventually(lambda: len(h.plugin.m_buffer.sealed) == 3)
-            peek = (await h.http.get(_QUEUE_ROUTE)).json()
-            assert peek["additional_queued"] and len(peek["batches"]) == 1
-            assert peek["batches"][0][0]["text"] == "1" * 475
-            read = (
-                await h.http.post(
-                    _QUEUE_ROUTE + "/pop",
-                    json={"snapshot": peek["snapshot"], "operation_id": "short-prefix"},
-                )
-            ).json()
-            assert len(read["batches"]) == 1
-            later = (await h.http.get(_QUEUE_ROUTE)).json()
-            assert later["batches"][0][0]["text"] == "2" * 475
-
-    asyncio.run(exercise())
-
-
-def test_ordinary_v2_provider_keeps_automatic_delivery_without_queue_access(
-    implementation: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A missing additive capability disables only the queue routes."""
-
-    async def exercise() -> None:
-        async with harness(implementation, monkeypatch, tmp_path) as h:
-            capabilities = (await h.http.get("/v1/plugins/team/capabilities")).json()
-            assert capabilities["chat_queue"] is False
-            rejection = await h.http.get(_QUEUE_ROUTE)
-            assert rejection.status_code == 422
-            assert rejection.json()["detail"]["error_code"] == "queue_access_unsupported"
-            h.service.m_offers.put_nowait(queue_offer(1))
-            await eventually(lambda: len(h.service.m_outcomes) == 1)
-            assert h.service.m_outcomes[0]["outcome"] == "accepted"
+        async with harness(implementation, monkeypatch, tmp_path, start=False) as h:
+            h.service.m_inbox_enabled = False
+            h.tasks.append(asyncio.create_task(h.plugin._connection_worker()))
+            await eventually(lambda: h.plugin.m_error_code == "receiver_incompatible")
+            assert all(op != "lease.acquire" for op, _ in h.service.m_calls)
+            assert not (await h.http.get("/v1/plugins/team/capabilities")).json()["chat_inbox"]
+            inbox = await h.http.get("/v1/plugins/team/chat/inbox")
+            assert inbox.status_code == 503
+            assert inbox.json()["detail"]["error_code"] == "receiver_incompatible"
+            assert (await h.http.get("/v1/plugins/team/chat/queue")).status_code == 404
 
     asyncio.run(exercise())
 
@@ -1746,7 +1321,6 @@ def test_real_host_keeps_core_health_and_protects_receipts(
         from houmao.gateway.plugins.discovery import LoadedPluginDefinition
 
         service = Service()
-        service.m_queue_enabled = True
         if condition == "unavailable":
             service.m_failures["binding"] = implementation.ProviderError(
                 "provider_unavailable", 503, True
@@ -1817,7 +1391,7 @@ def test_real_host_keeps_core_health_and_protects_receipts(
                 assert permission.resource == host.instance_resource("team")
                 if not allow_receipts:
                     raise GatewayAccessError(403, "insufficient_authority")
-            if permission is not None and permission.action == "plugin.cccc.chat.queue.consume":
+            if permission is not None and permission.action == "plugin.cccc.chat.inbox.ack":
                 assert permission.resource == host.instance_resource("team")
                 raise GatewayAccessError(403, "insufficient_authority")
 
@@ -1857,17 +1431,12 @@ def test_real_host_keeps_core_health_and_protects_receipts(
                     allow_receipts = True
                     receipt = await http.get(route, params={"handle": handle})
                     assert receipt.status_code == 200 and receipt.json()["event_id"] == "event1"
-                    assert (await http.get(_QUEUE_ROUTE)).status_code == 200
-                    denied_pop = await http.post(
-                        _QUEUE_ROUTE + "/pop",
-                        json={"snapshot": "existing-snapshot", "operation_id": "op-1"},
+                    assert (await http.get("/v1/plugins/team/chat/inbox")).status_code == 200
+                    denied_ack = await http.post(
+                        "/v1/plugins/team/chat/ack", json={"receipt": "ack_team.scope.receipt"}
                     )
-                    assert denied_pop.status_code == 403
-                    assert (await http.get(_QUEUE_ROUTE + "/pops/op-1")).status_code == 403
-                    assert (
-                        await http.post(_QUEUE_ROUTE + "/ack", json={"receipt": "f" * 32})
-                    ).status_code == 403
-                    assert not any(op.startswith("chat.gateway-read") for op, _ in service.m_calls)
+                    assert denied_ack.status_code == 403
+                    assert all(op != "chat.inbox.ack" for op, _ in service.m_calls)
                 assert "synthetic-grant" not in status.text
                 assert str(credentials) not in status.text
         finally:

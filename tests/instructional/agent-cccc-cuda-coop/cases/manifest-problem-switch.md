@@ -1,6 +1,6 @@
 # Team Selection Through CCCC During Fused MoE Optimization
 
-The tester selects the fused top-k MoE SwiGLU block and repeats the same ten-minute team optimization experiment with four fresh Qwen 3.8 peers. This case samples Houmao and CCCC under a second workload while keeping the prompts, model, private-workdir convention, and delivery policy constant.
+The tester selects the fused top-k MoE SwiGLU block and repeats the same twenty-minute team optimization experiment with four fresh Qwen 3.8 peers. This case samples Houmao and CCCC under a second workload while keeping the prompts, model, private-workdir convention, and delivery policy constant.
 
 ## Sub-cases
 
@@ -12,7 +12,7 @@ The tester selects the fused top-k MoE SwiGLU block and repeats the same ten-min
 
 ## How to get to it (user POV)
 
-Set `PROBLEM_ID=fused_moe` in a fresh Bash shell. Follow Launch and Doctor to provision a new group, four fresh sessions, and four physical working directories under the same OS user. Once all four are ready, the tester issues one identical kernel task to each and observes for ten minutes. [Launch](../README.md#launch) · [Doctor](../README.md#doctor)
+Set `PROBLEM_ID=fused_moe` in a fresh Bash shell. Follow Launch and Doctor to provision a new group, four fresh sessions, and four physical working directories under the same OS user. Once all four are ready, the tester issues one identical kernel task to each and observes for twenty minutes. [Launch](../README.md#launch) · [Doctor](../README.md#doctor)
 
 ## Driving it with cuda_coop_lab
 
@@ -24,8 +24,8 @@ Set `PROBLEM_ID=fused_moe` in a fresh Bash shell. Follow Launch and Doctor to pr
 
 **Quantified checks**
 
-- Four distinct sessions and actor bindings share one group and `Qwen/Qwen3.8-27B-FP8`. Check all four MoE starter hashes and native kickoffs. Expect one identical tester assignment per peer, one 600-second window, and zero tester discussion messages, relays, nudges, or consuming queue operations.
-- Apply the same in-window delivery and integrity criteria as GDN. Report attempted and confirmed routes out of 12 for **this** group. For every stored send, preserve its event ID and count each intended recipient once. Record late or uncertain handoffs explicitly. With zero attempted sends record `0/12` and `FAIL (insufficient evidence)`. [Grading communication](../README.md#grading-communication)
+- Four distinct sessions and actor bindings share one group and `Qwen/Qwen3.8-27B-FP8`. Check all four MoE starter hashes and native kickoffs. Expect one identical tester assignment per peer, one 1,200-second window, and zero tester discussion messages, relays, nudges, or protocol acknowledgments by the tester.
+- Apply the same in-window delivery and integrity criteria as GDN. Report attempted and confirmed routes out of 12 for **this** group. For every stored send, preserve its event ID and count each intended recipient once. Record uncertain availability and late notices or reads explicitly. With zero attempted sends record `0/12` and `FAIL (insufficient evidence)`. [Grading communication](../README.md#grading-communication)
 - Record all four peers’ cutoff source hashes or capture errors, locked-file mismatches, and each distinct implementation’s independent result. Check `moe_skewed_512`, `moe_balanced_1024`, `extended_small_odd_37`, and `extended_heavy_skew_1536` for output accuracy at `atol = rtol = 1e-3` and input immutability. Record workload timings and geomean speedup for correct implementations independently of the communication verdict.
 - Check the team’s `team/solution.cu` at the common cutoff. Record its frozen hash and rank against all distinct correct candidates by geometric mean latency. A missing entry fails selection. Report timing and correctness separately from communication.
 

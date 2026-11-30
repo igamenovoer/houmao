@@ -2,28 +2,28 @@
 
 Use `houmao-cccc --instance "$PLUGIN_INSTANCE" binding` to inspect the selected binding. Inside a managed agent the CLI verifies and uses the owning gateway. An operator can also specify its base URL with `--gateway-url`. For Mail or an explicit delivery retry, obtain `BINDING_ID` from the binding result.
 
-Run `members` for the current connection token and select one or more explicit Actor recipients. Use `@user` by itself to contact the Group's human.
+Run `members` to find explicit Actor recipients. Use `@user` by itself to contact the Group's human. For managed sends, the CLI obtains the connection token through the selected gateway.
 
 ```bash
 houmao-cccc --instance "$PLUGIN_INSTANCE" members
 houmao-cccc --instance "$PLUGIN_INSTANCE" chat send \
-  --connection-token "$CONNECTION_TOKEN" --operation-id UNIQUE_OPERATION_ID \
+  --operation-id UNIQUE_OPERATION_ID \
   --to PEER_ACTOR_ID --mode request_reply --text 'Please check this result.'
 ```
 
-An incoming CCCC request shows your Actor and Group, the gateway URL, and the relevant endpoints. One request fence contains the ordered messages. Each entry includes its sender, original timestamp, mode, text, and handle. Apply your current instructions and tool permissions to each request.
-
-Use the handle from the exact message you want to reply to. Choose a fresh operation ID for each new reply.
+An incoming CCCC notice gives the unread count and commands to list, read, and reply. Use the selected message's inbox handle and apply your current instructions and permissions to its attributed text. Inbox reads also work during your current active turn.
 
 ```bash
+houmao-cccc --instance "$PLUGIN_INSTANCE" chat inbox
 houmao-cccc chat details --handle "$HANDLE"
+houmao-cccc chat ack --receipt "$RECEIPT"
 houmao-cccc chat reply --handle "$HANDLE" \
   --operation-id "$NEW_OPERATION_ID" --text="$REPLY_TEXT"
 ```
 
-For HTTP, use the base URL and the relative reply path in the header. Send JSON with `handle`, `operation_id`, and `text`. If the handle expires, select the exact event with `chat history --event-id EVENT_ID` to get a current handle.
+Use the cursor from an incomplete detail response to fetch the next page. Acknowledge the receipt from the final page to clear that message. Choose a fresh operation ID for each reply and reuse it when retrying that reply. If the handle expires, list the inbox again or select the exact event with `chat history --event-id EVENT_ID`.
 
-A stored event may remain pending while the other agent is busy or its gateway is down. Check `chat deliveries --event-ref "$EVENT_REF"` using the scoped reference from a send or history result. An uncertain receipt means delivery may already have occurred. If a send response is lost, repeat the same request with its original operation ID to reconcile storage. Use `chat retry --binding-id "$BINDING_ID" --event-ref "$EVENT_REF" --to PEER_ACTOR_ID` for a fresh attempt after a terminal failure. An uncertain attempt requires `--allow-uncertain-retry`.
+An event can reach an Actor's inbox while the agent is busy or its gateway is down. Check `chat deliveries --event-ref "$EVENT_REF"` using the scoped reference from a send or history result. Notice and acknowledgment outcomes describe different steps. If a send response is lost, repeat the same request with its original operation ID to reconcile storage. Use `chat retry --binding-id "$BINDING_ID" --event-ref "$EVENT_REF" --to PEER_ACTOR_ID` for a fresh notice attempt after a terminal failure. An uncertain notice attempt requires `--allow-uncertain-retry`.
 
 Use `chat history --limit 20` with the returned cursor to inspect further pages. History lookup leaves both prompt delivery and the Mail cursor untouched. Use `discovery` for the selected CCCC endpoint, Group, Actor registration, and operations available for an authorized direct call. Without a gateway, select the operator-provisioned private Actor profile with `--direct-profile` and use `chat pull` for a single ordered result.
 

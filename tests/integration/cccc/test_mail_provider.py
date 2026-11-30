@@ -131,7 +131,9 @@ def test_mail_stays_deferred_and_reply_does_not_consume(actors: tuple[Any, ...])
     """Repeated inspection and an ancestral deferred reply leave the read cursor intact."""
 
     client, _group, (sender, receiver) = actors
-    lease = _result(_rpc(client, receiver, "lease.acquire"))
+    lease = _result(
+        _rpc(client, receiver, "lease.acquire", {"receiver": "direct", "transport": "pull"})
+    )
     lease_args = {key: lease[key] for key in ("lease_id", "lease_generation")}
     sent = _send(client, sender)
     event = sent["event"]["id"]

@@ -39,8 +39,12 @@ _OPERATIONS = frozenset(
         "chat.retry",
         "chat.history",
         "chat.deliveries",
-        "chat.gateway-read.claim",
-        "chat.gateway-read.result",
+        "chat.inbox.status",
+        "chat.inbox.list",
+        "chat.inbox.details",
+        "chat.inbox.ack",
+        "chat.notice.start",
+        "chat.notice.settle",
         "mail.send",
         "mail.reply",
         "mail.peek",
@@ -56,13 +60,24 @@ _READ_OPERATIONS = frozenset(
         "members",
         "chat.history",
         "chat.deliveries",
-        "chat.gateway-read.result",
+        "chat.inbox.status",
+        "chat.inbox.list",
+        "chat.inbox.details",
         "mail.peek",
         "mail.cursor",
         "mail.read-receipts",
     }
 )
-_BOUNDED_OPERATIONS = frozenset({"lease.next", "chat.history", "mail.peek", "mail.read"})
+_BOUNDED_OPERATIONS = frozenset(
+    {
+        "lease.next",
+        "chat.history",
+        "chat.inbox.list",
+        "chat.inbox.details",
+        "mail.peek",
+        "mail.read",
+    }
+)
 _SAFE_CODES = frozenset(
     {
         "permission_denied",
@@ -129,6 +144,13 @@ _SAFE_CODES = frozenset(
         "queue_snapshot_stale",
         "queue_read_expired",
         "receipt_scope_error",
+        "chat_inbox_unsupported",
+        "inbox_reference_conflict",
+        "inbox_cursor_conflict",
+        "inbox_cursor_expired",
+        "inbox_receipt_expired",
+        "inbox_retry_conflict",
+        "receiver_incompatible",
     }
 )
 
@@ -143,6 +165,7 @@ class ProviderError(RuntimeError):
         retryable: bool = False,
         outcome: Literal["not_sent", "unknown"] = "not_sent",
         retry_after_seconds: float | None = None,
+        minimum_bytes: int | None = None,
     ) -> None:
         """Construct a content-free transport or service error."""
 
@@ -152,6 +175,7 @@ class ProviderError(RuntimeError):
         self.m_retryable: bool = retryable
         self.m_outcome: Literal["not_sent", "unknown"] = outcome
         self.m_retry_after_seconds: float | None = retry_after_seconds
+        self.m_minimum_bytes: int | None = minimum_bytes
 
     @property
     def code(self) -> str:
@@ -198,12 +222,15 @@ class ProviderError(RuntimeError):
     def to_detail(self) -> dict[str, JsonValue]:
         """Serialize safe metadata without the original exception or response."""
 
-        return {
+        result: dict[str, JsonValue] = {
             "error_code": self.m_code,
             "retryable": self.m_retryable,
             "dispatch_outcome": self.m_outcome,
             "retry_after_seconds": self.m_retry_after_seconds,
         }
+        if self.m_minimum_bytes is not None:
+            result["minimum_bytes"] = self.m_minimum_bytes
+        return result
 
 
 def _reject_constant(_value: str) -> None:
@@ -433,7 +460,7 @@ class ProviderClient:
         lease_id: str,
         lease_generation: int | str,
         *,
-        kind: Literal["chat", "mail_notice"],
+        kind: Literal["chat", "chat_notice", "mail_notice"],
         limit: int,
         max_bytes: int,
         after_sequence: int = 0,
@@ -444,7 +471,7 @@ class ProviderClient:
         if configuration is None or http is None or token is None:
             raise ProviderError("service_unavailable", 503, True)
         if (
-            kind not in {"chat", "mail_notice"}
+            kind not in {"chat", "chat_notice", "mail_notice"}
             or not isinstance(lease_id, str)
             or not 1 <= len(lease_id) <= 512
             or type(lease_generation) not in {int, str}
@@ -577,6 +604,9 @@ class ProviderClient:
                 or ((status >= 500 or status == 408) and uncertain_outcome == "unknown")
                 else "not_sent"
             )
-            raise ProviderError(code, safe_status, retryable, outcome, delay)
+            minimum = error.get("minimum_bytes")
+            if code != "content_limit" or type(minimum) is not int or not 0 < minimum <= 1048576:
+                minimum = None
+            raise ProviderError(code, safe_status, retryable, outcome, delay, minimum)
         code = "receiver_incompatible" if status in {404, 405} else "invalid_provider_response"
         raise ProviderError(code, 503, False, uncertain_outcome)

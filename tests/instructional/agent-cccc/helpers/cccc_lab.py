@@ -28,7 +28,6 @@ _TMUX_ENV_KEYS = ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")
 _ROLES = ("a", "b")
 _RECEIVER_PROTOCOL_VERSION = 2
 _REQUEST_BEGIN = "<<< BEGIN CCCC REQUEST >>>"
-_REQUEST_END = "<<< END CCCC REQUEST >>>"
 
 
 class LabError(RuntimeError):
@@ -470,6 +469,7 @@ def service_identity(runtime_path: Path, binary_path: Path) -> dict[str, Any]:
         "0002-explicit-deferred-mail.patch",
         "0003-queued-receiver-v2.patch",
         "0004-gateway-queue-reads.patch",
+        "0005-managed-chat-inbox-notices.patch",
     )
     if not isinstance(patches, list) or not all(
         any(
@@ -862,10 +862,12 @@ def command_cccc(args: argparse.Namespace) -> int:
         ["members"],
         ["chat", "history"],
         ["chat", "deliveries"],
+        ["chat", "inbox"],
+        ["chat", "details"],
     )
     if not any(arguments[: len(prefix)] == prefix for prefix in allowed):
         raise LabError(
-            "Only binding, capabilities, members, chat history, and deliveries are read-only"
+            "Inspect binding, capabilities, members, chat inbox, details, history, or deliveries"
         )
     payload = cccc_json(meta, args.role, arguments)
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -896,73 +898,135 @@ def matching_events(
     return requests, replies
 
 
-def command_verify(args: argparse.Namespace) -> int:
-    """Verify one native request/reply chain and its exact delivery attempts."""
+def command_verify_inbox(args: argparse.Namespace) -> int:
+    """Verify one native notice, agent-authored inbox read and acknowledgment, and reply."""
+
     meta = load_meta(args.run_meta)
+    run_dir, _ = role_run(meta, "b")
+    paths = session_files(run_dir, main_only=True)
     deadline = time.monotonic() + args.timeout
-    request: dict[str, Any] | None = None
-    reply: dict[str, Any] | None = None
-    while time.monotonic() < deadline:
+    while True:
         history = cccc_json(meta, "a", ["chat", "history", "--limit", "100"])
         requests, replies = matching_events(history, meta, args.token)
         if len(requests) > 1:
-            raise LabError(f"Expected one CCCC request for {args.token}, found {len(requests)}")
-        request = requests[0] if requests else None
-        if request is not None:
-            matching_replies = [
-                event
-                for event in replies
-                if (event.get("data") or {}).get("reply_to") == request.get("id")
-            ]
-            if len(matching_replies) > 1:
-                raise LabError(f"Expected at most one CCCC reply for {args.token}")
-            reply = matching_replies[0] if matching_replies else None
-        if request is not None and (reply is not None or args.allow_no_reply):
-            break
-        time.sleep(args.interval)
-    if request is None:
-        raise LabError(f"No CCCC request found for {args.token}")
-    if reply is None and not args.allow_no_reply:
-        raise LabError(f"No CCCC reply found for {args.token}")
-    request_data = request.get("data") or {}
-    if request_data.get("message_mode") != "request_reply":
-        raise LabError("The peer request did not use request_reply")
-    if reply is not None:
-        reply_data = reply.get("data") or {}
-        if reply_data.get("message_mode") != "send":
-            raise LabError("The CCCC reply did not use native send mode")
-        if args.reply_contains and args.reply_contains not in str(reply_data.get("text", "")):
-            raise LabError("The CCCC reply lacks the requested work result")
-    event_ref = request.get("event_ref")
-    if not isinstance(event_ref, str):
-        raise LabError("The CCCC request has no scoped event_ref")
-    deliveries = cccc_json(
-        meta, "a", ["chat", "deliveries", "--event-ref", event_ref, "--limit", "100"]
-    )
-    attempts = deliveries.get("deliveries")
-    if not isinstance(attempts, list):
-        raise LabError("CCCC deliveries did not return an attempt list")
-    provider_states = [item.get("state") for item in attempts if isinstance(item, dict)]
-    states = list(reversed(provider_states))
-    expected = args.expected_attempts.split(",")
-    if states != expected:
-        raise LabError(
-            f"CCCC chronological delivery attempts were {states}, expected {expected}; "
-            f"provider returned newest-first {provider_states}"
+            raise LabError("The sender stored more than one marked native request")
+        if requests:
+            request = requests[0]
+            event_id = request["id"]
+            replies = [event for event in replies if event["data"].get("reply_to") == event_id]
+            if replies:
+                break
+        if time.monotonic() >= deadline:
+            raise LabError(
+                "No marked native request and exact-parent reply before the observation deadline"
+            )
+        time.sleep(1)
+    if (
+        len(replies) != 1
+        or replies[0]["data"].get("message_mode") != "send"
+        or args.reply_contains not in replies[0]["data"].get("text", "")
+    ):
+        raise LabError("Expected one native exact-parent reply with the requested work result")
+
+    inbox = read_json(run_dir / "workdir/cccc-inbox.json", label="agent inbox result")
+    body = read_json(run_dir / "workdir/cccc-detail.json", label="agent body result")
+    acknowledgment = read_json(run_dir / "workdir/cccc-ack.json", label="agent acknowledgment")
+    header = next((row for row in inbox["messages"] if row.get("event_id") == event_id), None)
+    if (
+        header is None
+        or header.get("handle") != body.get("handle")
+        or header.get("sender") != meta["actors"]["a"]
+        or header.get("timestamp") != request["ts"]
+        or header.get("mode") != "request_reply"
+        or "text" in header
+        or body.get("event_id") != event_id
+        or body.get("text") != request["data"].get("text")
+        or body.get("complete") is not True
+        or not isinstance(body.get("receipt"), str)
+        or acknowledgment.get("event_id") != event_id
+        or acknowledgment.get("acknowledged") is not True
+    ):
+        raise LabError("Agent inbox evidence does not resolve to the marked request and receipt")
+
+    notices = [
+        (message_id, text)
+        for path in paths
+        for message_id, text in native_user_messages(path)
+        if re.match(r"^You have [1-9][0-9]* unread CCCC messages?\.", text)
+    ]
+    if len(notices) != 1:
+        raise LabError(f"Expected one native unread-count notice, observed {len(notices)}")
+    notice_id, notice_text = notices[0]
+    if (
+        len(notice_text.encode()) > 1024
+        or args.token in notice_text
+        or event_id in notice_text
+        or header["handle"] in notice_text
+        or _REQUEST_BEGIN in notice_text
+        or not all(
+            command in notice_text
+            for command in (
+                "chat inbox",
+                "chat details --handle HANDLE",
+                "chat reply --handle HANDLE",
+            )
         )
-    payload = {
-        "status": "passed",
-        "token": args.token,
-        "request": request,
-        "reply": reply,
-        "delivery_attempts": attempts,
-        "chronological_attempt_states": states,
-        "provider_attempt_states_newest_first": provider_states,
-        "native_reply_ancestry": None
-        if reply is None
-        else (reply.get("data") or {}).get("reply_to"),
-    }
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    ):
+        raise LabError(
+            "The native count notice contains unexpected data or omits the command guide"
+        )
+
+    expected_commands = ("inbox", "details", "ack", "reply")
+    while True:
+        shell = [
+            arguments["command"]
+            for path in paths
+            for _, name, arguments, succeeded in native_tool_calls(path)
+            if name in {"bash", "shell", "shell_command", "exec_command"}
+            and succeeded
+            and isinstance(arguments.get("command"), str)
+        ]
+        actions = iter(re.findall(r"\bchat\s+(inbox|details|ack|reply)\b", "\n".join(shell)))
+        if all(action in actions for action in expected_commands):
+            break
+        if time.monotonic() >= deadline:
+            raise LabError(
+                "Native records lack a successful ordered inbox, details, ack, and reply sequence"
+            )
+        time.sleep(1)
+
+    deliveries = cccc_json(
+        meta, "a", ["chat", "deliveries", "--event-ref", request["event_ref"], "--limit", "100"]
+    )
+    recipient = [
+        row for row in deliveries["deliveries"] if row.get("actor_id") == meta["actors"]["b"]
+    ]
+    if not any(
+        row.get("record_kind") == "notice" and row.get("notice", {}).get("outcome") == "accepted"
+        for row in recipient
+    ):
+        raise LabError("Provider did not confirm an ordinary notice handoff")
+    if not any(
+        row.get("inbox_state") == "available_read" and row.get("retrieved") is True
+        for row in recipient
+    ):
+        raise LabError("Provider did not record the selected body retrieval and acknowledgment")
+    print(
+        json.dumps(
+            {
+                "status": "passed",
+                "native_notice_id": notice_id,
+                "native_notice_bytes": len(notice_text.encode()),
+                "request_event_id": event_id,
+                "native_reply_event_id": replies[0]["id"],
+                "native_reply_parent": replies[0]["data"]["reply_to"],
+                "agent_authored_read": True,
+                "agent_authored_acknowledgment": True,
+                "provider_notice_handoff": True,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -989,94 +1053,6 @@ def command_scan(args: argparse.Namespace) -> int:
             },
             indent=2,
             sort_keys=True,
-        )
-    )
-    return 0
-
-
-def command_verify_batch(args: argparse.Namespace) -> int:
-    """Verify the exact batch from the recipient's native user-message transcript."""
-
-    meta = load_meta(args.run_meta)
-    run_dir, _ = role_run(meta, "b")
-    candidates: list[tuple[str, str]] = []
-    for path in session_files(run_dir, main_only=True):
-        for message_id, text in native_user_messages(path):
-            if _REQUEST_BEGIN in text and any(token in text for token in args.tokens):
-                candidates.append((message_id, text))
-    selected: list[tuple[str, str, str, list[dict[str, Any]]]] = []
-    for native_id, text in candidates:
-        if text.count(_REQUEST_BEGIN) != 1 or text.count(_REQUEST_END) != 1:
-            continue
-        header, _, content = text.partition(_REQUEST_BEGIN)
-        try:
-            entries = json.loads(content.split(_REQUEST_END, 1)[0])["messages"]
-        except (TypeError, ValueError, KeyError):
-            continue
-        if not isinstance(entries, list) or not any(
-            isinstance(entry, dict)
-            and entry.get("mode") == "request_reply"
-            and isinstance(entry.get("text"), str)
-            and any(token in entry["text"] for token in args.tokens)
-            for entry in entries
-        ):
-            continue
-        selected.append((native_id, text, header, entries))
-    if len(selected) != 1:
-        raise LabError(f"Expected one native request for the selected batch, found {len(selected)}")
-    native_id, text, header, entries = selected[0]
-    binding = str(meta["bindings"]["b"]["binding_id"])
-    private_markers = ("binding_id=", "event_id=", "event_ref=", "connection_token=")
-    if (
-        binding in text
-        or any(marker in text for marker in private_markers)
-        or header.count(str(meta["gateways"]["b"])) != 1
-    ):
-        raise LabError("The selected request header exposes private routing or repeats its URL")
-    if not isinstance(entries, list) or len(entries) != len(args.tokens):
-        raise LabError("The selected request fence does not contain the expected count")
-    handles: set[str] = set()
-    history = cccc_json(meta, "a", ["chat", "history", "--limit", "100"])
-    proofs: list[dict[str, Any]] = []
-    for entry, token in zip(entries, args.tokens, strict=True):
-        requests, _ = matching_events(history, meta, token)
-        if len(requests) != 1:
-            raise LabError("Expected one original native request for each batch entry")
-        request = requests[0]
-        if (
-            entry["text"] != request["data"]["text"]
-            or entry["sender"] != meta["actors"]["a"]
-            or entry["timestamp"] != request["ts"]
-            or entry["mode"] != "request_reply"
-            or not entry["handle"].startswith("msg_")
-            or str(request.get("event_ref") or "") in text
-            or str(request.get("id") or "") in text
-        ):
-            raise LabError("The selected batch has unexpected order, attribution, or handles")
-        handles.add(entry["handle"])
-        proofs.append(
-            {
-                "event_id": request["id"],
-                "sender": entry["sender"],
-                "timestamp": entry["timestamp"],
-                "mode": entry["mode"],
-                "handle": entry["handle"],
-                "token": token,
-            }
-        )
-    if len(handles) != len(entries):
-        raise LabError("The batch reuses a message handle")
-    print(
-        json.dumps(
-            {
-                "status": "passed",
-                "native_message_id": native_id,
-                "fence_count": 1,
-                "message_count": len(entries),
-                "header": header.strip(),
-                "entries": proofs,
-            },
-            indent=2,
         )
     )
     return 0
@@ -1391,19 +1367,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, handler in (
         ("doctor", command_doctor),
-        ("verify", command_verify),
         ("audit", command_audit),
         ("stop", command_stop),
     ):
         command = commands.add_parser(name)
         command.add_argument("--run-meta", type=Path, required=True)
-        if name == "verify":
-            command.add_argument("--token", required=True)
-            command.add_argument("--reply-contains")
-            command.add_argument("--expected-attempts", default="accepted")
-            command.add_argument("--allow-no-reply", action="store_true")
-            command.add_argument("--timeout", type=float, default=300)
-            command.add_argument("--interval", type=float, default=1)
         command.set_defaults(handler=handler)
 
     prompt = commands.add_parser("prompt")
@@ -1441,10 +1409,12 @@ def build_parser() -> argparse.ArgumentParser:
     delivery.add_argument("--timeout", type=float, default=60)
     delivery.set_defaults(handler=command_delivery)
 
-    batch = commands.add_parser("verify-batch")
-    batch.add_argument("--run-meta", type=Path, required=True)
-    batch.add_argument("--tokens", nargs="+", required=True)
-    batch.set_defaults(handler=command_verify_batch)
+    inbox = commands.add_parser("verify-inbox")
+    inbox.add_argument("--run-meta", type=Path, required=True)
+    inbox.add_argument("--token", required=True)
+    inbox.add_argument("--reply-contains", required=True)
+    inbox.add_argument("--timeout", type=float, default=300)
+    inbox.set_defaults(handler=command_verify_inbox)
 
     inspect = commands.add_parser("cccc")
     inspect.add_argument("--run-meta", type=Path, required=True)

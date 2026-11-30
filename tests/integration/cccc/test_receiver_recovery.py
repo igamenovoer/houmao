@@ -8,6 +8,7 @@ loopback port, and disposable home. No shared development service is stopped.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ import uuid
 
 import httpx
 import pytest
+
+from tests.integration.cccc.test_receiver_provider import _BINDING_TAG, _gateway_args
 
 
 def _result(response: httpx.Response) -> dict[str, Any]:
@@ -194,28 +197,40 @@ class _Provider:
         )
 
     def lease(self, actor: str) -> dict[str, Any]:
-        """Acquire intake authority and return only the fields accepted by lease operations."""
+        """Acquire a notice-only gateway lease."""
 
-        lease = _result(self.rpc(actor, "lease.acquire"))
+        lease = _result(self.rpc(actor, "lease.acquire", _gateway_args()))
         assert lease["expires_in_seconds"] == 45
         return {key: lease[key] for key in ("lease_id", "lease_generation")}
 
-    def start_dispatch(
-        self,
-        actor: str,
-        lease: dict[str, Any],
-        offers: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Durably authorize the exact ordered members of one handoff."""
+    def status(self, actor: str, lease: dict[str, Any]) -> dict[str, Any]:
+        """Read the authoritative counts and notice coverage."""
+
+        return _result(self.rpc(actor, "chat.inbox.status", {**lease, "binding_tag": _BINDING_TAG}))
+
+    def inbox(self, actor: str) -> dict[str, Any]:
+        """List the actor's retained unread chat without consuming it."""
+
+        return _result(self.rpc(actor, "chat.inbox.list", {"binding_tag": _BINDING_TAG}))
+
+    def start_dispatch(self, actor: str, lease: dict[str, Any]) -> dict[str, Any]:
+        """Durably authorize one notice for the current arrival watermark."""
 
         args = {
             **lease,
+            "binding_tag": _BINDING_TAG,
             "dispatch_id": uuid.uuid4().hex,
-            "attempt_ids": [offer["attempt_id"] for offer in offers],
+            "watermark": self.status(actor, lease)["watermark"],
         }
-        result = _result(self.rpc(actor, "lease.start", args))
-        assert result["outcome"] == "started" and result["attempt_ids"] == args["attempt_ids"]
-        return {**lease, "dispatch_id": args["dispatch_id"]}
+        result = _result(self.rpc(actor, "chat.notice.start", args))
+        assert result["outcome"] == "started" and result["watermark"] == args["watermark"]
+        return args
+
+    def settle(self, actor: str, dispatch: dict[str, Any], outcome: str) -> httpx.Response:
+        """Settle a registered notice without repeating its start-only argument."""
+
+        args = {key: value for key, value in dispatch.items() if key != "watermark"}
+        return self.rpc(actor, "chat.notice.settle", {**args, "outcome": outcome})
 
     def send(self, *recipients: str) -> str:
         """Store a fresh sender-authored source event and return its durable identity."""
@@ -266,50 +281,54 @@ def provider() -> Iterator[_Provider]:
             instance.close()
 
 
-def test_actual_daemon_restart_retains_authority_without_replaying_offer(
+def test_actual_daemon_restart_retains_authority_without_replaying_notice(
     provider: _Provider,
 ) -> None:
-    """A SIGKILL leaves an uncertain attempt and a live lease that a replacement cannot steal."""
+    """A process crash fences an uncertain wake-up while retaining the exact unread message."""
 
     lease = provider.lease("receiver")
     event = provider.send()
-    [offer] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    started = provider.start_dispatch("receiver", lease, [offer])
+    started = provider.start_dispatch("receiver", lease)
     provider.crash()
     provider.start()
 
     assert _result(provider.rpc("receiver", "binding"))["actor_id"] == "receiver"
-    assert provider.rpc("receiver", "lease.acquire").status_code == 409
-    assert _result(provider.rpc("receiver", "lease.next", lease))["offers"] == []
-    assert provider.receipts(event)[0]["state"] == "uncertain"
-    late = {**started, "outcome": "accepted"}
-    assert provider.rpc("receiver", "lease.settle", late).status_code == 409
+    assert provider.rpc("receiver", "lease.acquire", _gateway_args()).status_code == 409
+    assert provider.inbox("receiver")["messages"][0]["event_id"] == event
+    status = provider.status("receiver", lease)
+    assert status["covered_watermark"] == status["watermark"]
+    assert provider.receipts(event)[0]["notice"]["outcome"] == "uncertain"
+    assert provider.settle("receiver", started, "accepted").status_code == 409
     retry = {"event_id": event, "actor_ids": ["receiver"]}
     assert provider.rpc("sender", "chat.retry", retry).status_code == 409
 
     _result(provider.rpc("sender", "chat.retry", {**retry, "allow_uncertain_retry": True}))
-    [replacement] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    assert replacement["event_id"] == event
-    assert replacement["attempt_id"] != offer["attempt_id"]
-    dispatch = provider.start_dispatch("receiver", lease, [replacement])
-    _result(provider.rpc("receiver", "lease.settle", {**dispatch, "outcome": "accepted"}))
-    assert [item["state"] for item in provider.receipts(event)] == ["accepted", "uncertain"]
+    assert provider.status("receiver", lease)["retry_pending"]
+    replacement = provider.start_dispatch("receiver", lease)
+    assert replacement["dispatch_id"] != started["dispatch_id"]
+    _result(provider.settle("receiver", replacement, "accepted"))
+    notices = [
+        item["notice"]["outcome"]
+        for item in provider.receipts(event)
+        if item.get("record_kind") == "notice"
+    ]
+    assert notices == ["accepted", "uncertain"]
+    assert provider.inbox("receiver")["unread_count"] == 1
     history = _result(provider.rpc("sender", "chat.history", {"event_id": event}))
     assert history["messages"][0]["id"] == event
 
 
-def test_real_lease_expiry_fences_late_acknowledgement(provider: _Provider) -> None:
+def test_real_lease_expiry_fences_late_notice_settlement(provider: _Provider) -> None:
     """Wait for the negotiated 45-second lease rather than editing retained provider state."""
 
     started = time.monotonic()
     lease = provider.lease("receiver")
     event = provider.send()
-    [offer] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    dispatch = provider.start_dispatch("receiver", lease, [offer])
-    assert provider.rpc("receiver", "lease.acquire").status_code == 409
+    dispatch = provider.start_dispatch("receiver", lease)
+    assert provider.rpc("receiver", "lease.acquire", _gateway_args()).status_code == 409
     deadline = started + 50
     while time.monotonic() < deadline:
-        response = provider.rpc("receiver", "lease.acquire")
+        response = provider.rpc("receiver", "lease.acquire", _gateway_args())
         if response.status_code == 200:
             replacement = _result(response)
             break
@@ -319,77 +338,99 @@ def test_real_lease_expiry_fences_late_acknowledgement(provider: _Provider) -> N
         raise AssertionError("The negotiated receiver lease did not expire")
     assert time.monotonic() - started >= 44.5
     assert replacement["lease_generation"] > lease["lease_generation"]
-    late = {**dispatch, "outcome": "accepted"}
-    assert provider.rpc("receiver", "lease.settle", late).status_code == 409
-    new_lease = {key: replacement[key] for key in ("lease_id", "lease_generation")}
-    assert _result(provider.rpc("receiver", "lease.next", new_lease))["offers"] == []
-    assert provider.receipts(event)[0]["state"] == "uncertain"
+    assert provider.settle("receiver", dispatch, "accepted").status_code == 409
+    assert provider.inbox("receiver")["unread_count"] == 1
+    assert provider.receipts(event)[0]["notice"]["outcome"] == "uncertain"
 
 
 def test_grant_revocation_retires_authority_without_replay(provider: _Provider) -> None:
-    """An operator can retire an issued grant while preserving source and terminal receipt."""
+    """Grant rotation preserves inbox data and an unsettled notice's uncertainty."""
 
     lease = provider.lease("receiver")
     event = provider.send()
-    [offer] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    provider.start_dispatch("receiver", lease, [offer])
+    provider.start_dispatch("receiver", lease)
     grant = provider.m_grants["receiver"]
     _result(provider.client.delete("/api/v1/external-receiver/v2/grants/" + grant["grant_id"]))
     assert provider.rpc("receiver", "binding", grant=grant).status_code == 401
     provider.issue_grant("receiver")
     replacement = provider.lease("receiver")
-    assert _result(provider.rpc("receiver", "lease.next", replacement))["offers"] == []
-    assert provider.receipts(event)[0]["state"] == "uncertain"
+    assert provider.status("receiver", replacement)["unread_count"] == 1
+    assert provider.receipts(event)[0]["notice"]["outcome"] == "uncertain"
 
 
 def test_actor_recreation_invalidates_previous_registration(provider: _Provider) -> None:
-    """A reused Actor name gets a new generation and cannot inherit the old credential."""
+    """A reused Actor name gets a new generation and cannot inherit the old receipt."""
 
     old = provider.m_grants["receiver"]
-    lease = provider.lease("receiver")
+    provider.lease("receiver")
     event = provider.send()
-    _result(provider.rpc("receiver", "lease.next", lease))
+    args = {"binding_tag": _BINDING_TAG, "event_id": event}
+    final_page = _result(provider.rpc("receiver", "chat.inbox.details", args))
     _result(provider.client.delete(f"/api/v1/groups/{provider.group}/actors/receiver"))
     new = provider.add_actor("receiver")
     assert new["actor_generation"] != old["actor_generation"]
     assert provider.rpc("receiver", "binding", grant=old).status_code in {401, 422}
     replacement = provider.lease("receiver")
-    assert _result(provider.rpc("receiver", "lease.next", replacement))["offers"] == []
+    assert provider.status("receiver", replacement)["unread_count"] == 0
+    request = {"binding_tag": _BINDING_TAG, "receipt": final_page["receipt"]}
+    assert provider.rpc("receiver", "chat.inbox.ack", request).status_code == 409
     assert provider.receipts(event)[0]["actor_generation"] == old["actor_generation"]
 
 
-def test_partial_delivery_and_repeated_acknowledgement_are_recipient_scoped(
-    provider: _Provider,
-) -> None:
-    """One accepted handoff survives a repeated acknowledgement and another recipient's refusal."""
+def test_recreated_sender_cannot_retry_previous_registration_event(provider: _Provider) -> None:
+    """Native visibility fences the previous sender before retry authority is considered."""
 
-    leases = {actor: provider.lease(actor) for actor in ("receiver", "other")}
-    event = provider.send("receiver", "other")
-    offers = {
-        actor: _result(provider.rpc(actor, "lease.next", lease))["offers"][0]
-        for actor, lease in leases.items()
-    }
-    for actor, outcome in (("receiver", "accepted"), ("other", "refused")):
-        dispatch = provider.start_dispatch(actor, leases[actor], [offers[actor]])
-        arguments = {**dispatch, "outcome": outcome}
-        _result(provider.rpc(actor, "lease.settle", arguments))
-        # Treat the first successful HTTP response as lost, then repeat only settlement.
-        _result(provider.rpc(actor, "lease.settle", arguments))
-        assert _result(provider.rpc(actor, "lease.next", leases[actor]))["offers"] == []
-    assert {item["actor_id"]: item["state"] for item in provider.receipts(event)} == {
-        "receiver": "accepted",
-        "other": "refused",
-    }
-    assert (
-        provider.rpc(
-            "sender", "chat.retry", {"event_id": event, "actor_ids": ["receiver"]}
-        ).status_code
-        == 409
+    lease = provider.lease("receiver")
+    event = provider.send()
+    notice = provider.start_dispatch("receiver", lease)
+    _result(provider.settle("receiver", notice, "refused"))
+    old = provider.m_grants["sender"]
+    _result(provider.client.delete(f"/api/v1/groups/{provider.group}/actors/sender"))
+    replacement = provider.add_actor("sender")
+    assert replacement["actor_generation"] != old["actor_generation"]
+    provider.lease("sender")
+    response = provider.rpc(
+        "sender",
+        "chat.retry",
+        {"event_id": event, "actor_ids": ["receiver"], "binding_tag": _BINDING_TAG},
     )
-    _result(provider.rpc("sender", "chat.retry", {"event_id": event, "actor_ids": ["other"]}))
-    [fresh] = _result(provider.rpc("other", "lease.next", leases["other"]))["offers"]
-    assert fresh["attempt_id"] != offers["other"]["attempt_id"]
-    assert _result(provider.rpc("receiver", "lease.next", leases["receiver"]))["offers"] == []
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "event_not_found"
+    assert provider.status("receiver", lease)["retry_pending"] is False
+
+
+def test_lost_ack_and_detail_responses_are_recipient_scoped(provider: _Provider) -> None:
+    """Retry the same exact receipt after a crash while another recipient stays unread."""
+
+    provider.lease("receiver")
+    provider.lease("other")
+    event = provider.send("receiver", "other")
+    detail_args = {"binding_tag": _BINDING_TAG, "event_id": event, "max_bytes": 1024}
+    ignored = provider.rpc("receiver", "chat.inbox.details", detail_args)
+    assert ignored.status_code == 200
+    assert provider.inbox("receiver")["unread_count"] == 1
+    page = _result(provider.rpc("receiver", "chat.inbox.details", detail_args))
+    assert page["text"] == "synthetic recovery payload" and page["complete"]
+    receipt = {"binding_tag": _BINDING_TAG, "receipt": page["receipt"]}
+    assert provider.rpc("other", "chat.inbox.ack", receipt).status_code == 409
+
+    def acknowledge(_: int) -> int:
+        """Return only the status of each repeated exact acknowledgment."""
+
+        return provider.rpc("receiver", "chat.inbox.ack", receipt).status_code
+
+    # Drop both responses, then test recovery of the one durable read transition.
+    with ThreadPoolExecutor(max_workers=2) as callers:
+        assert list(callers.map(acknowledge, range(2))) == [200, 200]
+    provider.crash()
+    provider.start()
+    assert _result(provider.rpc("receiver", "chat.inbox.ack", receipt))["event_id"] == event
+    assert provider.inbox("receiver")["unread_count"] == 0
+    assert provider.inbox("other")["unread_count"] == 1
+    assert {item["actor_id"]: item["inbox_state"] for item in provider.receipts(event)} == {
+        "receiver": "available_read",
+        "other": "available_unread",
+    }
 
 
 def test_group_stop_retires_intake_without_controlling_external_body(provider: _Provider) -> None:
@@ -399,12 +440,13 @@ def test_group_stop_retires_intake_without_controlling_external_body(provider: _
     try:
         lease = provider.lease("receiver")
         event = provider.send()
-        [offer] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-        provider.start_dispatch("receiver", lease, [offer])
+        provider.start_dispatch("receiver", lease)
         _result(provider.client.post(f"/api/v1/groups/{provider.group}/stop"))
         assert body.poll() is None
         assert provider.rpc("receiver", "lease.renew", lease).status_code == 503
-        assert provider.receipts(event)[0]["state"] == "uncertain"
+        row = provider.receipts(event)[0]
+        assert row["notice"]["outcome"] == "uncertain"
+        assert row["inbox_state"] == "available_unread"
         snapshot = json.dumps(_result(provider.client.get(f"/api/v1/groups/{provider.group}")))
         assert '"external_receiver": true' in snapshot
         assert '"command": []' in snapshot
@@ -425,79 +467,122 @@ def test_first_delivery_recovers_from_chat_commit_before_state_projection(
     before = state_path.read_bytes()
     event = provider.send()
     original = provider.receipts(event)[0]
-    assert original["state"] == "pending"
+    assert original["inbox_state"] == "available_unread"
     provider.crash()
     state_path.write_bytes(before)
     provider.start()
-    [offer] = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    assert offer["event_id"] == event and offer["attempt_id"] == original["attempt_id"]
-    assert _result(provider.rpc("receiver", "lease.next", lease))["offers"] == []
+    assert provider.inbox("receiver")["messages"][0]["event_id"] == event
+    assert provider.receipts(event) == [original]
     _result(provider.rpc("receiver", "lease.release", lease))
     replacement = provider.lease("receiver")
-    [resumed] = _result(provider.rpc("receiver", "lease.next", replacement))["offers"]
-    assert resumed["attempt_id"] == original["attempt_id"]
-    assert (
-        provider.rpc(
-            "receiver",
-            "lease.start",
-            {
-                **lease,
-                "dispatch_id": uuid.uuid4().hex,
-                "attempt_ids": [offer["attempt_id"]],
-            },
-        ).status_code
-        == 409
-    )
+    assert provider.status("receiver", replacement)["unread_count"] == 1
+    assert provider.receipts(event) == [original]
+    denied = provider.rpc("receiver", "chat.inbox.status", {**lease, "binding_tag": _BINDING_TAG})
+    assert denied.status_code == 409
 
 
-def test_exact_batch_start_defer_and_settlement_are_fenced(provider: _Provider) -> None:
-    """Settling one admitted batch preserves exact membership across readiness races."""
+def test_notice_start_defer_and_settlement_are_fenced(provider: _Provider) -> None:
+    """A definite refusal can resume under a fresh count and cannot settle the old start."""
 
     lease = provider.lease("receiver")
     events = [provider.send(), provider.send()]
-    offers = _result(provider.rpc("receiver", "lease.next", lease))["offers"]
-    assert [item["event_id"] for item in offers] == events
-    first = provider.start_dispatch("receiver", lease, offers)
-    same_request = {**first, "attempt_ids": [item["attempt_id"] for item in offers]}
-    assert _result(provider.rpc("receiver", "lease.start", same_request))["outcome"] == "started"
-    assert (
-        provider.rpc(
-            "receiver",
-            "lease.start",
-            {
-                **first,
-                "attempt_ids": same_request["attempt_ids"][:1],
-            },
-        ).status_code
-        == 409
-    )
-    deferred = {**first, "outcome": "deferred"}
-    _result(provider.rpc("receiver", "lease.settle", deferred))
-    _result(provider.rpc("receiver", "lease.settle", deferred))
-    assert (
-        provider.rpc(
-            "receiver",
-            "lease.start",
-            {
-                **lease,
-                "dispatch_id": uuid.uuid4().hex,
-                "attempt_ids": same_request["attempt_ids"][:1],
-            },
-        ).status_code
-        == 409
-    )
-    second = provider.start_dispatch("receiver", lease, offers)
+    first = provider.start_dispatch("receiver", lease)
+    replay = _result(provider.rpc("receiver", "chat.notice.start", first))
+    assert replay["outcome"] == "started" and replay["unread_count"] == 2
+    altered = {**first, "watermark": first["watermark"] - 1}
+    assert provider.rpc("receiver", "chat.notice.start", altered).status_code == 409
+    original = _result(provider.settle("receiver", first, "deferred"))
+    assert _result(provider.settle("receiver", first, "deferred")) == original
+    events.append(provider.send())
+    second = provider.start_dispatch("receiver", lease)
     assert second["dispatch_id"] != first["dispatch_id"]
-    assert (
-        provider.rpc("receiver", "lease.settle", {**first, "outcome": "accepted"}).status_code
-        == 409
-    )
-    settled = _result(provider.rpc("receiver", "lease.settle", {**second, "outcome": "accepted"}))
-    assert settled["attempt_ids"] == same_request["attempt_ids"]
-    assert [provider.receipts(event)[0]["state"] for event in events] == ["accepted", "accepted"]
+    assert second["watermark"] > first["watermark"]
+    assert provider.settle("receiver", first, "accepted").status_code == 409
+    settled = _result(provider.settle("receiver", second, "accepted"))
+    assert settled["unread_count"] == 3
     provider.crash()
     provider.start()
-    assert [provider.receipts(event)[0]["state"] for event in events] == ["accepted", "accepted"]
+    assert provider.status("receiver", lease)["covered_watermark"] == second["watermark"]
+    assert [provider.receipts(event)[0]["notice"]["outcome"] for event in events] == [
+        "accepted",
+        "accepted",
+        "accepted",
+    ]
+    assert provider.inbox("receiver")["unread_count"] == 3
+
+
+def test_legacy_receiver_image_imports_only_pending_chat(provider: _Provider) -> None:
+    """Restart from legacy receiver state without replaying historical exposure."""
+
+    dispositions = {
+        "pending": ("pending", None, "available_unread"),
+        "accepted": ("accepted", None, "unknown"),
+        "acknowledged": ("gateway_tool_read", None, "available_read"),
+        "uncertain": ("uncertain", "handoff_timeout", "unknown"),
+        "expired": ("failed", "pending_expired", "retention_expired"),
+    }
+    events = {provider.send(): disposition for disposition in dispositions.values()}
+    state_path = (
+        provider.m_root / "data" / "groups" / provider.group / "state" / "external_receiver.json"
+    )
+    provider.crash()
+    state = json.loads(state_path.read_bytes())
+    state.pop("inbox_key")
+    state.pop("inbox_notices")
+    for attempt in state["attempts"]:
+        prior_state, error, _ = events[attempt["event_id"]]
+        attempt.pop("inbox")
+        attempt["state"] = prior_state
+        attempt["error_code"] = error
+    state_path.write_text(json.dumps(state))
+    provider.start()
+
+    lease = provider.lease("receiver")
+    [pending] = provider.inbox("receiver")["messages"]
+    assert pending["event_id"] == next(iter(events))
+    assert provider.status("receiver", lease)["unread_count"] == 1
+    for event, (old_state, old_error, inbox_state) in events.items():
+        [record] = provider.receipts(event)
+        assert (record["state"], record["error_code"], record["inbox_state"]) == (
+            old_state,
+            old_error,
+            inbox_state,
+        )
+        visible = _result(provider.rpc("receiver", "chat.history", {"event_id": event}))
+        assert visible["messages"][0]["id"] == event
+    provider.crash()
+    provider.start()
+    assert provider.status("receiver", lease)["unread_count"] == 1
+    legacy_uncertain = next(event for event, entry in events.items() if entry[0] == "uncertain")
+    args = {
+        "event_id": legacy_uncertain,
+        "actor_ids": ["receiver"],
+        "allow_uncertain_retry": True,
+    }
+    unleased = provider.rpc("sender", "chat.retry", {**args, "binding_tag": _BINDING_TAG})
+    assert unleased.status_code == 409
+    assert unleased.json()["error"]["code"] == "receiver_lease_lost"
+    provider.lease("sender")
+    managed = provider.rpc("sender", "chat.retry", {**args, "binding_tag": _BINDING_TAG})
+    assert managed.status_code == 409
+    assert managed.json()["error"]["code"] == "inbox_retry_conflict"
+    assert provider.status("receiver", lease)["unread_count"] == 1
+    assert len(provider.receipts(legacy_uncertain)) == 1
+
+    direct_retry = _result(provider.rpc("sender", "chat.retry", args))
+    assert any(record["state"] == "pending" for record in direct_retry["deliveries"])
+    _result(provider.rpc("receiver", "lease.release", lease))
+    direct = _result(
+        provider.rpc("receiver", "lease.acquire", {"transport": "pull", "receiver": "direct"})
+    )
+    offers = _result(
+        provider.rpc(
+            "receiver",
+            "lease.next",
+            {key: direct[key] for key in ("lease_id", "lease_generation")},
+        )
+    )["offers"]
+    assert [offer["event_id"] for offer in offers] == [pending["event_id"], legacy_uncertain]
 
 
 def test_direct_receipt_expiry_fences_old_generation_and_leaves_no_replay(
@@ -529,8 +614,9 @@ def test_direct_receipt_expiry_fences_old_generation_and_leaves_no_replay(
     expired = provider.rpc("receiver", "chat.ack", receipt)
     assert expired.status_code == 422 and expired.json()["error"]["code"] == "receipt_expired"
     new_lease = provider.lease("receiver")
-    assert _result(provider.rpc("receiver", "lease.next", new_lease))["offers"] == []
-    assert provider.receipts(event)[0]["state"] == "uncertain"
+    assert provider.status("receiver", new_lease)["unread_count"] == 1
+    row = provider.receipts(event)[0]
+    assert row["state"] == "uncertain" and row["inbox_state"] == "available_unread"
     _result(provider.client.delete(f"/api/v1/groups/{provider.group}/actors/receiver"))
     provider.add_actor("receiver")
     assert provider.rpc("receiver", "chat.ack", receipt).status_code == 404
@@ -563,6 +649,7 @@ def test_pending_capacity_and_age_have_distinct_provider_receipts(provider: _Pro
     refused = provider.send()
     receipt = provider.receipts(refused)[0]
     assert receipt["state"] == "refused" and receipt["error_code"] == "pending_capacity"
+    assert receipt["inbox_state"] == "retention_refused"
     provider.crash()
 
     state = json.loads(state_path.read_bytes())
@@ -577,3 +664,4 @@ def test_pending_capacity_and_age_have_distinct_provider_receipts(provider: _Pro
     provider.start()
     receipt = provider.receipts(event)[0]
     assert receipt["state"] == "failed" and receipt["error_code"] == "pending_expired"
+    assert receipt["inbox_state"] == "retention_expired"

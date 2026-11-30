@@ -34,18 +34,15 @@ from houmao_cccc.configuration import (
     valid_group_assertion,
 )
 from houmao_cccc.direct import invoke_direct, load_direct_profile
-from houmao_cccc.models import (
-    JSON_OBJECT,
-    QUEUE_MAX_WAIT_SECONDS,
-    QUEUE_OPERATION_ID_PATTERN,
-    QUEUE_TOKEN_MAX_LENGTH,
-)
+from houmao_cccc.models import JSON_OBJECT, QUEUE_TOKEN_MAX_LENGTH
 
 
 _INSTANCE_PATTERN = r"[a-z][a-z0-9-]{0,62}"
 _PLUGIN_ROUTE = re.compile(rf"^/v1/plugins/{_INSTANCE_PATTERN}(?:/|$)")
 _MESSAGE_HANDLE = re.compile(rf"msg_(?P<instance>{_INSTANCE_PATTERN})\.[A-Za-z0-9_-]{{1,128}}")
+_INBOX_RECEIPT = re.compile(rf"ack_(?P<instance>{_INSTANCE_PATTERN})\.[A-Za-z0-9_.~-]+")
 _OPTION_NAME = re.compile(r"--?[A-Za-z][A-Za-z0-9-]{0,63}")
+_INBOX_MAX_BYTES = 1048576
 _GATEWAY_URL_GUIDANCE = (
     "Use the gateway base URL, such as http://127.0.0.1:43000, with --gateway-url. "
     "Select the plugin with --instance."
@@ -53,23 +50,38 @@ _GATEWAY_URL_GUIDANCE = (
 _HISTORY_GUIDANCE = "Select the exact message in authorized CCCC chat history."
 _GATEWAY_GROUP_GUIDANCE = "Select the intended Group with --gateway-url and --instance."
 _DIRECT_GROUP_GUIDANCE = "Select a --direct-profile for the intended Group."
-_COMMON_COMMANDS = """\
+_INBOX_GUIDE = """\
+  houmao-cccc chat inbox
+  houmao-cccc chat details --handle "$HANDLE"
+  houmao-cccc chat ack --receipt "$RECEIPT"
+  houmao-cccc chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Reviewed.'
+
+  Select a handle from the inbox, or event.handle from your send result.
+  Use the receipt from the final detail page to acknowledge an inbox message.
+  Use a fresh reply ID for each new reply and reuse it to retry that reply.
+"""
+_COMMON_COMMANDS = (
+    """\
 Gateway commands (verified managed self):
   houmao-cccc binding
   houmao-cccc members --group "$GROUP_ID"
-  houmao-cccc chat send --connection-token "$CONNECTION_TOKEN" --to "$ACTOR_ID" --operation-id "$SEND_ID" --text 'Please review this.'
-  houmao-cccc chat reply --handle "$HANDLE" --operation-id "$REPLY_ID" --text 'Reviewed.'
+  houmao-cccc chat send --to "$ACTOR_ID" --operation-id "$SEND_ID" --text 'Please review this.'
   houmao-cccc chat history --limit 20
   houmao-cccc chat deliveries --handle "$HANDLE"
+"""
+    + _INBOX_GUIDE
+    + """
 
-  The instance selects the Group. Use the connection_token from members.
-  Take the handle from the incoming request or event.handle from your send.
+  The instance selects the Group. Chat history shows the visible conversation.
+  Chat inbox shows the addressed unread messages. Send resolves its connection
+  token from members unless you supply an explicit --connection-token.
   For explicit gateway selection, place --gateway-url, --instance and any
   required --signer-binding before the command.
 
 Direct commands (explicit Actor profile):
   houmao-cccc --direct-profile "$PROFILE" members --group "$GROUP_ID"
   houmao-cccc --direct-profile "$PROFILE" chat pull
+  houmao-cccc --direct-profile "$PROFILE" chat ack --receipt "$RECEIPT"
   houmao-cccc --direct-profile "$PROFILE" chat reply --event-ref "$EVENT_REF" --operation-id "$REPLY_ID" --text 'Reviewed.'
   houmao-cccc --direct-profile "$PROFILE" chat deliveries --event-id "$EVENT_ID"
 
@@ -77,6 +89,7 @@ Direct commands (explicit Actor profile):
   native event ID from chat history or a send result. Unmanaged direct
   callers must also set --agent-id before the command.
 """
+)
 
 
 class _CliInputError(ValueError):
@@ -102,10 +115,12 @@ class _ArgumentParser(argparse.ArgumentParser):
 
         self._exit_usage("invalid_usage")
 
-    def _exit_usage(self, code: str, option: str | None = None) -> NoReturn:
+    def _exit_usage(
+        self, code: str, option: str | None = None, *, guidance: str | None = None
+    ) -> NoReturn:
         """Emit only a fixed message and a safe option identifier."""
 
-        detail = {"error_code": code, "guidance": f"Run {self.prog} --help."}
+        detail = {"error_code": code, "guidance": guidance or f"Run {self.prog} --help."}
         if option is not None and _OPTION_NAME.fullmatch(option):
             detail["option"] = option
         self.exit(2, json.dumps(detail) + "\n")
@@ -121,7 +136,16 @@ class _ArgumentParser(argparse.ArgumentParser):
             option = remaining[0].partition("=")[0]
             if not _OPTION_NAME.fullmatch(option):
                 self._exit_usage("invalid_usage")
-            self._exit_usage("unsupported_option", option)
+            command = self.prog
+            action = getattr(parsed, "action", None)
+            if hasattr(parsed, "command"):
+                command += " " + parsed.command
+            if action:
+                command += " " + action
+            guidance = f"Run {command} --help."
+            if (parsed.command, action) == ("chat", "history"):
+                guidance += f" Use {self.prog} chat inbox for addressed unread messages."
+            self._exit_usage("unsupported_option", option, guidance=guidance)
         return parsed
 
 
@@ -252,13 +276,23 @@ def _parser() -> _ArgumentParser:
         item = connection.add_parser(name)
         item.add_argument("--binding-id", required=True)
     chat = commands.add_parser("chat").add_subparsers(dest="action", required=True)
-    send = chat.add_parser("send")
+    send = chat.add_parser(
+        "send",
+        description="Send chat to the selected recipients with a caller-owned operation ID.",
+    )
     _mutation_arguments(send)
     _text_arguments(send)
-    send.add_argument("--connection-token", help="Gateway connection token from members")
+    send.add_argument(
+        "--connection-token",
+        help="Explicit gateway token. By default the CLI obtains it from members.",
+    )
     send.add_argument("--to", action="append", required=True)
     send.add_argument("--mode", choices=("send", "request_reply"), default="send")
-    reply = chat.add_parser("reply")
+    reply = chat.add_parser(
+        "reply",
+        description="Reply using a handle from the gateway inbox or an event reference from direct pull. "
+        "Reuse the same operation ID when retrying the same reply.",
+    )
     _mutation_arguments(reply)
     _text_arguments(reply)
     target = reply.add_mutually_exclusive_group(required=True)
@@ -269,14 +303,30 @@ def _parser() -> _ArgumentParser:
     _target_arguments(retry)
     retry.add_argument("--to", action="append", required=True)
     retry.add_argument("--allow-uncertain-retry", action="store_true")
-    history = chat.add_parser("history")
+    history = chat.add_parser(
+        "history",
+        description="Inspect the visible conversation. Use chat inbox for addressed unread messages.",
+    )
     history.add_argument("--limit", type=int, default=50)
     history.add_argument("--cursor")
     history_target = history.add_mutually_exclusive_group()
     history_target.add_argument("--event-ref")
     history_target.add_argument("--event-id")
-    details = chat.add_parser("details")
+    inbox = chat.add_parser(
+        "inbox",
+        description="List addressed unread chat headers on the selected managed gateway.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_INBOX_GUIDE,
+    )
+    inbox.add_argument("--limit", type=int, help="Maximum number of headers to return")
+    inbox.add_argument("--max-bytes", type=int, help="Response byte budget")
+    inbox.add_argument("--cursor", help="Continuation from the preceding inbox page")
+    details = chat.add_parser(
+        "details", description="Read a bounded body page for one Actor-visible chat message."
+    )
     details.add_argument("--handle", required=True)
+    details.add_argument("--max-bytes", type=int, help="Response byte budget")
+    details.add_argument("--cursor", help="Continuation from the preceding body page")
     deliveries = chat.add_parser(
         "deliveries",
         description="List delivery attempts for one event, newest first by creation. "
@@ -298,20 +348,13 @@ def _parser() -> _ArgumentParser:
     pull = chat.add_parser("pull", help="Claim one direct pull batch")
     pull.add_argument("--limit", type=int)
     pull.add_argument("--max-bytes", type=int)
-    peek = chat.add_parser("peek", help="Inspect staged gateway chat in the current turn")
-    peek.add_argument("--min-messages", type=int, help="Minimum eligible messages to wait for")
-    peek.add_argument(
-        "--wait-seconds",
-        type=float,
-        help=f"Wait up to this many seconds (0 to {QUEUE_MAX_WAIT_SECONDS})",
+    ack = chat.add_parser(
+        "ack",
+        description="Acknowledge one gateway inbox message or an exact batch from direct pull.",
     )
-    pop = chat.add_parser("pop", help="Claim the gateway-selected whole batches from peek")
-    pop.add_argument("--snapshot", required=True, help="Exact snapshot token from chat peek")
-    _mutation_arguments(pop)
-    result = chat.add_parser("pop-result", help="Recover a recorded gateway pop by operation ID")
-    result.add_argument("--operation-id", required=True)
-    ack = chat.add_parser("ack", help="Acknowledge a gateway pop or direct pull receipt")
-    ack.add_argument("--receipt", required=True)
+    ack.add_argument(
+        "--receipt", required=True, help="Receipt from the final detail page or direct pull"
+    )
     _mail_arguments(commands)
     return parser
 
@@ -417,51 +460,42 @@ def _mail_request(
     return "POST", "/mail/" + action, body
 
 
-def _queue_request(
+def _inbox_request(
     action: str, arguments: argparse.Namespace, *, direct: bool
 ) -> tuple[str, str, dict[str, JsonValue]]:
-    """Build one queue operation without switching authority or starting direct intake."""
+    """Build a scoped inbox request or an explicit direct acknowledgment."""
 
     if action == "ack":
         receipt = cast(str, arguments.receipt)
         if not 1 <= len(receipt) <= QUEUE_TOKEN_MAX_LENGTH:
-            raise _CliInputError("invalid_receipt", "Use the exact receipt from chat pop or pull.")
-        return "POST", "/chat/ack" if direct else "/chat/queue/ack", {"receipt": receipt}
+            raise _CliInputError(
+                "invalid_receipt",
+                "Use the exact receipt from the final detail page or direct pull.",
+            )
+        return "POST", "/chat/ack", {"receipt": receipt}
     if direct:
         raise _CliInputError(
-            "gateway_queue_requires_gateway",
-            "Use the selected gateway for chat peek, pop, and pop-result. "
-            "A direct Actor profile supports chat pull.",
+            "gateway_inbox_requires_gateway",
+            "Use the selected gateway for chat inbox and details. "
+            "A direct Actor profile supports chat pull and history.",
         )
-    if action == "peek":
-        params: dict[str, JsonValue] = {}
-        minimum = cast(int | None, arguments.min_messages)
-        if minimum is not None:
-            if not 1 <= minimum <= MAX_BATCH_MESSAGES:
-                raise _CliInputError(
-                    "invalid_queue_threshold",
-                    "Use --min-messages within the selected gateway's message limit.",
-                )
-            params["min_messages"] = minimum
-        wait = cast(float | None, arguments.wait_seconds)
-        if wait is not None:
-            if not 0 <= wait <= QUEUE_MAX_WAIT_SECONDS:
-                raise _CliInputError(
-                    "invalid_queue_wait", f"Use --wait-seconds from 0 to {QUEUE_MAX_WAIT_SECONDS}."
-                )
-            params["wait_seconds"] = wait
-        return "GET", "/chat/queue", params
-    operation_id = cast(str, arguments.operation_id)
-    if not re.fullmatch(QUEUE_OPERATION_ID_PATTERN, operation_id):
-        raise _CliInputError(
-            "invalid_operation_id", "Use a URL-safe --operation-id such as a UUID."
-        )
-    if action == "pop-result":
-        return "GET", "/chat/queue/pops/" + operation_id, {}
-    snapshot = cast(str, arguments.snapshot)
-    if not 1 <= len(snapshot) <= QUEUE_TOKEN_MAX_LENGTH:
-        raise _CliInputError("invalid_snapshot", "Use the exact snapshot from chat peek.")
-    return "POST", "/chat/queue/pop", {"operation_id": operation_id, "snapshot": snapshot}
+    params: dict[str, JsonValue] = {}
+    if action == "inbox" and arguments.limit is not None:
+        if not 1 <= arguments.limit <= 100:
+            raise _CliInputError("invalid_inbox_limit", "Use --limit from 1 to 100.")
+        params["limit"] = arguments.limit
+    if arguments.max_bytes is not None:
+        if not 1 <= arguments.max_bytes <= _INBOX_MAX_BYTES:
+            raise _CliInputError(
+                "invalid_byte_budget", f"Use --max-bytes from 1 to {_INBOX_MAX_BYTES}."
+            )
+        params["max_bytes"] = arguments.max_bytes
+    if arguments.cursor is not None:
+        if not 1 <= len(arguments.cursor) <= QUEUE_TOKEN_MAX_LENGTH:
+            raise _CliInputError("invalid_cursor", "Use the exact cursor from the previous page.")
+        params["cursor"] = arguments.cursor
+    route = "/chat/inbox" if action == "inbox" else "/messages/" + quote(arguments.handle, safe="")
+    return "GET", route, params
 
 
 def _request(
@@ -501,12 +535,8 @@ def _request(
                 raise ValueError("Invalid pull byte limit")
             selected["max_bytes"] = arguments.max_bytes
         return "POST", "/chat/pull", selected
-    if action in {"peek", "pop", "pop-result", "ack"}:
-        return _queue_request(action, arguments, direct=direct)
-    if action == "details":
-        if direct:
-            raise ValueError("Inspect a direct message with chat history --event-ref")
-        return "GET", "/messages/" + quote(arguments.handle, safe=""), {}
+    if action in {"inbox", "details", "ack"}:
+        return _inbox_request(action, arguments, direct=direct)
     if action == "deliveries":
         params = _delivery_target(arguments, direct)
         if not 1 <= arguments.limit <= 100:
@@ -550,9 +580,11 @@ def _request(
         if action == "send":
             if direct and arguments.connection_token is not None:
                 raise ValueError("Direct send uses the selected Actor profile")
-            if not direct:
-                if not arguments.connection_token:
-                    raise ValueError("Gateway send requires --connection-token from members")
+            if arguments.connection_token is not None:
+                if not 1 <= len(arguments.connection_token) <= 64:
+                    raise _CliInputError(
+                        "invalid_connection_token", "Use the exact connection token from members."
+                    )
                 body["connection_token"] = arguments.connection_token
             body.update(to=arguments.to, mode=arguments.mode)
         else:
@@ -591,13 +623,21 @@ def _failure_detail(
             "invalid_provider_response",
             "incompatible_history_parameters",
             "receiver_incompatible",
-            "queue_access_unsupported",
-            "invalid_queue_threshold",
-            "invalid_queue_wait",
-            "queue_snapshot_stale",
-            "queue_claim_unknown",
-            "queue_read_expired",
+            "receiver_unavailable",
+            "chat_inbox_unsupported",
+            "cursor_stale",
+            "invalid_cursor",
+            "inbox_cursor_conflict",
+            "inbox_cursor_expired",
+            "inbox_reference_conflict",
+            "inbox_receipt_expired",
+            "receipt_not_found",
+            "receiver_lease_lost",
+            "invalid_receipt",
+            "receipt_expired",
             "receipt_scope_error",
+            "event_not_found",
+            "content_limit",
         }
         if isinstance(code, str) and code in known:
             result["error_code"] = code
@@ -609,13 +649,26 @@ def _failure_detail(
                 result["guidance"] = "Use --group once with an exact Group ID from binding."
             elif code == "invalid_delivery_target":
                 result["guidance"] = "Use exactly one --handle or --event-ref in gateway mode."
-            elif code == "queue_snapshot_stale":
-                result["guidance"] = (
-                    "Look up the original operation ID if a pop may have committed. "
-                    "Use chat peek for a new selection."
-                )
-            elif code == "queue_claim_unknown":
-                result["guidance"] = "Use chat pop-result with the original operation ID."
+            elif code in {
+                "cursor_stale",
+                "invalid_cursor",
+                "inbox_cursor_conflict",
+                "inbox_cursor_expired",
+            }:
+                result["guidance"] = "Start a fresh listing or open the message again."
+            elif (
+                code in {"receipt_expired", "inbox_receipt_expired", "receipt_not_found"}
+                and not direct
+            ):
+                result["guidance"] = "Open the same inbox message again for a fresh receipt."
+            elif code == "content_limit":
+                minimum = detail.get("minimum_bytes")
+                if (
+                    isinstance(minimum, int)
+                    and not isinstance(minimum, bool)
+                    and 1 <= minimum <= _INBOX_MAX_BYTES
+                ):
+                    result["minimum_bytes"] = minimum
         if isinstance(detail.get("retryable"), bool):
             result["retryable"] = detail["retryable"]
         outcome = detail.get("dispatch_outcome")
@@ -660,16 +713,49 @@ def run(
             return 0
         if arguments.agent_id is not None:
             raise ValueError("--agent-id selects a direct profile owner")
-        instance = _plugin_instance(arguments)
         method, route, body = _request(arguments)
-        path = "/v1/plugins/" + instance + route
-        if transport is None:
-            client = _bound_client(arguments)
-            request_started = True
-            status, raw = _shared_request(client, method, path, body)
-        else:
-            request_started = True
-            status, raw = _injected_request(transport, arguments, method, path, body)
+        namespace = "/v1/plugins/" + _plugin_instance(arguments)
+        client = _bound_client(arguments) if transport is None else None
+
+        def request(
+            verb: str, relative_path: str, payload: dict[str, JsonValue]
+        ) -> tuple[int, dict[str, JsonValue]]:
+            """Use the selected gateway authority for discovery and the operation."""
+
+            path = namespace + relative_path
+            if transport is not None:
+                return _injected_request(transport, arguments, verb, path, payload)
+            assert client is not None
+            return _shared_request(client, verb, path, payload)
+
+        supplied_token = body.get("connection_token")
+        if route == "/chat/send" and supplied_token is None:
+            try:
+                status, members = request("GET", "/members", {})
+            except ValueError:
+                discovered_token = None
+            else:
+                if not 200 <= status < 300:
+                    failure = _failure_detail(members, status, body.get("operation_id"))
+                    failure["dispatch_outcome"] = "not_sent"
+                    print(json.dumps(failure))
+                    return 1
+                discovered_token = members.get("connection_token")
+            if not isinstance(discovered_token, str) or not 1 <= len(discovered_token) <= 64:
+                print(
+                    json.dumps(
+                        {
+                            "error_code": "invalid_members_response",
+                            "dispatch_outcome": "not_sent",
+                            "operation_id": body["operation_id"],
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            body["connection_token"] = discovered_token
+        request_started = True
+        status, raw = request(method, route, body)
         if not 200 <= status < 300:
             failure = _failure_detail(
                 raw, status, body.get("operation_id", getattr(arguments, "operation_id", None))
@@ -677,8 +763,8 @@ def run(
             if method == "POST":
                 if isinstance(body.get("expected_binding_id"), str):
                     failure["expected_binding_id"] = body["expected_binding_id"]
-                if isinstance(body.get("connection_token"), str):
-                    failure["connection_token"] = body["connection_token"]
+                if isinstance(supplied_token, str):
+                    failure["connection_token"] = supplied_token
                 if (status >= 500 or status == 408) and "dispatch_outcome" not in failure:
                     failure["dispatch_outcome"] = "unknown"
             if arguments.command == "mail" and arguments.action == "read":
@@ -690,7 +776,15 @@ def run(
             print(json.dumps(failure))
             return 1
         result = JSON_OBJECT.validate_python(raw, strict=True)
-        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+        if arguments.command == "chat" and arguments.action in {"inbox", "details"}:
+            sys.stdout.buffer.write(
+                json.dumps(
+                    result, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                + b"\n"
+            )
+        else:
+            print(json.dumps(result, ensure_ascii=True, allow_nan=False))
         return 0
     except _CliInputError as exc:
         print(json.dumps({"error_code": exc.m_error_code, "message": str(exc)}), file=sys.stderr)
@@ -713,15 +807,16 @@ def run(
         connection_failure: dict[str, JsonValue] = {
             "error_code": "gateway_unavailable",
             "retryable": True,
-            "dispatch_outcome": "unknown" if method == "POST" else "not_sent",
+            "dispatch_outcome": "unknown" if request_started and method == "POST" else "not_sent",
         }
         operation_id = body.get("operation_id", getattr(arguments, "operation_id", None))
         if isinstance(operation_id, str):
             connection_failure["operation_id"] = operation_id
         if method == "POST" and isinstance(body.get("expected_binding_id"), str):
             connection_failure["expected_binding_id"] = body["expected_binding_id"]
-        if method == "POST" and isinstance(body.get("connection_token"), str):
-            connection_failure["connection_token"] = body["connection_token"]
+        supplied_token = getattr(arguments, "connection_token", None)
+        if request_started and method == "POST" and isinstance(supplied_token, str):
+            connection_failure["connection_token"] = supplied_token
         if arguments.command == "mail" and arguments.action == "read" and body:
             connection_failure["expected_binding_id"] = body["expected_binding_id"]
             connection_failure["outcome"] = "unknown"
@@ -739,8 +834,9 @@ def run(
                 invalid["operation_id"] = body["operation_id"]
             if isinstance(body.get("expected_binding_id"), str):
                 invalid["expected_binding_id"] = body["expected_binding_id"]
-            if isinstance(body.get("connection_token"), str):
-                invalid["connection_token"] = body["connection_token"]
+            supplied_token = getattr(arguments, "connection_token", None)
+            if isinstance(supplied_token, str):
+                invalid["connection_token"] = supplied_token
             if arguments.command == "mail" and arguments.action == "read":
                 invalid["expected_binding_id"] = body["expected_binding_id"]
                 invalid["outcome"] = "unknown"
@@ -751,14 +847,28 @@ def run(
 
 
 def _plugin_instance(arguments: argparse.Namespace) -> str:
-    """Route handle commands to the exact instance selected by the notification."""
+    """Route scoped targets to their issuing instance on the selected gateway."""
 
     explicit = cast(str | None, arguments.instance)
     if explicit is not None and not re.fullmatch(_INSTANCE_PATTERN, explicit):
         raise ValueError("Invalid plugin instance")
     handle = cast(str | None, getattr(arguments, "handle", None))
     if handle is None:
-        return explicit or "cccc"
+        receipt = cast(str | None, getattr(arguments, "receipt", None))
+        if receipt is None:
+            return explicit or "cccc"
+        match = _INBOX_RECEIPT.fullmatch(receipt)
+        if match is None:
+            raise _CliInputError(
+                "invalid_receipt", "Use the exact receipt from the final detail page."
+            )
+        selected = match.group("instance")
+        if explicit is not None and explicit != selected:
+            raise _CliInputError(
+                "receipt_instance_mismatch",
+                "Use the receipt with its own CCCC plugin instance.",
+            )
+        return selected
     match = _MESSAGE_HANDLE.fullmatch(handle)
     if match is None:
         raise _CliInputError("invalid_message_handle", "Use the exact message handle.")

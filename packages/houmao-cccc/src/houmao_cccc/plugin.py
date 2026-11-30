@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import hmac
 import json
 import math
@@ -14,23 +15,22 @@ import secrets
 from typing import Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from houmao.gateway.plugins import (
+    PluginChatInboxNotice,
     PluginContext,
     PluginDispatchError,
     PluginEvent,
     PluginPromptReadiness,
-    PluginRequestBinding,
-    PluginRequestMessage,
-    PluginRequestPresentation,
     plugin_route_action,
 )
 from houmao_cccc.client import ProviderClient, ProviderError
 from houmao_cccc.configuration import CcccConfiguration, valid_group_assertion, validate_credentials
-from houmao_cccc.delivery import ChatBatch, ChatOffer, DeliveryBuffer, DeliverySettings
+from houmao_cccc.delivery import DeliverySettings
+from houmao_cccc.inbox import ChatInbox
 from houmao_cccc.mail import MAIL_OPERATIONS, MailService
-from houmao_cccc.queue_access import QUEUE_OPERATIONS, QueueAccess
+from houmao_cccc.notice import ChatNoticeStatus, NoticeWindow
 from houmao_cccc.references import ReferenceCodec, ReferenceError
 
 _CHAT_OPERATIONS = frozenset(
@@ -41,9 +41,12 @@ _CHAT_OPERATIONS = frozenset(
         "lease.acquire",
         "lease.renew",
         "lease.release",
-        "lease.next",
-        "lease.start",
-        "lease.settle",
+        "chat.inbox.status",
+        "chat.inbox.list",
+        "chat.inbox.details",
+        "chat.inbox.ack",
+        "chat.notice.start",
+        "chat.notice.settle",
         "lease.notice.next",
         "lease.stream",
         "lease.outcome",
@@ -182,13 +185,13 @@ class CcccPlugin:
         self.m_session_task: asyncio.Task[None] | None = None
         self.m_operations: set[asyncio.Task[object]] = set()
         self.m_mail: MailService | None = None
-        self.m_queue: QueueAccess | None = None
+        self.m_inbox: ChatInbox | None = None
         self.m_desired: DeliverySettings = DeliverySettings()
         self.m_effective: DeliverySettings | None = None
         self.m_delivery_revision: int = 0
         self.m_delivery_change: asyncio.Event = asyncio.Event()
         self.m_rotate: asyncio.Event = asyncio.Event()
-        self.m_buffer: DeliveryBuffer | None = None
+        self.m_notice_window: NoticeWindow | None = None
         self.m_connection_token: str | None = None
         self.m_handles: dict[str, tuple[str, float]] = {}
 
@@ -201,7 +204,7 @@ class CcccPlugin:
         plugin.m_config = config
         plugin.m_desired = config.delivery
         plugin.m_mail = MailService.from_plugin(plugin)
-        plugin.m_queue = QueueAccess.from_plugin(plugin)
+        plugin.m_inbox = ChatInbox.from_plugin(plugin)
         plugin._register_routes()
         return plugin
 
@@ -308,16 +311,13 @@ class CcccPlugin:
                 self.m_provider_capabilities = capabilities
                 transport = self.m_desired.transport
                 self._require_transport(capabilities, transport)
-                limits = self._limits()
                 lease = await client.request(
                     "lease.acquire",
                     {
                         "transport": transport,
                         "receiver": "gateway",
-                        "max_offer_bytes": min(
-                            cast(int, limits["max_event_bytes"]),
-                            cast(int, limits["max_batch_bytes"]) - _OFFER_FRAME_RESERVE_BYTES,
-                        ),
+                        "chat_contract": "inbox_notices_v1",
+                        "binding_tag": self._binding_tag(),
                     },
                 )
                 _string(lease.get("lease_id"))
@@ -329,17 +329,11 @@ class CcccPlugin:
                     continue
                 self.m_lease = lease
                 self.m_effective = self.m_desired
-                self.m_buffer = DeliveryBuffer.from_settings(
-                    self.m_effective,
-                    max_count=cast(int, limits["max_batch_messages"]),
-                    max_bytes=cast(int, limits["max_batch_bytes"]),
-                )
-                assert self.m_queue is not None
-                self.m_queue.start_lease()
+                self.m_notice_window = NoticeWindow(self.m_effective)
                 self.m_connection_token = secrets.token_urlsafe(18)
                 self._report("connected")
                 self.m_session_task = asyncio.create_task(
-                    self._receive_session(client, lease, epoch, self.m_buffer)
+                    self._receive_session(client, lease, epoch, self.m_notice_window)
                 )
                 await self.m_session_task
                 rotate = self.m_rotate.is_set()
@@ -358,7 +352,7 @@ class CcccPlugin:
                 self.m_session_task = None
                 self.m_connection_token = None
                 self.m_effective = None
-                self.m_buffer = None
+                self.m_notice_window = None
                 self.m_handles.clear()
                 self._signal_delivery_change()
                 if lease is not None:
@@ -379,7 +373,9 @@ class CcccPlugin:
             or not isinstance(operations, list)
         ):
             raise ProviderError("receiver_incompatible", 503, False)
-        if not required.issubset({v for v in operations if isinstance(v, str)}):
+        if not self._supports_inbox(capabilities) or not required.issubset(
+            {v for v in operations if isinstance(v, str)}
+        ):
             raise ProviderError("receiver_incompatible", 503, False)
         limits = capabilities.get("limits")
         if not isinstance(limits, dict):
@@ -392,6 +388,10 @@ class CcccPlugin:
             "max_batch_messages",
             "max_batch_bytes",
             "max_handoff_seconds",
+            "max_inbox_messages",
+            "max_inbox_bytes",
+            "default_inbox_messages",
+            "default_inbox_bytes",
         ):
             value = limits.get(name)
             minimum = _OFFER_FRAME_RESERVE_BYTES if name == "max_batch_bytes" else 0
@@ -399,18 +399,31 @@ class CcccPlugin:
                 raise ProviderError("receiver_incompatible", 503, False)
 
     @staticmethod
-    def _require_transport(capabilities: dict[str, JsonValue], transport: str) -> None:
-        """Verify provider qualification for the requested intake transport."""
+    def _supports_inbox(capabilities: dict[str, JsonValue]) -> bool:
+        """Check the provider feature that replaces managed body offers."""
 
         features = capabilities.get("features")
+        return isinstance(features, dict) and features.get("chat_inbox_notices_v1") is True
+
+    def _inbox_qualified(self) -> bool:
+        """Expose only a complete, negotiated inbox contract."""
+
+        return self._supports_inbox(self.m_provider_capabilities)
+
+    def _binding_tag(self) -> str:
+        """Derive an opaque stable binding tag for provider decisions."""
+
+        return sha256(self._context().binding_id.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _require_transport(capabilities: dict[str, JsonValue], transport: str) -> None:
+        """Verify provider qualification for the requested notice transport."""
+
         operations = capabilities.get("operations")
-        qualifier = "chat_push_stream" if transport == "push" else "chat_batch_pull"
         if (
-            not isinstance(features, dict)
-            or features.get(qualifier) is not True
-            or features.get("chat_pending") is not True
-            or features.get("chat_batch_settlement") is not True
+            not CcccPlugin._supports_inbox(capabilities)
             or not isinstance(operations, list)
+            or "chat.inbox.status" not in operations
             or (transport == "push" and "lease.stream" not in operations)
         ):
             raise ProviderError("receiver_incompatible", 503, False)
@@ -450,20 +463,17 @@ class CcccPlugin:
         client: ProviderClient,
         lease: dict[str, JsonValue],
         epoch: int,
-        buffer: DeliveryBuffer,
+        window: NoticeWindow,
     ) -> None:
-        """Supervise intake, notices, and one orderly dispatcher on this lease."""
+        """Supervise one chat notice dispatcher and independent Mail notices."""
 
-        settings = self.m_effective
-        assert settings is not None
-        intake = self._pull if settings.transport == "pull" else self._push
-        intake_task = asyncio.create_task(intake(client, lease, epoch, buffer))
-        notices = asyncio.create_task(self._notices(client, lease, epoch, settings.transport))
-        dispatch = asyncio.create_task(self._dispatch_batches(client, lease, epoch, buffer))
+        transport = window.settings.transport
+        intake_task = asyncio.create_task(self._observe_inbox(client, lease, epoch, window))
+        notices = asyncio.create_task(self._notices(client, lease, epoch, transport))
+        dispatch = asyncio.create_task(self._dispatch_notices(client, lease, epoch, window))
         rotation = asyncio.create_task(self.m_rotate.wait())
         tasks = [
             asyncio.create_task(self._renew(client, lease, epoch)),
-            asyncio.create_task(self._seal_due_batches(buffer, epoch)),
             intake_task,
             notices,
             dispatch,
@@ -516,143 +526,67 @@ class CcccPlugin:
         except TimeoutError:
             pass
 
-    async def _seal_due_batches(self, buffer: DeliveryBuffer, epoch: int) -> None:
-        """Seal open batches on schedule even while older work awaits readiness."""
-
-        loop = asyncio.get_running_loop()
-        while self._intaking(epoch):
-            now = loop.time()
-            deadline = buffer.deadline
-            if deadline is not None and deadline <= now:
-                buffer.close_due(now)
-                self._signal_delivery_change()
-                continue
-            await self._wait_for_delivery_change(1.0 if deadline is None else deadline - now)
-
     def _intaking(self, epoch: int) -> bool:
         """Reject new work once an orderly transport rotation has been requested."""
 
         return self._current(epoch) and not self.m_rotate.is_set()
 
-    def _parse_offer(self, offer: dict[str, JsonValue], lease: dict[str, JsonValue]) -> ChatOffer:
-        """Fence a chat offer to this selected registration and live lease."""
-
-        config = self._config()
-        sequence, remaining = offer.get("sequence"), offer.get("remaining_seconds")
-        mode = offer.get("message_mode")
-        if (
-            offer.get("kind", "chat") != "chat"
-            or offer.get("group_id") != config.group_id
-            or offer.get("actor_id") != config.actor_id
-            or offer.get("actor_generation") != config.actor_generation
-            or offer.get("lease_generation") != lease.get("lease_generation")
-            or type(sequence) is not int
-            or sequence <= 0
-            or type(remaining) not in (int, float)
-            or not math.isfinite(cast(float, remaining))
-            or cast(float, remaining) <= 0
-            or not isinstance(mode, str)
-            or mode not in {"send", "request_reply"}
-        ):
-            raise ProviderError("invalid_offer", 422, False)
-        return ChatOffer(
-            attempt_id=_string(offer.get("attempt_id")),
-            event_id=_string(offer.get("event_id")),
-            sequence=sequence,
-            sender=_string(offer.get("sender")),
-            timestamp=_string(offer.get("timestamp")),
-            mode=cast(Literal["send", "request_reply"], mode),
-            text=_string(offer.get("text")),
-            expires_at=asyncio.get_running_loop().time() + cast(float, remaining),
-            size=len(json.dumps(offer, ensure_ascii=False, separators=(",", ":")).encode()),
-        )
-
-    def _stage(
-        self, lease: dict[str, JsonValue], buffer: DeliveryBuffer, offers: list[JsonValue]
-    ) -> None:
-        """Stage parsed offers atomically and signal the lease's dispatcher."""
+    @staticmethod
+    def _notice_status(result: dict[str, JsonValue]) -> ChatNoticeStatus:
+        """Validate the bounded projection before using it for dispatch."""
 
         try:
-            buffer.stage(
-                [self._parse_offer(_object(offer), lease) for offer in offers],
-                asyncio.get_running_loop().time(),
-            )
-        except ValueError:
+            return ChatNoticeStatus.model_validate(result)
+        except ValidationError:
             raise ProviderError("invalid_provider_response", 503, False) from None
-        self._signal_delivery_change()
 
-    async def _pull(
-        self,
-        client: ProviderClient,
-        lease: dict[str, JsonValue],
-        epoch: int,
-        buffer: DeliveryBuffer,
+    def _notice_arguments(self, lease: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """Anchor a notice operation to the current lease and logical binding."""
+
+        return {**self._lease_arguments(lease), "binding_tag": self._binding_tag()}
+
+    async def _observe_inbox(
+        self, client: ProviderClient, lease: dict[str, JsonValue], epoch: int, window: NoticeWindow
     ) -> None:
-        """Seal exactly one notification per scheduled provider snapshot."""
+        """Reconcile the current snapshot, then observe push or scheduled poll changes."""
 
-        lease_args = self._lease_arguments(lease)
         loop = asyncio.get_running_loop()
-        last = -math.inf
+        key = self._notice_arguments(lease)
         while self._intaking(epoch):
-            settings = self.m_effective
-            assert settings is not None
-            delay = last + settings.pull_interval - loop.time()
-            count, byte_limit = buffer.credit
-            if delay > 0 or count == 0 or byte_limit <= _OFFER_FRAME_RESERVE_BYTES:
-                await self._wait_for_delivery_change(delay if delay > 0 else 1.0)
+            result = await client.request("chat.inbox.status", key)
+            status = self._notice_status(result)
+            if window.observe(status, loop.time()):
+                self._signal_delivery_change()
+            if window.settings.transport == "pull":
+                await self._wait_for_delivery_change(window.settings.pull_interval)
                 continue
-            last = loop.time()
-            try:
-                result = await client.request(
-                    "lease.next", {**lease_args, "limit": count, "max_bytes": byte_limit}
+            assert window.observation is not None
+            async with aclosing(
+                client.offer_stream(
+                    _string(lease.get("lease_id")),
+                    cast(int | str, lease["lease_generation"]),
+                    kind="chat_notice",
+                    limit=32,
+                    max_bytes=cast(int, self._limits()["max_batch_bytes"]),
+                    after_sequence=window.observation.revision,
                 )
-            except ProviderError as exc:
-                if exc.code != "event_too_large":
-                    raise
-                continue
-            if self._intaking(epoch):
-                offers = result.get("offers")
-                if not isinstance(offers, list):
-                    raise ProviderError("invalid_provider_response", 503, False)
-                self._stage(lease, buffer, offers)
-
-    async def _push(
-        self,
-        client: ProviderClient,
-        lease: dict[str, JsonValue],
-        epoch: int,
-        buffer: DeliveryBuffer,
-    ) -> None:
-        """Grant bounded stream credit and stage each newly received offer on arrival."""
-
-        lease_id = _string(lease.get("lease_id"))
-        generation = cast(int | str, lease["lease_generation"])
-        while self._intaking(epoch):
-            limit, byte_limit = buffer.credit
-            if limit == 0 or byte_limit <= _OFFER_FRAME_RESERVE_BYTES:
-                await self._wait_for_delivery_change(1.0)
-                continue
-            before = buffer.highest_sequence
-            try:
-                async with aclosing(
-                    client.offer_stream(
-                        lease_id,
-                        generation,
-                        kind="chat",
-                        limit=limit,
-                        max_bytes=byte_limit,
-                        after_sequence=before,
-                    )
-                ) as stream:
-                    async for offer in stream:
-                        if not self._intaking(epoch):
-                            return
-                        self._stage(lease, buffer, [offer])
-            except ProviderError as exc:
-                if exc.code != "event_too_large":
-                    raise
-            if buffer.highest_sequence == before:
-                await self._wait_for_delivery_change(0.1)
+            ) as stream:
+                async for offer in stream:
+                    if not self._intaking(epoch):
+                        return
+                    config = self._config()
+                    status = self._notice_status(offer)
+                    if (
+                        offer.get("kind") != "chat_notice"
+                        or offer.get("sequence") != status.revision
+                        or offer.get("actor_id") != config.actor_id
+                        or offer.get("actor_generation") != config.actor_generation
+                        or offer.get("group_id") != config.group_id
+                        or offer.get("lease_generation") != lease["lease_generation"]
+                    ):
+                        raise ProviderError("invalid_provider_response", 503, False)
+                    if window.observe(status, loop.time()):
+                        self._signal_delivery_change()
 
     async def _notices(
         self, client: ProviderClient, lease: dict[str, JsonValue], epoch: int, transport: str
@@ -705,127 +639,92 @@ class CcccPlugin:
                 raise
             return await client.request(operation, arguments)
 
-    def _batch_event(self, batch: tuple[ChatOffer, ...]) -> PluginEvent:
-        """Project sender attribution and exact handles while retaining correlation internally."""
-
-        config = self._config()
-        return PluginEvent(
-            source_event_id=f"cccc:{batch[0].attempt_id}",
-            presentation=PluginRequestPresentation(
-                binding=PluginRequestBinding(group_id=config.group_id, actor_id=config.actor_id),
-                messages=[
-                    PluginRequestMessage(
-                        sender=offer.sender,
-                        timestamp=offer.timestamp,
-                        mode=offer.mode,
-                        text=offer.text,
-                        handle=self._mint_handle(offer.event_id),
-                    )
-                    for offer in batch
-                ],
-            ),
-            metadata={"backend": "cccc-chat"},
-        )
-
-    async def _dispatch_batches(
-        self,
-        client: ProviderClient,
-        lease: dict[str, JsonValue],
-        epoch: int,
-        buffer: DeliveryBuffer,
+    async def _dispatch_notices(
+        self, client: ProviderClient, lease: dict[str, JsonValue], epoch: int, window: NoticeWindow
     ) -> None:
-        """Advance one sealed batch through ready-only handoff and exact settlement."""
+        """Dispatch one fresh count after the normal body readiness check."""
 
         loop = asyncio.get_running_loop()
+        key = self._notice_arguments(lease)
         events = self._context().events
         while self._intaking(epoch):
-            buffer.close_due(loop.time())
-            batch = buffer.head
-            if batch is None or buffer.reserved:
-                await self._wait_for_delivery_change(1.0)
+            deadline = window.deadline
+            if deadline is None or deadline > loop.time():
+                await self._wait_for_delivery_change(
+                    1.0 if deadline is None else deadline - loop.time()
+                )
                 continue
-            event = self._batch_event(batch)
-            limit = min(offer.expires_at for offer in batch)
-            validation_error = None
             try:
-                events.validate(event)
+                readiness = await events.wait_until_ready(timeout_seconds=1.0)
             except PluginDispatchError as error:
-                validation_error = error
-            while self._intaking(epoch) and buffer.head is batch and not buffer.reserved:
-                remaining = limit - loop.time()
-                if remaining <= 0:
-                    self.m_rotate.set()
-                    self._signal_delivery_change()
-                    return
-                readiness = None
-                if validation_error is None:
-                    try:
-                        readiness = await events.wait_until_ready(
-                            timeout_seconds=min(0.2, remaining)
-                        )
-                    except PluginDispatchError as error:
-                        if error.error_code != "body_replaced":
-                            raise
-                    if readiness is None:
-                        continue
-                if not self._intaking(epoch):
-                    return
-                selection = (batch,)
-                if not buffer.reserve(selection):
-                    break
-                consume = False
-                try:
-                    if limit <= loop.time():
-                        self.m_rotate.set()
-                        return
-                    consume = await self._dispatch_claimed(
-                        client, lease, epoch, batch, event, readiness, validation_error
-                    )
-                except (Exception, asyncio.CancelledError):
-                    # A possibly started or unsettled dispatch is resolved by CCCC on retirement.
-                    self.m_rotate.set()
+                if error.error_code not in {"not_ready", "body_replaced"}:
                     raise
-                finally:
-                    buffer.release(selection, consume=consume)
-                    self._signal_delivery_change()
-                if consume:
-                    break
+                await self._wait_for_delivery_change(0.1)
+                continue
+            if readiness is None or not self._intaking(epoch):
+                continue
+            status = self._notice_status(await client.request("chat.inbox.status", key))
+            window.observe(status, loop.time())
+            if not status.eligible or not self._intaking(epoch):
+                continue
+            dispatch_id = secrets.token_urlsafe(18)
+            handoff_deadline = loop.time() + cast(int, self._limits()["max_handoff_seconds"])
+            start = await self._decision(
+                client,
+                "chat.notice.start",
+                {**key, "dispatch_id": dispatch_id, "watermark": status.watermark},
+            )
+            current = self._notice_status(start)
+            window.observe(current, loop.time())
+            disposition = start.get("outcome")
+            if disposition in {"covered", "empty", "stale"}:
+                continue
+            if (
+                disposition != "started"
+                or start.get("dispatch_id") != dispatch_id
+                or current.watermark != status.watermark
+                or current.unread_count == 0
+            ):
+                raise ProviderError("invalid_provider_response", 503, False)
+            window.dispatched(current.watermark)
+            await self._handoff_notice(
+                client, key, epoch, current, dispatch_id, readiness, handoff_deadline
+            )
+            fresh = self._notice_status(await client.request("chat.inbox.status", key))
+            window.observe(fresh, loop.time())
 
-    async def _dispatch_claimed(
+    async def _handoff_notice(
         self,
         client: ProviderClient,
-        lease: dict[str, JsonValue],
+        key: dict[str, JsonValue],
         epoch: int,
-        batch: ChatBatch,
-        event: PluginEvent,
-        readiness: PluginPromptReadiness | None,
-        validation_error: PluginDispatchError | None,
-    ) -> bool:
-        """Settle the reserved head and return whether it left automatic delivery."""
+        status: ChatNoticeStatus,
+        dispatch_id: str,
+        readiness: PluginPromptReadiness,
+        handoff_deadline: float,
+    ) -> None:
+        """Settle only the registered wake-up, preserving ambiguous native admission."""
 
-        loop = asyncio.get_running_loop()
-        dispatch_id = secrets.token_urlsafe(18)
-        key = {**self._lease_arguments(lease), "dispatch_id": dispatch_id}
-        ids: list[JsonValue] = [offer.attempt_id for offer in batch]
-        handoff_deadline = loop.time() + cast(int, self._limits()["max_handoff_seconds"])
-        start = await self._decision(client, "lease.start", {**key, "attempt_ids": ids})
-        if (
-            start.get("dispatch_id") != dispatch_id
-            or start.get("attempt_ids") != ids
-            or start.get("outcome") != "started"
-        ):
-            raise ProviderError("invalid_provider_response", 503, False)
+        key = {**key, "dispatch_id": dispatch_id}
+        event = PluginEvent(
+            source_event_id=f"cccc-chat-notice:{dispatch_id}",
+            presentation=PluginChatInboxNotice(unread_count=status.unread_count),
+        )
         outcome = "deferred"
         code: str | None = "connection_retired"
         retryable = True
         try:
-            if validation_error is not None:
-                raise validation_error
-            remaining = min(handoff_deadline, *(offer.expires_at for offer in batch)) - loop.time()
-            if self._intaking(epoch) and remaining > 0:
-                async with asyncio.timeout(min(self._config().request_timeout_seconds, remaining)):
-                    await self._context().events.dispatch(event, readiness=readiness)
-                outcome, code, retryable = "accepted", None, False
+            if self._intaking(epoch):
+                timeout = min(
+                    self._config().request_timeout_seconds,
+                    handoff_deadline - asyncio.get_running_loop().time(),
+                )
+                if timeout > 0:
+                    async with asyncio.timeout(timeout):
+                        await self._context().events.dispatch(event, readiness=readiness)
+                    outcome, code, retryable = "accepted", None, False
+                else:
+                    code = "dispatch_timeout"
         except PluginDispatchError as error:
             if error.dispatch_outcome == "unknown":
                 outcome = "uncertain"
@@ -840,12 +739,12 @@ class CcccPlugin:
             try:
                 async with asyncio.timeout(1.0):
                     await client.request(
-                        "lease.settle",
+                        "chat.notice.settle",
                         {
                             **key,
                             "outcome": "uncertain",
-                            "retryable": True,
                             "error_code": "dispatch_cancelled",
+                            "retryable": True,
                         },
                     )
             except (ProviderError, TimeoutError):
@@ -853,23 +752,17 @@ class CcccPlugin:
             raise
         except Exception:
             outcome, code, retryable = "uncertain", "dispatch_failed", True
-        settled = await self._decision(
+        result = await self._decision(
             client,
-            "lease.settle",
-            {
-                **key,
-                "outcome": outcome,
-                "retryable": retryable,
-                "error_code": code,
-            },
+            "chat.notice.settle",
+            {**key, "outcome": outcome, "error_code": code, "retryable": retryable},
         )
         if (
-            settled.get("dispatch_id") != dispatch_id
-            or settled.get("attempt_ids") != ids
-            or settled.get("outcome") != outcome
+            result.get("dispatch_id") != dispatch_id
+            or result.get("outcome") != outcome
+            or result.get("watermark") != status.watermark
         ):
             raise ProviderError("invalid_provider_response", 503, False)
-        return outcome != "deferred"
 
     async def _offer(
         self,
@@ -1109,6 +1002,51 @@ class CcccPlugin:
         projected.update(backend="cccc-chat", binding_id=self._context().binding_id)
         if projected.get("event") is not None:
             projected["event"] = self._decorate_event(projected["event"])
+        if "deliveries" in projected:
+            receipts = projected["deliveries"]
+            if not isinstance(receipts, list):
+                raise ProviderError("invalid_provider_response")
+            projected["deliveries"] = [self._project_delivery(receipt) for receipt in receipts]
+        return projected
+
+    @staticmethod
+    def _project_delivery(receipt: JsonValue) -> dict[str, JsonValue]:
+        """Project exact recipient evidence without returning its inbox count."""
+
+        fields = {
+            "id",
+            "attempt_id",
+            "event_id",
+            "actor_id",
+            "actor_generation",
+            "lease_generation",
+            "sequence",
+            "state",
+            "retryable",
+            "error_code",
+            "record_kind",
+            "inbox_state",
+            "retrieved",
+        }
+        incoming = _object(receipt)
+        projected: dict[str, JsonValue] = {
+            key: value for key, value in incoming.items() if key in fields
+        }
+        if (notice := incoming.get("notice")) is not None:
+            summary = _object(notice)
+            watermark = summary.get("watermark")
+            if type(watermark) is not int or watermark < 0:
+                raise ProviderError("invalid_provider_response")
+            projected["notice"] = {
+                "dispatch_id": _string(summary.get("dispatch_id")),
+                "outcome": _string(summary.get("outcome")),
+                "watermark": watermark,
+            }
+            if projected.get("record_kind") == "notice":
+                projected["notice"] = {
+                    **_object(projected["notice"]),
+                    **{key: summary[key] for key in ("retryable", "error_code") if key in summary},
+                }
         return projected
 
     def _stored_result(
@@ -1163,12 +1101,6 @@ class CcccPlugin:
             self.update_delivery,
             methods=["PUT"],
             openapi_extra=plugin_route_action("plugin.cccc.delivery.update"),
-        )
-        self.m_router.add_api_route(
-            "/messages/{handle}",
-            self.message,
-            methods=["GET"],
-            openapi_extra=plugin_route_action("plugin.cccc.messages.read"),
         )
         self.m_router.add_api_route(
             "/connection/connect",
@@ -1226,8 +1158,8 @@ class CcccPlugin:
         )
         assert self.m_mail is not None
         self.m_router.include_router(self.m_mail.router)
-        assert self.m_queue is not None
-        self.m_router.include_router(self.m_queue.router)
+        assert self.m_inbox is not None
+        self.m_router.include_router(self.m_inbox.router)
 
     async def binding(self, request: Request) -> dict[str, JsonValue]:
         """Read a safe maintained binding snapshot without provider requests."""
@@ -1260,10 +1192,8 @@ class CcccPlugin:
         mail = self.m_mail.capabilities()
         if mail["qualified"] is True:
             effective.extend(sorted(MAIL_OPERATIONS))
-        assert self.m_queue is not None
-        queue_qualified = self.m_queue.qualified()
-        if queue_qualified:
-            effective.extend(sorted(QUEUE_OPERATIONS))
+        assert self.m_inbox is not None
+        inbox_qualified = self._inbox_qualified()
         return {
             "backend": "cccc-chat",
             "binding_id": self._context().binding_id,
@@ -1274,8 +1204,12 @@ class CcccPlugin:
             "recipient_scope": "bound-group",
             "modes": ["send", "request_reply"],
             "mail": mail,
-            "chat_queue": queue_qualified,
-            "success_means": "provider_storage_acceptance; per-recipient handoff is separate",
+            "chat_inbox": inbox_qualified,
+            "chat_inbox_limits": dict(self.m_inbox.limits()),
+            "success_means": (
+                "provider storage, recipient availability, notices, and acknowledgment "
+                "are recorded separately"
+            ),
         }
 
     async def members(
@@ -1375,37 +1309,14 @@ class CcccPlugin:
                         self.m_rotate.set()
                         self._signal_delivery_change()
                     elif not self.m_rotate.is_set():
-                        assert self.m_buffer is not None
-                        self.m_buffer.configure(update.settings)
+                        assert self.m_notice_window is not None
+                        self.m_notice_window.reconfigure(
+                            update.settings, asyncio.get_running_loop().time()
+                        )
                         self.m_effective = update.settings
                         self._signal_delivery_change()
                 self.m_change.set()
             return self._delivery_state()
-
-    async def message(self, request: Request, handle: str) -> dict[str, JsonValue]:
-        """Project one exact Actor-visible event without returning internal references."""
-
-        self._queries(request, set())
-        event_id = self._handle_event_id(handle)
-        try:
-            result = await self._call("chat.history", {"event_id": event_id})
-            messages = result.get("messages")
-            if not isinstance(messages, list) or len(messages) != 1:
-                raise ProviderError("message_unavailable", 409, False)
-            event = _object(messages[0])
-            if event.get("id") != event_id:
-                raise ProviderError("invalid_provider_response", 503, False)
-            data = _object(event.get("data"))
-            return {
-                "handle": handle,
-                "sender": _string(event.get("by")),
-                "timestamp": _string(event.get("ts")),
-                "mode": _string(data.get("message_mode", "send")),
-                "text": _string(data.get("text")),
-                "reply_to": data.get("reply_to"),
-            }
-        except ProviderError as exc:
-            raise HTTPException(exc.status_code, detail=exc.to_detail()) from None
 
     async def _change_connection(self, body: BindingRequest, connect: bool) -> dict[str, JsonValue]:
         """Serialize owner-selected connection transitions without account replacement."""
@@ -1510,6 +1421,7 @@ class CcccPlugin:
                 "chat.retry",
                 {
                     "event_id": event_id,
+                    "binding_tag": self._binding_tag(),
                     "actor_ids": list(body.actor_ids),
                     "allow_uncertain_retry": body.allow_uncertain_retry,
                 },

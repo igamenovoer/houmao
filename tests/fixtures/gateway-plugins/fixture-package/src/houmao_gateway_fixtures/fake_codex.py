@@ -48,7 +48,16 @@ def main() -> None:
     count_path.write_text(str(count + 1), encoding="utf-8")
     _emit({"type": "thread.started", "thread_id": "fixture-thread-" + uuid.uuid4().hex})
     _emit({"type": "turn.started"})
-    time.sleep(float(control.get("turn_seconds", 0.25)))
+    release_file = control.get("turn_release_file")
+    if release_file:
+        release = Path(release_file)
+        deadline = time.monotonic() + 90
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise SystemExit("Qualification active turn was not released")
+            time.sleep(0.05)
+    else:
+        time.sleep(float(control.get("turn_seconds", 0.25)))
     _emit(
         {
             "type": "item.completed",

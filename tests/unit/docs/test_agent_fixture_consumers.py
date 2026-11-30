@@ -75,19 +75,17 @@ def test_instructional_launches_use_portable_model_inputs() -> None:
 
 
 @pytest.mark.parametrize("client", ["dsh", "kimi"])
-def test_cccc_queue_proof_reads_successful_native_tool_calls(
+def test_cccc_burst_requires_a_successful_native_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: str
 ) -> None:
-    """Both Web journals must prove the queue steps ran in one native turn."""
+    """Both Web journal formats must prove the selected foreground reader ran."""
 
     helpers = REPO / "tests/instructional/agent-cccc/helpers"
     monkeypatch.syspath_prepend(str(helpers))
-    verifier = runpy.run_path(str(helpers / "verify_queue_access.py"))
-    fence = "<<< BEGIN CCCC REQUEST >>> example"
-    content = [{"type": "text", "text": fence}]
-    commands = {
-        "command": "\n".join(f"chat {op}" for op in ("peek", "pop", "ack", "pop-result", "reply"))
-    }
+    verifier = runpy.run_path(str(helpers / "verify_inbox_burst.py"))
+    script = tmp_path / "read.py"
+    content = [{"type": "text", "text": "Read the incoming CCCC burst."}]
+    commands = {"command": f"python {script}"}
     source = {"kind": "user"}
     if client == "dsh":
         turn = 7
@@ -127,11 +125,11 @@ def test_cccc_queue_proof_reads_successful_native_tool_calls(
         }
     transcript = tmp_path / "b-transcript-0.jsonl"
     transcript.write_text("".join(f"{json.dumps(row)}\n" for row in (message, call, result)))
-    assert verifier["_recipient_trace"](tmp_path) == (turn, [fence])
+    assert verifier["_reader_succeeded"](transcript, script)
+    assert not verifier["_reader_succeeded"](transcript, tmp_path / "unrelated.py")
 
     transcript.write_text("".join(f"{json.dumps(row)}\n" for row in (message, call)))
-    with pytest.raises(verifier["LabError"], match="Successful queue operations"):
-        verifier["_recipient_trace"](tmp_path)
+    assert not verifier["_reader_succeeded"](transcript, script)
 
 
 def test_transcript_capture_retains_selected_kimi_main_journal(tmp_path: Path) -> None:

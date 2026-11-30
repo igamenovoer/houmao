@@ -49,7 +49,7 @@ This parent-scoped routine loads only through `houmao-shared-routines` and requi
 - **`pairwise-edge-loop`**: one driver delegates one `edge_loop_id` to one worker (via `agents single ... request --text` under `agent-requester` default or `prompt` under `agent-operator`) and receives the final result back directly.
 - **`relay-loop`**: one origin starts an ordered forward lane (`loop_id` + per-hop `handoff_id`) whose final egress emails the result back to the origin.
 - **`notifier-prompt-driven-mail-loop`**: `mail-notifier` wakes an idle agent for bounded `schema_version: 3` mail handling plus at most one `on-tick` pass.
-- **`houmao-cccc` push/pull/queue option**: when agents share a CCCC group via the gateway plugin (`/v1/plugins/{instance}/*`) or `--direct-profile`, use `houmao-cccc chat send|reply|pull|deliveries` (`--operation-id`, `--connection-token`, `--handle` / `--event-ref`) for group chat/queue coordination; see [references/shared-loop-ledger-and-resend.md](references/shared-loop-ledger-and-resend.md).
+- **`houmao-cccc` group chat** works through the selected gateway instance (`/v1/plugins/{instance}/*`). Use `chat send` to address peers and `chat inbox` to list unread messages in any turn. Open and reply by handle. An explicit `--direct-profile` uses `chat pull` and event references. [Loop coordination and retries](references/shared-loop-ledger-and-resend.md)
 - **`houmao-agent-loop-lite` vs `houmao-agent-loop-pro`**: escalate to `lite` for generated Markdown contracts + direct SQLite state, or `pro` (`tree-loop` / `generic-loop`) for multi-edge graphs, schemas, harness validation, and run control.
 
 Explicit `help` explains these choices read-only.

@@ -39,6 +39,7 @@ from houmao.gateway.plugins import (
     GatewayPlugin,
     GatewayPluginConfiguration,
     GatewayPluginStatusResponse,
+    PluginChatInboxNotice,
     PluginDispatchError,
     PluginDispatchResult,
     PluginEvent,
@@ -50,7 +51,12 @@ from houmao.gateway.plugins import (
 )
 from houmao.gateway.plugins.discovery import PluginLoadError, load_plugin_definition
 from houmao.gateway.plugins.models import PluginConnectionState
-from houmao.gateway.work_requests import render_cccc_request, render_plugin_notification
+from houmao.gateway.work_requests import (
+    MAX_CHAT_INBOX_NOTICE_BYTES,
+    render_cccc_inbox_notice,
+    render_cccc_request,
+    render_plugin_notification,
+)
 
 
 _LOGGER = logging.getLogger("houmao.gateway.plugins")
@@ -179,13 +185,17 @@ class GatewayPluginHost:
         if presentation is None:
             return render_plugin_notification(event, instance_id=instance_id, binding_id=binding_id)
         entry = self.m_instances.get(instance_id)
-        listener = self.listener
         if (
             entry is None
             or entry.selection.implementation != "cccc"
             or entry.status.binding_id != binding_id
-            or entry.selection.config.get("group_id") != presentation.binding.group_id
-            or entry.selection.config.get("actor_id") != presentation.binding.actor_id
+            or (
+                not isinstance(presentation, PluginChatInboxNotice)
+                and (
+                    entry.selection.config.get("group_id") != presentation.binding.group_id
+                    or entry.selection.config.get("actor_id") != presentation.binding.actor_id
+                )
+            )
         ):
             raise PluginDispatchError(
                 error_code="invalid_event",
@@ -193,17 +203,23 @@ class GatewayPluginHost:
                 retryable=False,
                 source_event_id=event.source_event_id,
             )
-        if listener is None:
-            raise PluginDispatchError(
-                error_code="plugin_unavailable",
-                status_code=503,
-                retryable=True,
-                source_event_id=event.source_event_id,
+        budget = self.m_configuration.max_event_bytes
+        if isinstance(presentation, PluginChatInboxNotice):
+            prompt = render_cccc_inbox_notice(presentation, instance_id=instance_id)
+            budget = min(budget, MAX_CHAT_INBOX_NOTICE_BYTES)
+        else:
+            listener = self.listener
+            if listener is None:
+                raise PluginDispatchError(
+                    error_code="plugin_unavailable",
+                    status_code=503,
+                    retryable=True,
+                    source_event_id=event.source_event_id,
+                )
+            prompt = render_cccc_request(
+                presentation, instance_id=instance_id, gateway_base_url=listener.base_url
             )
-        prompt = render_cccc_request(
-            presentation, instance_id=instance_id, gateway_base_url=listener.base_url
-        )
-        if len(prompt.encode("utf-8")) > self.m_configuration.max_event_bytes:
+        if len(prompt.encode("utf-8")) > budget:
             raise PluginDispatchError(
                 error_code="event_too_large",
                 status_code=422,

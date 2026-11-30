@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 
 from houmao.gateway.authorization_models import AuthorizationActor
-from houmao.gateway.plugins.models import PluginEvent, PluginRequestPresentation
+from houmao.gateway.plugins.models import (
+    PluginChatInboxNotice,
+    PluginEvent,
+    PluginRequestPresentation,
+)
+
+MAX_CHAT_INBOX_NOTICE_BYTES = 1024
 
 
 def render_work_request(text: str, *, actor: AuthorizationActor) -> str:
@@ -64,4 +70,21 @@ def render_cccc_request(
         "<<< BEGIN CCCC REQUEST >>>\n"
         f"{quoted}\n"
         "<<< END CCCC REQUEST >>>"
+    )
+
+
+def render_cccc_inbox_notice(notice: PluginChatInboxNotice, *, instance_id: str) -> str:
+    """Render a count and fixed CLI guidance without provider data."""
+
+    instance = "" if instance_id == "cccc" else f" --instance {instance_id}"
+    noun = "message" if notice.unread_count == 1 else "messages"
+    return (
+        f"You have {notice.unread_count} unread CCCC {noun}.\n\n"
+        "List messages and get their handles:\n"
+        f"  houmao-cccc{instance} chat inbox\n"
+        "Read a message:\n"
+        "  houmao-cccc chat details --handle HANDLE\n"
+        "Reply to that message:\n"
+        '  houmao-cccc chat reply --handle HANDLE --operation-id REPLY_ID --text "your reply"\n\n'
+        "Use a fresh REPLY_ID for each new reply. Reuse it if retrying that reply."
     )

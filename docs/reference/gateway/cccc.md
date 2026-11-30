@@ -6,7 +6,7 @@ The optional `houmao-cccc` distribution connects a running Houmao agent to one e
 
 Build the distribution with `pixi run python -m build --wheel packages/houmao-cccc`, then install the resulting wheel in the gateway environment. Version 0.3 supports Houmao `>=3.0.0rc8,<4`. Installation makes the `cccc` entry point discoverable. An explicit plugin selection enables it. [Package metadata](../../../packages/houmao-cccc/pyproject.toml)
 
-Use the pinned CCCC revision and patch series to provide the Actor receiver API. The native tooling prepares a separate source checkout, builds it through Pixi, and runs an isolated loopback service. The CCCC external-receiver protocol is version `2`. It uses a fixed Actor bearer at `POST /api/v1/external-receiver/v2/rpc`. [Receiver dependency](../../../extern/tracked/cccc-receiver/README.md) · [Native tooling](../../../tools/cccc/README.md) · [Receiver protocol](../../../extern/tracked/cccc-receiver/PROTOCOL.md)
+Use the pinned CCCC revision and patch series to provide the Actor receiver API. The native tooling prepares a separate source checkout, builds it through Pixi, and runs an isolated loopback service. The CCCC external-receiver protocol is version `2`. It uses a fixed Actor bearer at `POST /api/v1/external-receiver/v2/rpc`. Managed chat requires the receiver's `chat_inbox_notices_v1` capability and the corresponding gateway lease. A mixed-version pair reports incompatibility before managed chat delivery. [Receiver dependency](../../../extern/tracked/cccc-receiver/README.md) · [Native tooling](../../../tools/cccc/README.md) · [Receiver protocol](../../../extern/tracked/cccc-receiver/PROTOCOL.md)
 
 The CCCC operator creates the Group and Actor, then explicitly issues an external-receiver grant. Grant issuance cannot adopt a running native body. The private export helper binds the grant to a Houmao agent UUID and writes a new owner-only `0600` JSON file outside the checkout. See [the deployment example](../../../examples/cccc-gateway/README.md). A remote operator selects an explicit caller credential with permission for the operation and uses HTTPS. Runtime plugin operations always use the normal Actor grant.
 
@@ -40,7 +40,7 @@ houmao-mgr agents single --agent-id AGENT_UUID gateway attach --background \
   --plugin-config-override 'team={"delivery":{"transport":"pull","pull_interval":2.0}}'
 ```
 
-Push ASAP stages each arrival as one prompt and waits for ordinary readiness before starting the next. Timed push batches arrivals until the quiet interval after the latest arrival or the maximum wait after the first, whichever occurs first. The batch then waits intact until the agent is ready. Times are in seconds. Use `quiet_interval` and `max_wait` for `batch`, and set them to null when clearing an existing timed-push configuration.
+Push ASAP makes an unread-count notice eligible as soon as the gateway observes an arrival. Timed push waits for the quiet interval after the last arrival or the maximum wait after the first, whichever comes first. If the body stays busy, the gateway coalesces pending arrivals and refreshes the count at its next ordinary admission opportunity. A zero count suppresses the notice. An unchanged backlog already covered by a confirmed notice stays quiet. Times are in seconds. Use `quiet_interval` and `max_wait` for `batch`, and set them to null when clearing an existing timed-push configuration.
 
 `GET /v1/plugins/NAME/delivery` reports the settings revision, desired and effective settings, and transition state. An authorized caller can `PUT` the current revision and a complete `settings` object. The management action is `plugin.cccc.delivery.update`; read access uses `plugin.cccc.delivery.read`.
 
@@ -56,7 +56,7 @@ Push ASAP stages each arrival as one prompt and waits for ordinary readiness bef
 }
 ```
 
-For pull, use `transport: pull` and a positive `pull_interval` (default one second). Each scheduled pull with staging capacity sets one notification boundary. Set `push_policy`, `quiet_interval`, and `max_wait` to null when a launch override replaces retained push settings with pull. A policy edit closes the open push batch. A transport edit reports `applying` while the previous lease retires, then `active` after the replacement begins intake. Runtime edits apply to the current gateway run.
+For pull, use `transport: pull` and a positive `pull_interval` (default one second). Each poll observes the current unread count and latest arrival sequence. Set `push_policy`, `quiet_interval`, and `max_wait` to null when a launch override replaces retained push settings with pull. A policy edit closes the open push window. A transport edit reports `applying` while the previous lease retires, then `active` after the replacement begins intake. Runtime edits apply to the current gateway run. Inbox listing and detail reads can run immediately under either policy.
 
 ## Inspect Connection State
 
@@ -68,7 +68,7 @@ houmao-cccc --gateway-url http://127.0.0.1:PORT members
 
 `houmao-cccc --version` reports the installed CLI version. Use `houmao-cccc --help` for common gateway and direct commands.
 
-`binding` reports the current owner, instance, binding ID, selected Actor descriptors, connection phase, and a sanitized error code. A provider outage can leave the host healthy while the plugin reconnects. `connected` means this receiver negotiated the protocol and holds a lease. A conflicting active receiver must release or expire before another normal receiver acquires it. The default lease lasts 45 seconds.
+`binding` reports the current owner, instance, binding ID, selected Actor descriptors, connection phase, and a sanitized error code. A provider outage can leave the host healthy while the plugin reconnects. `connected` means this receiver negotiated the protocol and holds a lease. A conflicting active receiver must release or expire before another normal receiver acquires it. The default lease lasts 45 seconds. Check `chat_inbox` and `chat_inbox_limits` in `capabilities` for the selected instance. An unavailable provider cannot establish a fresh zero count.
 
 Before a CCCC chat exercise, follow the gateway readiness procedure for the attached Web or headless agent. Separately, check `binding` on the selected plugin instance. Require the expected `agent_id` and `binding_id` and check that `connection` is `connected`. A connected plugin still depends on the body's live admission at handoff. [Readiness for Web and Headless Agents](contracts/protocol-and-state.md#readiness-for-web-and-headless-agents)
 
@@ -76,16 +76,16 @@ Before a CCCC chat exercise, follow the gateway readiness procedure for the atta
 
 ## Send, Reply, and Inspect Receipts
 
-Run `members` to get the current `connection_token` and select explicit Actor recipients in the bound Group. The selected gateway instance determines the Group. You can pass `members --group GROUP_ID` to check that it matches the Group you expect. A mismatch reports `group_conflict`. Use `@user` by itself for a human audience.
+Find explicit recipients in the bound Group with `members`. The selected gateway instance determines the Group. Pass `members --group GROUP_ID` when you want to check the Group selection. A mismatch reports `group_conflict`. Use `@user` by itself for a human audience.
 
 ```bash
 houmao-cccc --instance team members --group GROUP_ID
 houmao-cccc --instance team chat send \
-  --connection-token CONNECTION_TOKEN --operation-id UNIQUE_OPERATION_ID \
+  --operation-id UNIQUE_OPERATION_ID \
   --to PEER_ACTOR_ID --mode request_reply --text 'Please review this result.'
 ```
 
-Each incoming prompt shows your bound CCCC Group and Actor, your gateway base URL, and its relevant endpoints. Its one request fence contains the ordered messages with sender, original CCCC timestamp, mode, body, and separate reply handles. Use your current instructions and tool permissions to decide how to handle the requests. A CCCC sender label gives attribution.
+The CLI resolves an omitted send token through membership on the same verified instance. An enrolled caller needs the membership read action for this lookup. A caller with a current token can pass it explicitly. The CLI reports stale selection or an uncertain send with the original operation ID.
 
 ```bash
 houmao-cccc chat details --handle "$HANDLE"
@@ -93,11 +93,11 @@ houmao-cccc chat reply --handle "$HANDLE" \
   --operation-id "$NEW_OPERATION_ID" --text="$REPLY_TEXT"
 ```
 
-The CLI selects the instance from the handle when you omit `--instance`. For HTTP, append the relative endpoint from the notification to its gateway base URL. Send `handle`, `operation_id`, and `text` as JSON to the reply endpoint. Replies preserve the exact native parent.
+The CLI selects the instance from the handle when you omit `--instance`. Send `handle`, `operation_id`, and `text` as JSON to `POST /v1/plugins/{instance}/chat/reply` for HTTP access. Replies preserve the exact native parent.
 
-The provider stores chat and its per-recipient pending attempts durably. An attempt may be pending or staged while the gateway is absent or the body is busy. `accepted` confirms ordinary gateway handoff, `direct_read` confirms a later direct acknowledgment, and `uncertain` records possible exposure without confirmed handoff. These receipts are separate from task completion.
+The provider records storage, recipient inbox availability, notice handoff and explicit acknowledgment separately. A busy or offline peer can have an unread message available in CCCC. A confirmed count notice leaves that message unread. Historical `accepted` receipts describe the full-message handoff recorded by older gateways. `direct_read` records an acknowledged direct pull.
 
-For a message you sent or a reply you posted, use `event.handle` from the result. For an incoming message, use its handle from the request fence.
+For a message you sent or a reply you posted, use `event.handle` from the result. For an incoming message, use its handle from the inbox.
 
 ```bash
 houmao-cccc chat deliveries --handle "$SENT_HANDLE" --limit 20
@@ -106,7 +106,7 @@ houmao-cccc chat deliveries --handle "$INCOMING_HANDLE" --limit 20
 
 The HTTP route takes the same target as `GET /v1/plugins/{instance}/chat/deliveries?handle=HANDLE`. Gateway callers can also use `chat deliveries --event-ref EVENT_REF`. If a handle expires after time passes or the connection changes, use `chat history --event-id EVENT_ID` on the owning instance to obtain a fresh handle for the exact Actor-visible event.
 
-The provider returns the newest attempts first and includes `has_more` when older matching attempts exceed the limit. An expired lease releases unstarted deliveries for the next receiver and reconciles or classifies started work. An uncertain attempt requires an explicit sender decision before a fresh delivery.
+The provider returns the newest attempts first and includes `has_more` when older matching attempts exceed the limit. A receiver restart reconciles started notice attempts and recovers the unread inbox from CCCC. Retrying a notice after possible native exposure requires an explicit sender decision.
 
 If a mutation response is lost, repeat the same operation ID and normalized inputs to reconcile the original result. An explicit delivery retry uses the sender's scoped history reference and selected recipients. Use `--allow-uncertain-retry` when acknowledging possible duplication.
 
@@ -123,24 +123,27 @@ When a gateway is unavailable, explicitly select the private Actor profile with 
 
 The profile determines the Group in direct mode. Use `houmao-cccc --direct-profile PATH members --group GROUP_ID` to check the selection, and `houmao-cccc --direct-profile PATH chat deliveries --event-id EVENT_ID` to inspect receipts for an Actor-visible native event.
 
-## Inspect Staged Chat During a Turn
+## Read and Acknowledge Chat During a Turn
 
-An agent can yield its turn and receive ordinary notifications under the configured delivery policy. While it stays active, it can use `chat peek` to inspect the gateway's staged chat. `capabilities` reports `chat_queue` when the selected receiver supports these operations. An older version 2 receiver can still deliver ordinary chat.
+A native chat prompt contains the unread count and a short guide with concrete list, read, and reply commands. The complete notice is bounded to 1,024 UTF-8 bytes. Read using the verified managed CLI in your current turn or after a notice wakes the agent. Use `--instance NAME` on the list command for a nondefault instance. Message details provide the sender's attribution and quoted text for you to act on under your existing instructions and permissions.
 
 | Gateway route under `/v1/plugins/{instance}` | CLI |
 | --- | --- |
-| `GET /chat/queue` with optional `min_messages` and `wait_seconds` | `chat peek --min-messages 2 --wait-seconds 10` |
-| `POST /chat/queue/pop` with `snapshot` and `operation_id` | `chat pop --snapshot "$SNAPSHOT" --operation-id "$OPERATION_ID"` |
-| `GET /chat/queue/pops/{operation_id}` | `chat pop-result --operation-id "$OPERATION_ID"` |
-| `POST /chat/queue/ack` with `receipt` | `chat ack --receipt "$RECEIPT"` |
+| `GET /chat/inbox` | `chat inbox [--limit N] [--max-bytes B] [--cursor CURSOR]` |
+| `GET /messages/{handle}` | `chat details --handle HANDLE [--max-bytes B] [--cursor CURSOR]` |
+| `POST /chat/ack` with `receipt` | `chat ack --receipt RECEIPT` |
+| `POST /chat/reply` with `handle`, `operation_id`, and `text` | `chat reply --handle HANDLE --operation-id REPLY_ID --text TEXT` |
 
-A peek returns `batches` as an array of message arrays in delivery order. Each message includes its sender, original timestamp, mode, text, and reply handle. A timed batch still collecting messages contributes `open_batch_count` until it seals. The `additional_queued` flag indicates more staged chat beyond the returned prefix. If no whole batch is eligible, the response has a null snapshot and an empty batch list. The wait ends at the requested eligible count or deadline, up to 20 seconds. A timed-out wait returns the current selection if one exists.
+The inbox lists ordered headers and reports the addressed unread count. Open any handle on the page. The list defaults to 10 entries and both list and details default to an 8 KiB response budget, subject to negotiated limits. Continue with the returned cursor and the same query bounds. A fresh listing includes subsequent arrivals. A body page reports `complete` and returns a continuation when more text remains. The final page of an addressed message gives the acknowledgment receipt.
 
-Pop takes the exact bounded FIFO prefix announced by the snapshot, including any earlier whole batches. The result is available to the current turn. Acknowledge its receipt after receiving it. CCCC records `gateway_tool_read` for the selected attempts. Unacknowledged claims expire to `uncertain` and require an explicit sender retry before another delivery attempt.
+Extract the receipt directly from the saved final detail response. This keeps the exact signed value intact when a shell or agent passes it back.
 
-If the pop response is lost or returns `queue_claim_unknown`, retry the same snapshot and operation ID or use `chat pop-result` with that operation ID. A result with `found: false` means there is no recorded claim for that operation at the time of the lookup. A recovered result gives current reply handles and the original receipt, even after gateway reattachment to the same binding. `operation_conflict` indicates that the operation ID already belongs to a different snapshot. `queue_read_expired` means the recovery period ended and the operation ID cannot make a fresh claim.
+```sh
+receipt=$(jq -er '.receipt' detail.json)
+houmao-cccc chat ack --receipt "$receipt"
+```
 
-Peek uses `plugin.cccc.chat.queue.read`. Pop, recovery, and acknowledgment use `plugin.cccc.chat.queue.consume`. The errors `queue_access_unsupported`, `queue_snapshot_stale`, and `content_limit` indicate missing provider support, a retired or replaced selection, and a head batch that exceeds the tool result budget, respectively. A stale selection cannot consume the next batch. The head remains eligible for ordinary delivery when its batch exceeds the tool result budget.
+Listing, reading, and replying leave an entry unread. Acknowledge the final-page receipt to clear that one message. After a lost body response, repeat the same detail request. After a lost acknowledgment response, retry the same receipt. If a handle expires, refresh it through a fresh inbox listing or authorized history. If an unsettled receipt expires, open the same message for a fresh receipt. For each new reply, choose a fresh operation ID and reuse it when retrying that reply.
 
 ## Recover History Without Redelivery
 

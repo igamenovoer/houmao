@@ -161,8 +161,9 @@ def load_manifest(manifest_path: Path, problem_override: str | None = None) -> d
     peers = tuple(team.get("peers") or _PEERS)
     if peers != _PEERS:
         raise LabError(f"Manifest team.peers must be {list(_PEERS)}, got {list(peers)}")
-    if team.get("duration_seconds") != 600:
-        raise LabError("The team shares one 600-second window")
+    seconds = team.get("duration_seconds")
+    if type(seconds) is not int or seconds <= 0:
+        raise LabError("Manifest team.duration_seconds must be a positive integer")
     actors = {peer: peer for peer in _PEERS}
     cuda_cfg = raw.get("cuda") or {}
     delivery_cfg = raw.get("delivery") or {}
@@ -185,7 +186,7 @@ def load_manifest(manifest_path: Path, problem_override: str | None = None) -> d
         "peers": list(_PEERS),
         "team_model": team_model,
         "actors": actors,
-        "duration_seconds": team["duration_seconds"],
+        "duration_seconds": seconds,
     }
 
 
@@ -546,6 +547,7 @@ def service_identity(runtime_path: Path, binary_path: Path) -> dict[str, Any]:
         "0002-explicit-deferred-mail.patch",
         "0003-queued-receiver-v2.patch",
         "0004-gateway-queue-reads.patch",
+        "0005-managed-chat-inbox-notices.patch",
     )
     if not isinstance(patches, list) or not all(
         any(
@@ -1130,13 +1132,16 @@ def verify_candidate(
 
 
 _KICKOFF = (
-    "Your four-person team has {minutes} minutes to produce one kernel: the fastest correct "
+    "Your four-person team has {minutes:g} minutes to produce one kernel: the fastest correct "
     "implementation of the operation in design-brief.md. Organize yourselves through CCCC. "
     "How you explore, share evidence, and decide which version to ship is up to all of you. "
     "Each of you has a private workspace for experiments. You can share source paths through "
-    "chat. Use make run-all to compare correctness and timing across all shapes; lower geometric "
-    "mean custom_ms wins. Before the deadline, publish your team's chosen source as "
-    "team/solution.cu (the same file in every workspace). The deadline is {deadline}."
+    "chat. {research}Use make run-all to compare correctness and timing across all shapes; lower geometric "
+    "mean custom_ms wins. Publish your best verified kernel in team/solution.cu (the same "
+    "file in every workspace). Keep that submission available and use the full remaining time "
+    "to optimize as much as you can. Keep exploring, benchmarking, and comparing improvements "
+    "until the deadline. Replace the submission when you verify a faster correct kernel. "
+    "The deadline is {deadline}."
 )
 _SOURCES = ("solution.cu", "driver.cu", "kernel_api.cuh", "Makefile")
 
@@ -1196,9 +1201,7 @@ def capture_peer(
     return result
 
 
-def watch_peer(
-    meta: dict[str, Any], peer: str, directory: Path, stop: Event, queue_enabled: bool
-) -> None:
+def watch_peer(meta: dict[str, Any], peer: str, directory: Path, stop: Event) -> None:
     """Sample public receiver state without consuming messages or holding up the clock."""
     with (directory / f"{peer}-observations.jsonl").open("x", encoding="utf-8") as stream:
         while not stop.is_set():
@@ -1206,10 +1209,8 @@ def watch_peer(
             for key, route in (
                 ("state", "/v1/status"),
                 ("binding", "/v1/plugins/cccc/binding"),
-                ("queue", "/v1/plugins/cccc/chat/queue?wait_seconds=0"),
+                ("inbox", "/v1/plugins/cccc/chat/inbox?limit=100&max_bytes=65536"),
             ):
-                if key == "queue" and not queue_enabled:
-                    continue
                 try:
                     response = gateway_get(meta, peer, route)
                     if key == "binding":
@@ -1217,10 +1218,11 @@ def watch_peer(
                             k: response.get(k)
                             for k in ("connection", "binding_id", "actor_id", "group_id")
                         }
-                    if key == "queue":
+                    if key == "inbox":
                         response = {
-                            k: response.get(k)
-                            for k in ("open_batch_count", "additional_queued", "batches")
+                            "unread_count": response.get("unread_count"),
+                            "has_more": response.get("has_more"),
+                            "event_ids": [m["event_id"] for m in response["messages"]],
                         }
                     sample[key] = response
                 except (LabError, ValueError) as exc:
@@ -1252,94 +1254,114 @@ def peer_control(
 
 
 def introduction_prompt(meta: dict[str, Any], peer: str) -> str:
-    """Provide runnable peer-owned sends and leave automatic delivery free to start a new turn."""
-    cli = shlex.join([str(cccc_path()), "--gateway-url", meta["gateways"][peer]])
+    """Provide runnable managed-self commands for the preflight exchange."""
+
     others = [p for p in _PEERS if p != peer]
-    token = f"CONNECT=$({cli} members --group {shlex.quote(meta['group_id'])} | jq -er .connection_token)"
-    send = f'{cli} chat send --connection-token "$CONNECT"'
     targets = " ".join(f"--to {p}" for p in others)
-    welcome = f"{send} {targets} --mode request_reply --operation-id intro-{peer} --text 'Hello, I am {peer}.'"
-    ack = f'{send} --to "$SENDER" --operation-id "ack-{peer}-$SENDER" --text "ACK $SENDER from {peer}"'
+    welcome = (
+        f"houmao-cccc chat send {targets} --mode request_reply --operation-id intro-{peer} "
+        f"--text 'Hello, I am {peer}.'"
+    )
+    ack = (
+        f'houmao-cccc chat send --to "$SENDER" --operation-id "ack-{peer}-$SENDER" '
+        f'--text "ACK $SENDER from {peer}"'
+    )
     return (
-        f"You are {peer}. Run these two shell lines now to introduce yourself to the other "
-        f"three peers via CCCC, then immediately finish this turn.\n{token}\n{welcome}\n\n"
-        "Incoming CCCC greetings will start new turns automatically. For each received "
-        "'Hello, I am ...' greeting, set SENDER to the originating peer ID and run these "
-        f"two lines once for that sender:\n{token}\n{ack}\n\n"
-        "An ACK needs no reply. Finish each turn as soon as the required sends complete. "
-        "Leave the queue to automatic delivery. Your CUDA task comes in a later tester message."
+        f"You are {peer}. Broadcast this introduction now, then finish this turn.\n{welcome}\n\n"
+        "During setup, an automatic count notice tells you to check your inbox. Run "
+        "houmao-cccc chat inbox, then run houmao-cccc chat details --handle HANDLE separately "
+        "for each listed message. Use one shell call per detail or acknowledgment so the "
+        "JSON tool result can be verified. For every 'Hello, I am ...', use sender from the "
+        f"detail result as SENDER, then send this exact peer acknowledgment once:\n{ack}\n\n"
+        "Acknowledge each retrieved greeting or ACK using houmao-cccc chat ack --receipt RECEIPT "
+        "with its detail receipt. An ACK needs no text reply. Drain the listed setup messages "
+        "and finish the turn. Your CUDA assignment comes later."
     )
 
 
-def introduction_inputs(meta: dict[str, Any], peer: str) -> list[dict[str, Any]]:
-    """Capture native delivery fences and successful consuming queue reads with their locations."""
-    run = Path(meta["runs"][peer])
-    files = session_files(run, client=load_run(run)["configuration"]["client"], before_kickoff=True)
-    entries = []
-    for path in files:
-        pop_calls: set[str] = set()
-        with path.open("rb") as stream:
-            for line_no, line in enumerate(stream, 1):
-                if not line.endswith(b"\n"):
-                    break
-                row = json.loads(line)
-                messages = introduction_messages(row, pop_calls)
-                for msg in messages:
-                    entries.append(
-                        {
-                            "sender": msg["sender"],
-                            "timestamp": msg["timestamp"],
-                            "text": msg["text"],
-                            "journal": str(path.relative_to(run)),
-                            "row": line_no,
-                            "time_ms": row.get("time"),
+def inbox_tool_result(row: dict[str, Any], calls: dict[str, str]) -> dict[str, Any] | None:
+    """Decode one complete explicit inbox detail or successful protocol acknowledgment."""
+
+    if row.get("type") != "context.append_loop_event":
+        return None
+    event = row.get("event", {})
+    call_id = event.get("toolCallId")
+    if not isinstance(call_id, str):
+        return None
+    if event.get("type") == "tool.call":
+        command = str(event.get("args", {}).get("command", ""))
+        match = re.search(r"\bchat\s+(details|ack)\b", command)
+        if match:
+            calls[call_id] = match[1]
+    if event.get("type") != "tool.result" or call_id not in calls:
+        return None
+    result = event.get("result", {})
+    if result.get("isError") or not isinstance(result.get("output"), str):
+        return None
+    try:
+        body = json.loads(result["output"])
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("event_id"), str):
+        return None
+    if calls[call_id] == "ack" and body.get("acknowledged") is True:
+        return {"kind": "acknowledgment", "event_id": body["event_id"]}
+    if calls[call_id] == "details" and all(
+        isinstance(body.get(key), str) for key in ("sender", "text", "timestamp")
+    ):
+        return {
+            "kind": "retrieval",
+            "event_id": body["event_id"],
+            "sender": body["sender"],
+            "timestamp": body["timestamp"],
+            "text": body["text"],
+            "complete": body.get("complete") is True,
+        }
+    return None
+
+
+def native_inbox_activity(path: Path, *, start: int = 0) -> list[dict[str, Any]]:
+    """Extract read, acknowledgment, and count notice evidence from complete native rows."""
+
+    calls: dict[str, str] = {}
+    entries: list[dict[str, Any]] = []
+    with path.open("rb") as stream:
+        stream.seek(start)
+        for line_no, line in enumerate(stream, 1):
+            if not line.endswith(b"\n"):
+                break
+            row = json.loads(line)
+            entry = inbox_tool_result(row, calls)
+            if row.get("type") == "turn.prompt" and row.get("origin", {}).get("kind") == "user":
+                for part in row.get("input", []):
+                    value = part.get("text", "") if isinstance(part, dict) else ""
+                    notice = re.match(r"^You have ([1-9][0-9]*) unread CCCC messages?\.\n", value)
+                    if notice:
+                        entry = {
+                            "kind": "notice",
+                            "count": int(notice[1]),
+                            "prompt_bytes": len(value.encode()),
+                            "guide": all(
+                                command in value
+                                for command in ("chat inbox", "chat details", "chat reply")
+                            ),
                         }
-                    )
+                        break
+            if entry is not None:
+                entries.append({**entry, "row": line_no, "time_ms": row.get("time")})
     return entries
 
 
-def introduction_messages(row: dict[str, Any], pop_calls: set[str]) -> list[dict[str, Any]]:
-    """Decode actual input and queue-pop results without treating history or previews as handoffs."""
-    kind = row.get("type")
-    if kind == "context.append_loop_event":
-        event = row.get("event", {})
-        call_id = event.get("toolCallId")
-        if event.get("type") == "tool.call" and re.search(
-            r"\bchat\s+pop\b|/chat/queue/pop\b", str(event.get("args", {}).get("command", ""))
-        ):
-            pop_calls.add(call_id)
-        if event.get("type") != "tool.result" or call_id not in pop_calls:
-            return []
-        result = event.get("result", {})
-        if result.get("isError") or not isinstance(result.get("output"), str):
-            return []
-        try:
-            body = json.loads(result["output"])
-        except ValueError:
-            return []
-        if (
-            not isinstance(body, dict)
-            or body.get("kind") != "cccc_chat_requests"
-            or not body.get("found")
-        ):
-            return []
-        return [msg for batch in body["batches"] for msg in batch]
-    if kind == "turn.prompt":
-        origin, parts = row.get("origin"), row.get("input")
-    elif kind == "user/message":
-        data = row["data"]
-        origin, parts = data.get("source"), data.get("content")
-    else:
-        return []
-    if not isinstance(origin, dict) or origin.get("kind") != "user" or not isinstance(parts, list):
-        return []
-    messages = []
-    for part in parts:
-        value = part.get("text", "") if isinstance(part, dict) else ""
-        _, sep, tail = value.partition("<<< BEGIN CCCC REQUEST >>>\n")
-        if sep and "\n<<< END CCCC REQUEST >>>" in tail:
-            messages.extend(json.loads(tail.split("\n<<< END CCCC REQUEST >>>", 1)[0])["messages"])
-    return messages
+def introduction_inputs(meta: dict[str, Any], peer: str) -> list[dict[str, Any]]:
+    """Read the actual setup tool results from this peer’s native journal."""
+
+    run = Path(meta["runs"][peer])
+    files = session_files(run, client=load_run(run)["configuration"]["client"], before_kickoff=True)
+    return [
+        {**entry, "journal": str(path.relative_to(run))}
+        for path in files
+        for entry in native_inbox_activity(path)
+    ]
 
 
 def initialize_team(meta: dict[str, Any], evidence: Path) -> None:
@@ -1374,11 +1396,20 @@ def initialize_team(meta: dict[str, Any], evidence: Path) -> None:
                 and m["data"].get("text") == text
                 and recipient in (m["data"].get("to") or [])
             ]
-            stamps = {m["ts"] for m in stored}
+            ids = {m["event_id"] for m in stored}
             received = [
                 m
                 for m in native[recipient]
-                if m["sender"] == sender and m["text"] == text and m["timestamp"] in stamps
+                if m["kind"] == "retrieval"
+                and m["event_id"] in ids
+                and m["sender"] == sender
+                and m["text"] == text
+                and m["complete"]
+            ]
+            acknowledged = [
+                m
+                for m in native[recipient]
+                if m["kind"] == "acknowledgment" and m["event_id"] in ids
             ]
             routes.append(
                 {
@@ -1387,9 +1418,12 @@ def initialize_team(meta: dict[str, Any], evidence: Path) -> None:
                     "to": recipient,
                     "event_ids": [m["event_id"] for m in stored],
                     "native_rows": received,
+                    "protocol_ack_rows": acknowledged,
                 }
             )
-        complete = all(r["event_ids"] and r["native_rows"] for r in routes)
+        complete = all(
+            r["event_ids"] and r["native_rows"] and r["protocol_ack_rows"] for r in routes
+        )
         readiness = {p: live_observation(meta, p) for p in _PEERS}
         ready = complete and all(
             state["can_accept_prompt_now"] is True for state in readiness.values()
@@ -1425,45 +1459,41 @@ def command_window(args: argparse.Namespace) -> int:
     history = {peer: list(iter_history(meta, peer)) for peer in _PEERS}
     write_json(directory / "history-before.json", history)
     baseline: dict[str, Any] = {}
-    queue_enabled: dict[str, bool] = {}
     for peer in _PEERS:
         baseline[peer] = capture_peer(meta, peer, directory)
         state = live_observation(meta, peer)
         baseline[peer]["state"] = state
         caps = gateway_get(meta, peer, "/v1/plugins/cccc/capabilities")
-        queue_enabled[peer] = caps.get("chat_queue") is True
-        baseline[peer]["queue"] = (
-            gateway_get(meta, peer, "/v1/plugins/cccc/chat/queue?wait_seconds=0")
-            if queue_enabled[peer]
-            else {"available": False}
-        )
+        baseline[peer]["inbox"] = gateway_get(meta, peer, "/v1/plugins/cccc/chat/inbox?limit=1")
         write_json(directory / "baseline.json", baseline)
         if (
             caps.get("available") is not True
             or state["can_accept_prompt_now"] is not True
             or baseline[peer].get("journal_error")
             or any("error" in item for item in baseline[peer]["sources"].values())
-            or baseline[peer]["queue"].get("batches")
-            or baseline[peer]["queue"].get("additional_queued")
-            or baseline[peer]["queue"].get("open_batch_count")
+            or caps.get("chat_inbox") is not True
+            or baseline[peer]["inbox"].get("unread_count") != 0
         ):
             raise LabError(f"{peer} is not ready for a clean release")
     submission = Path(meta["team_submission"])
     if os.path.lexists(submission):
         raise LabError("Team submission must be empty at release")
     seconds = meta["manifest"]["duration_seconds"]
+    tavily = shutil.which("tvly")
+    research = (
+        f'Web search is available through the Tavily CLI: {shlex.quote(tavily)} search "your query" --json. '
+        if tavily
+        else ""
+    )
     stop = Event()
     with ThreadPoolExecutor(max_workers=len(_PEERS) * 3) as pool:
-        watchers = [
-            pool.submit(watch_peer, meta, peer, directory, stop, queue_enabled[peer])
-            for peer in _PEERS
-        ]
+        watchers = [pool.submit(watch_peer, meta, peer, directory, stop) for peer in _PEERS]
         try:
             start = time.monotonic()
             start_ns = time.time_ns()
             cutoff_ns = start_ns + seconds * 1_000_000_000
             deadline = datetime.fromtimestamp(cutoff_ns / 1e9, UTC).isoformat()
-            prompt = _KICKOFF.format(minutes=seconds // 60, deadline=deadline)
+            prompt = _KICKOFF.format(minutes=seconds / 60, deadline=deadline, research=research)
             kickoffs = {
                 p: pool.submit(peer_control, meta, p, ["prompt", "--prompt", prompt], seconds + 10)
                 for p in _PEERS
@@ -1522,6 +1552,12 @@ def command_collect(args: argparse.Namespace) -> int:
                 dest = folder / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
+            activity = [
+                {**entry, "journal": rel}
+                for rel in cutoff[peer]["journals"]
+                for entry in native_inbox_activity(folder / rel)
+            ]
+            write_json(folder / "inbox-activity.json", activity)
             if cutoff[peer].get("journal_error") or not cutoff[peer]["journals"]:
                 raise LabError("Incomplete native journal evidence")
         except (LabError, OSError) as exc:

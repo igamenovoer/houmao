@@ -156,13 +156,19 @@ class PluginRequestPresentation(_PluginModel):
     messages: list[PluginRequestMessage] = Field(min_length=1)
 
 
+class PluginChatInboxNotice(_PluginModel):
+    """Supply the count for a host-rendered CCCC inbox notice."""
+
+    unread_count: int = Field(ge=1, le=9_223_372_036_854_775_807)
+
+
 class PluginEvent(_PluginModel):
     """Represent one ordinary notification, without a queued delivery authority."""
 
     source_event_id: str = Field(min_length=1, max_length=512)
     text: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
-    presentation: PluginRequestPresentation | None = Field(
+    presentation: PluginRequestPresentation | PluginChatInboxNotice | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

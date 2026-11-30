@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import os
@@ -373,7 +374,12 @@ def test_cli_retry_round_trip_matches_actual_plugin_schema(
     assert result == 0, capsys.readouterr()
     call.assert_awaited_once_with(
         "chat.retry",
-        {"event_id": "event-1", "actor_ids": ["actor-2"], "allow_uncertain_retry": True},
+        {
+            "event_id": "event-1",
+            "binding_tag": hashlib.sha256(b"binding").hexdigest(),
+            "actor_ids": ["actor-2"],
+            "allow_uncertain_retry": True,
+        },
         mutation=True,
     )
 
@@ -526,16 +532,18 @@ def test_cli_help_and_version_are_local(
     gateway, direct = help_text.split("Direct commands", maxsplit=1)
     assert "Gateway commands" in gateway and "--signer-binding" in gateway
     assert "The instance selects the Group" in gateway and "event.handle" in gateway
-    assert len([line for line in gateway.splitlines() if line.startswith("  houmao-cccc ")]) == 6
+    assert len([line for line in gateway.splitlines() if line.startswith("  houmao-cccc ")]) == 9
     assert "chat reply --event-ref" in direct and "chat deliveries --event-id" in direct
     for line in help_text.splitlines():
         if line.startswith("  houmao-cccc "):
-            arguments = modules.cli._parser().parse_args(shlex.split(line)[1:])
+            shell = line.replace("$RECEIPT", "ack_cccc.example")
+            arguments = modules.cli._parser().parse_args(shlex.split(shell)[1:])
             modules.cli._request(arguments, direct=arguments.direct_profile is not None)
 
     for command, expected in [
         (["chat", "deliveries"], ["Gateway mode", "--handle", "--event-ref", "Direct mode"]),
         (["members"], ["--group", "selected Group"]),
+        (["chat", "inbox"], ["chat inbox", "chat details", "chat reply", "chat ack"]),
     ]:
         with pytest.raises(SystemExit) as command_help:
             modules.cli.run([*command, "--help"])
@@ -558,6 +566,12 @@ def test_cli_help_and_version_are_local(
         (["members", "--unknown", "private-value"], "unsupported_option", "--unknown"),
         (["members", "--unknown=private-value"], "unsupported_option", "--unknown"),
         (["chat", "history", "--limit", "private-value"], "invalid_usage", "--limit"),
+        (["chat", "history", "--group", "private-value"], "unsupported_option", "--group"),
+        (
+            ["chat", "history", "--connection-token=private-value"],
+            "unsupported_option",
+            "--connection-token",
+        ),
         (
             ["chat", "deliveries", "--handle", "a", "--handle", "private-value"],
             "invalid_usage",
@@ -588,6 +602,9 @@ def test_cli_parser_errors_are_safe(
     assert detail["error_code"] == code
     assert detail.get("option") == option
     assert "--help" in detail["guidance"]
+    if arguments[:2] == ["chat", "history"] and code == "unsupported_option":
+        assert "houmao-cccc chat history --help" in detail["guidance"]
+        assert "houmao-cccc chat inbox" in detail["guidance"]
 
 
 @pytest.mark.parametrize(
@@ -715,147 +732,252 @@ def test_cli_uses_unsigned_loopback_https_proxy_prefix(
     assert json.loads(capsys.readouterr().out) == {}
 
 
-@pytest.mark.parametrize("managed_self", [True, False])
-def test_cli_queue_routes_keep_the_selected_gateway(
+@pytest.mark.parametrize("instance", ["cccc", "team"])
+def test_managed_cli_notice_commands_use_scoped_gateway(
     modules: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    managed_self: bool,
+    instance: str,
 ) -> None:
-    """Send exact queue fields through the selected instance's authorized HTTP client."""
+    """Use the commands printed in a notice, then acknowledge the selected body."""
 
     client = Mock()
     selected = Mock(return_value=client)
-    direct = AsyncMock(side_effect=AssertionError("queue access must not start direct intake"))
+    direct = AsyncMock(side_effect=AssertionError("inbox access must not start direct intake"))
     monkeypatch.setattr(modules.cli, "managed_self_gateway_client", selected)
     monkeypatch.setattr(modules.cli, "invoke_direct", direct)
-    args = ["--instance", "team"]
-    if not managed_self:
-        base_url = "https://gateway.example/agents/alpha"
-        signer = tmp_path / "signer.json"
-        signer.write_text(
-            json.dumps(
-                {
-                    "base_url": base_url,
-                    "owner": {"agent_id": "agent", "context_id": "context"},
-                    "purpose": "caller",
-                    "private_key_path": str(tmp_path / "key"),
-                }
-            )
-        )
-        signer.chmod(0o600)
-        args.extend(["--gateway-url", base_url, "--signer-binding", str(signer)])
-        monkeypatch.setattr(
-            modules.cli.GatewayClient, "request_plugin_json", client.request_plugin_json
-        )
+    handle = f"msg_{instance}.example"
+    receipt = f"ack_{instance}.provider-receipt"
+    inbox_flags = ["--instance", instance] if instance != "cccc" else []
+    reply = [
+        "chat",
+        "reply",
+        "--handle",
+        handle,
+        "--operation-id",
+        "reply-1",
+        "--text",
+        "Received.",
+    ]
+    reply_body = {"operation_id": "reply-1", "text": "Received.", "handle": handle}
     cases = [
         (
-            ["peek", "--min-messages", "2", "--wait-seconds", "1.5"],
+            [*inbox_flags, "chat", "inbox"],
             "GET",
-            "/chat/queue?min_messages=2&wait_seconds=1.5",
+            "/chat/inbox",
             None,
-            {
-                "snapshot": "opaque-snapshot",
-                "batches": [[{"sender": "one", "text": "request", "handle": "msg_team.reply"}]],
-            },
+            {"unread_count": 1, "messages": [{"handle": handle}], "has_more": False},
         ),
         (
-            ["pop", "--snapshot", "opaque-snapshot", "--operation-id", "read-1"],
-            "POST",
-            "/chat/queue/pop",
-            {"snapshot": "opaque-snapshot", "operation_id": "read-1"},
-            {"operation_id": "read-1", "receipt": "opaque-receipt"},
-        ),
-        (
-            ["pop-result", "--operation-id", "read-1"],
+            ["chat", "details", "--handle", handle],
             "GET",
-            "/chat/queue/pops/read-1",
+            f"/messages/{handle}",
             None,
-            {"operation_id": "read-1", "found": True, "receipt": "opaque-receipt"},
+            {"text": "Read this.", "complete": True, "receipt": receipt},
         ),
         (
-            ["ack", "--receipt", "opaque-receipt"],
+            ["chat", "ack", "--receipt", receipt],
             "POST",
-            "/chat/queue/ack",
-            {"receipt": "opaque-receipt"},
-            {"receipt": "opaque-receipt", "acknowledged": True},
+            "/chat/ack",
+            {"receipt": receipt},
+            {"event_id": "event-1", "acknowledged": True},
+        ),
+        (
+            reply,
+            "POST",
+            "/chat/reply",
+            reply_body,
+            {"event": {"event_id": "reply-event", "reply_to": "event-1"}},
+        ),
+        (
+            reply,
+            "POST",
+            "/chat/reply",
+            reply_body,
+            {"event": {"event_id": "reply-event", "reply_to": "event-1"}, "duplicate": True},
         ),
     ]
     for flags, method, path, body, response in cases:
         client.request_plugin_json.reset_mock(return_value=True)
         client.request_plugin_json.return_value = response
-        assert modules.cli.run([*args, "chat", *flags]) == 0
+        assert modules.cli.run(flags) == 0
         client.request_plugin_json.assert_called_once_with(
-            method, "/v1/plugins/team" + path, body=body
+            method, f"/v1/plugins/{instance}" + path, body=body
         )
         assert json.loads(capsys.readouterr().out) == response
-    assert selected.call_count == (len(cases) if managed_self else 0)
+    assert selected.call_count == len(cases)
     direct.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    "flags",
-    [
-        ["peek", "--min-messages", "2"],
-        ["pop", "--snapshot", "private-snapshot", "--operation-id", "read-1"],
-        ["pop-result", "--operation-id", "read-1"],
-    ],
-)
-def test_cli_gateway_queue_actions_require_gateway_before_direct_profile(
+def test_cli_applies_bounded_paging_to_selected_instance(
+    modules: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Forward gateway pagination exactly and preserve the returned continuation."""
+
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the exact URL for each read."""
+
+        requests.append((request.method, request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={"cursor": "next", "complete": False})
+
+    transport = httpx.MockTransport(handler)
+    base = ["--gateway-url", "http://127.0.0.1:9000"]
+    assert (
+        modules.cli.run(
+            [
+                *base,
+                "--instance",
+                "team",
+                "chat",
+                "inbox",
+                "--limit",
+                "2",
+                "--max-bytes",
+                "1024",
+                "--cursor",
+                "list-cursor",
+            ],
+            transport=transport,
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["cursor"] == "next"
+    assert (
+        modules.cli.run(
+            [
+                *base,
+                "chat",
+                "details",
+                "--handle",
+                "msg_team.example",
+                "--max-bytes",
+                "2048",
+                "--cursor",
+                "body-cursor",
+            ],
+            transport=transport,
+        )
+        == 0
+    )
+    assert requests == [
+        (
+            "GET",
+            "/v1/plugins/team/chat/inbox",
+            {"limit": "2", "max_bytes": "1024", "cursor": "list-cursor"},
+        ),
+        (
+            "GET",
+            "/v1/plugins/team/messages/msg_team.example",
+            {"max_bytes": "2048", "cursor": "body-cursor"},
+        ),
+    ]
+
+
+@pytest.mark.parametrize("minimum,expected", [(256, 256), (True, None), (2**30, None)])
+def test_cli_reports_only_bounded_inbox_size_hint(
+    modules: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    minimum: int | bool,
+    expected: int | None,
+) -> None:
+    """Keep an actionable minimum without exposing uncontrolled error detail."""
+
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            422,
+            json={
+                "detail": {
+                    "error_code": "content_limit",
+                    "minimum_bytes": minimum,
+                    "text": "untrusted message content",
+                }
+            },
+        )
+    )
+    assert (
+        modules.cli.run(
+            ["--gateway-url", "http://127.0.0.1:9000", "chat", "inbox", "--max-bytes", "40"],
+            transport=transport,
+        )
+        == 1
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["error_code"] == "content_limit"
+    assert result.get("minimum_bytes") == expected
+    assert "text" not in result
+
+
+@pytest.mark.parametrize("flags", [["inbox"], ["details", "--handle", "msg_team.example"]])
+def test_cli_gateway_inbox_actions_require_gateway_before_direct_profile(
     modules: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     flags: list[str],
 ) -> None:
-    """A queue command cannot become a competing Actor-profile pull."""
+    """A managed inbox command cannot access a direct Actor profile."""
 
     load = Mock(side_effect=AssertionError("unexpected profile access"))
     monkeypatch.setattr(modules.cli, "_direct_profile", load)
     assert modules.cli.run(["--direct-profile", "/private/profile", "chat", *flags]) == 1
     error = capsys.readouterr().err
-    assert json.loads(error)["error_code"] == "gateway_queue_requires_gateway"
+    assert json.loads(error)["error_code"] == "gateway_inbox_requires_gateway"
     assert "private" not in error
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["peek", "pop", "pop-result"])
+def test_cli_retires_managed_queue_commands(
+    modules: SimpleNamespace, capsys: pytest.CaptureFixture[str], action: str
+) -> None:
+    """The removed managed commands fail locally."""
+
+    with pytest.raises(SystemExit) as failure:
+        modules.cli.run(["chat", action])
+    assert failure.value.code == 2
+    assert json.loads(capsys.readouterr().err)["error_code"] == "invalid_usage"
 
 
 @pytest.mark.parametrize(
     ("flags", "error_code"),
     [
-        (["peek", "--min-messages", "0"], "invalid_queue_threshold"),
-        (["peek", "--wait-seconds", "nan"], "invalid_queue_wait"),
-        (["peek", "--wait-seconds", "21"], "invalid_queue_wait"),
-        (["pop", "--snapshot", "", "--operation-id", "read-1"], "invalid_snapshot"),
-        (["pop-result", "--operation-id", "private/value"], "invalid_operation_id"),
-        (["ack", "--receipt", ""], "invalid_receipt"),
+        (["chat", "inbox", "--limit", "0"], "invalid_inbox_limit"),
+        (["chat", "inbox", "--max-bytes", "1048577"], "invalid_byte_budget"),
+        (["chat", "details", "--handle", "msg_team.example", "--cursor", ""], "invalid_cursor"),
+        (["chat", "ack", "--receipt", "private-legacy-receipt"], "invalid_receipt"),
+        (
+            ["--instance", "team", "chat", "ack", "--receipt", "ack_cccc.private"],
+            "receipt_instance_mismatch",
+        ),
     ],
 )
-def test_cli_rejects_invalid_queue_arguments_before_transport(
+def test_cli_rejects_invalid_inbox_arguments_before_transport(
     modules: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     flags: list[str],
     error_code: str,
 ) -> None:
-    """Keep queue bounds, exact IDs, and private token inputs local."""
+    """Keep bounds, instance scope, and private receipt input local."""
 
     load = Mock(side_effect=AssertionError("unexpected gateway resolution"))
     monkeypatch.setattr(modules.cli, "_bound_client", load)
-    assert modules.cli.run(["chat", *flags]) == 1
+    assert modules.cli.run(flags) == 1
     error = capsys.readouterr().err
     assert json.loads(error)["error_code"] == error_code and "private" not in error
     load.assert_not_called()
 
 
-def test_cli_pop_loss_keeps_operation_id_for_same_gateway_lookup(
+def test_cli_ack_loss_preserves_receipt_for_an_explicit_retry(
     modules: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Return uncertainty without retrying or disclosing the snapshot."""
+    """A lost acknowledgement response sends no automatic retry and hides the receipt."""
 
     calls = []
 
     def lose_response(request: httpx.Request) -> httpx.Response:
-        """Simulate a lost response after the single pop request."""
+        """Simulate the selected gateway receiving one acknowledgement."""
 
         calls.append(request.url.path)
         raise httpx.ReadError("private-error", request=request)
@@ -864,26 +986,134 @@ def test_cli_pop_loss_keeps_operation_id_for_same_gateway_lookup(
         [
             "--gateway-url",
             "http://127.0.0.1:9000",
-            "--instance",
-            "team",
             "chat",
-            "pop",
-            "--operation-id",
-            "read-1",
-            "--snapshot",
-            "private-snapshot",
+            "ack",
+            "--receipt",
+            "ack_team.private-receipt",
         ],
         transport=httpx.MockTransport(lose_response),
     )
-    assert result == 1 and calls == ["/v1/plugins/team/chat/queue/pop"]
+    assert result == 1 and calls == ["/v1/plugins/team/chat/ack"]
     error = capsys.readouterr().err
     assert json.loads(error) == {
         "error_code": "gateway_unavailable",
         "retryable": True,
         "dispatch_outcome": "unknown",
-        "operation_id": "read-1",
     }
     assert "private" not in error
+
+
+def test_managed_cli_gets_send_token_through_one_selected_client(
+    modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Discover the token and submit once using the exact same client and instance."""
+
+    client = Mock()
+    client.request_plugin_json.side_effect = [{"connection_token": "discovered"}, {"stored": True}]
+    resolve = Mock(return_value=client)
+    monkeypatch.setattr(modules.cli, "managed_self_gateway_client", resolve)
+    assert (
+        modules.cli.run(
+            [
+                "--instance",
+                "team",
+                "chat",
+                "send",
+                "--operation-id",
+                "send-1",
+                "--to",
+                "actor-2",
+                "--text",
+                "Please review.",
+            ],
+        )
+        == 0
+    )
+    resolve.assert_called_once()
+    assert [c.args for c in client.request_plugin_json.call_args_list] == [
+        ("GET", "/v1/plugins/team/members"),
+        ("POST", "/v1/plugins/team/chat/send"),
+    ]
+    assert client.request_plugin_json.call_args.kwargs["body"] == {
+        "connection_token": "discovered",
+        "operation_id": "send-1",
+        "to": ["actor-2"],
+        "text": "Please review.",
+        "mode": "send",
+    }
+    assert json.loads(capsys.readouterr().out) == {"stored": True}
+
+
+@pytest.mark.parametrize(
+    ("fault", "posts", "code", "outcome"),
+    [
+        ("forbidden", 0, "gateway_request_failed", "not_sent"),
+        ("discovery_lost", 0, "gateway_unavailable", "not_sent"),
+        ("malformed_token", 0, "invalid_members_response", "not_sent"),
+        ("stale_token", 1, "stale_connection_token", None),
+        ("lost_mutation", 1, "gateway_unavailable", "unknown"),
+    ],
+)
+def test_gateway_send_preserves_failed_discovery_and_mutation_boundaries(
+    modules: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    posts: int,
+    code: str,
+    outcome: str | None,
+) -> None:
+    """Keep the caller's operation ID and never expose a discovered token or resend."""
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Fail at the requested point in the lookup and send workflow."""
+
+        calls.append(request.method)
+        if request.method == "GET":
+            assert request.url.path == "/v1/plugins/team/members"
+            if fault == "discovery_lost":
+                raise httpx.ReadError("private-error", request=request)
+            if fault == "forbidden":
+                return httpx.Response(403, json={})
+            if fault == "malformed_token":
+                return httpx.Response(200, json={"connection_token": None})
+            return httpx.Response(200, json={"connection_token": "private-token"})
+        assert request.url.path == "/v1/plugins/team/chat/send"
+        assert json.loads(request.content)["connection_token"] == "private-token"
+        if fault == "lost_mutation":
+            raise httpx.ReadError("private-error", request=request)
+        return httpx.Response(409, json={"detail": {"error_code": "stale_connection_token"}})
+
+    assert (
+        modules.cli.run(
+            [
+                "--gateway-url",
+                "http://127.0.0.1:9000",
+                "--instance",
+                "team",
+                "chat",
+                "send",
+                "--operation-id",
+                "send-1",
+                "--to",
+                "actor-2",
+                "--text",
+                "Please review.",
+            ],
+            transport=httpx.MockTransport(handler),
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    output = captured.out or captured.err
+    error = json.loads(output)
+    assert calls == ["GET", *(["POST"] if posts else [])]
+    assert error["error_code"] == code and error["operation_id"] == "send-1"
+    assert error.get("dispatch_outcome") == outcome
+    assert "private" not in output
 
 
 def test_cli_retains_safe_uncertainty_and_caller_operation_id(

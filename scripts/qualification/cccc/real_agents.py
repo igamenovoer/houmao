@@ -11,6 +11,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import time
@@ -53,6 +54,47 @@ def _wait(callback: Any, timeout: float, message: str) -> Any:
     raise SmokeError(message)
 
 
+def _kimi_notice(run_path: Path, *, marker: str, event_id: str, handle: str) -> dict[str, Any]:
+    """Read the exact native notice from the Kimi Web main journal."""
+
+    run = json.loads((run_path / "run.json").read_text())
+    manifest = json.loads(Path(run["identity"]["manifest_path"]).read_text())
+    journal = Path(manifest["backend_state"]["evidence_path"]).resolve()
+    _require(
+        journal.is_relative_to(run_path.resolve())
+        and journal.parts[-3:] == ("agents", "main", "wire.jsonl"),
+        "Kimi Web did not select the fixture's main native journal",
+    )
+    notices = []
+    with journal.open() as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                break
+            row = json.loads(line)
+            if row.get("type") != "turn.prompt":
+                continue
+            for part in row.get("input", []):
+                text = part.get("text", "") if isinstance(part, dict) else ""
+                if re.match(r"^You have [1-9][0-9]* unread CCCC messages?\.", text):
+                    notices.append((row["promptId"], text))
+    _require(len(notices) == 1, "Expected exactly one native count notice for the exchange")
+    prompt_id, text = notices[0]
+    _require(
+        len(text.encode()) <= 1024
+        and all(private_value not in text for private_value in (marker, event_id, handle))
+        and all(
+            command in text
+            for command in (
+                "chat inbox",
+                "chat details --handle HANDLE",
+                "chat reply --handle HANDLE",
+            )
+        ),
+        "The native count notice exposed message data or omitted its guide",
+    )
+    return {"native_notice_prompt_id": prompt_id, "native_notice_bytes": len(text.encode())}
+
+
 def _exchange(
     mode: str,
     cli: Path,
@@ -63,7 +105,7 @@ def _exchange(
     timeout: float,
     prompt_run: Any,
 ) -> dict[str, Any]:
-    """Ask real agents to send and reply, with an explicit agent-authored Mail read."""
+    """Ask real agents to retrieve, acknowledge, and reply to an addressed message."""
 
     prefix = "/v1/plugins/cccc"
     before: dict[str, Any] | None = None
@@ -73,17 +115,20 @@ def _exchange(
         before = response.json()
         authority = ["--binding-id", bindings[0]["binding_id"]]
     else:
-        response = httpx.get(gateways[0] + prefix + "/members", trust_env=False, timeout=20)
-        _require(response.status_code == 200, "Qualified chat membership is unavailable")
-        token = response.json().get("connection_token")
         _require(
-            isinstance(token, str) and bool(token), "Qualified chat connection token is unavailable"
+            all(
+                httpx.get(url + prefix + "/capabilities", trust_env=False, timeout=20)
+                .json()
+                .get("chat_inbox")
+                is True
+                for url in gateways
+            ),
+            "Qualified managed chat inbox is unavailable",
         )
-        authority = ["--connection-token", token]
+        authority = []
     command = [
         str(cli),
-        "--gateway-url",
-        gateways[0],
+        *(["--gateway-url", gateways[0]] if mode == "mail" else []),
         mode,
         "send",
         *authority,
@@ -212,20 +257,66 @@ def _exchange(
         "agent_authored_reply": True,
     }
     if mode == "chat":
+        workdir = run_paths[1] / "workdir"
+        inbox = json.loads((workdir / "cccc-inbox.json").read_text())
+        opened = json.loads((workdir / "cccc-detail.json").read_text())
+        acknowledgment = json.loads((workdir / "cccc-ack.json").read_text())
+        event_id = observed["sent"]["id"]
+        selected = next((row for row in inbox["messages"] if row.get("event_id") == event_id), {})
+        _require(
+            selected.get("sender") == "sender"
+            and selected.get("mode") == "request_reply"
+            and selected.get("timestamp") == observed["sent"]["ts"]
+            and "text" not in selected
+            and isinstance(selected.get("handle"), str)
+            and selected.get("handle") == opened.get("handle")
+            and opened.get("event_id") == event_id
+            and opened.get("text") == observed["sent"]["data"]["text"]
+            and opened.get("complete") is True
+            and observed["reply"]["data"].get("message_mode") == "send",
+            "Real-agent inbox and detail results do not identify the original event",
+        )
+        _require(
+            acknowledgment.get("event_id") == event_id
+            and acknowledgment.get("acknowledged") is True,
+            "Real-agent acknowledgment did not target the exact message",
+        )
         receipts = httpx.get(
             gateways[0] + prefix + "/chat/deliveries",
             params={"event_ref": observed["sent"]["event_ref"]},
             trust_env=False,
             timeout=20,
         ).json()
+        addressed = [r for r in receipts["deliveries"] if r.get("actor_id") == "receiver"]
+        notice = next(
+            (
+                r
+                for r in addressed
+                if r.get("record_kind") == "notice"
+                and r.get("notice", {}).get("outcome") == "accepted"
+            ),
+            None,
+        )
+        _require(notice is not None, "Real-agent count notice handoff was not confirmed")
         _require(
             any(
-                r.get("actor_id") == "receiver" and r.get("state") == "accepted"
-                for r in receipts["deliveries"]
+                r.get("inbox_state") == "available_read" and r.get("retrieved") is True
+                for r in addressed
             ),
-            "Real-agent ordinary handoff was not confirmed",
+            "Provider did not confirm the exact body retrieval and acknowledgment",
         )
-        result["ordinary_handoff"] = "accepted"
+        result.update(
+            ordinary_notice_handoff="accepted",
+            agent_authored_detail=True,
+            agent_authored_acknowledgment=True,
+        )
+        run = json.loads((run_paths[1] / "run.json").read_text())
+        if (run["configuration"]["client"], run["configuration"]["mode"]) == ("kimi", "web"):
+            result.update(
+                _kimi_notice(
+                    run_paths[1], marker=marker, event_id=event_id, handle=selected["handle"]
+                )
+            )
     else:
         assert before is not None
         receipt_response = httpx.get(
@@ -285,17 +376,20 @@ def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
     config = resolve_config(
         case=arguments.case,
         client=arguments.client,
+        mode=arguments.agent_mode,
         model=arguments.model,
         env_file=arguments.env_file.resolve(),
     )
     role = work / "role.md"
     role.write_text(
         "You are a coding agent participating in a real CCCC integration smoke. "
-        "Perform requested local tool commands. The incoming CCCC request fence contains a "
-        "messages list. For each entry with mode=request_reply, wait 8 seconds using a shell "
-        "tool, then author a reply with the requested marker using the local plugin POST "
-        "/chat/reply from the header or installed CLI chat reply. Use that entry's handle "
-        "and a fresh operation_id. Do not look for provider "
+        "Perform requested local tool commands. On a CCCC unread chat notice, follow its "
+        "list, read, and reply guide using your verified managed CLI. Save the actual CLI inbox "
+        "output to cccc-inbox.json. Use the selected request_reply header's handle to open "
+        "the message and save the actual detail output to cccc-detail.json. Acknowledge its "
+        "final-page receipt and save the actual acknowledgment output to cccc-ack.json. "
+        "Reply with the requested marker using the same handle and a fresh operation ID. "
+        "All three output files belong in your starting workspace. Do not look for provider "
         "credentials or use CCCC administrator/MCP interfaces. "
         "A content-free CCCC Mail notice does not ask you to read Mail yet. Acknowledge "
         "the notice and finish; consume Mail only when the operator explicitly asks. "
@@ -454,10 +548,13 @@ def main() -> None:
     parser.add_argument("--env-file", required=True, type=Path)
     parser.add_argument("--case", choices=("cloud-api", "self-hosted"), default="cloud-api")
     parser.add_argument("--client", choices=("claude", "codex", "kimi"), default="claude")
+    parser.add_argument("--agent-mode", choices=("headless", "web"), default="headless")
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=("chat", "mail"), default="chat")
     parser.add_argument("--timeout", type=float, default=300)
     arguments = parser.parse_args()
+    if arguments.mode == "mail" and arguments.agent_mode != "headless":
+        parser.error("The Mail smoke requires headless readiness checks.")
     os.umask(0o077)
     try:
         print(json.dumps(qualify(arguments), indent=2))

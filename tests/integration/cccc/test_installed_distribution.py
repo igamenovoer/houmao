@@ -35,7 +35,7 @@ def test_installed_setup_failure_is_explicit(tmp_path: Path) -> None:
 
 
 def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> None:
-    """Install only selected wheels and inspect actual service handoff receipts."""
+    """Install selected wheels and verify notice admission and actual inbox receipts."""
 
     wheelhouse = os.environ.get("HOUMAO_CCCC_WHEELHOUSE")
     endpoint = os.environ.get("HOUMAO_CCCC_TEST_URL")
@@ -76,7 +76,8 @@ def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> Non
     for mode in report["modes"]:
         for evidence in (
             "owner_isolation",
-            "chat_handoff",
+            "chat_notice_handoff",
+            "chat_explicit_read_and_ack",
             "reply_ancestry",
             "reference_continuity",
             "restart_no_replay",
@@ -95,10 +96,7 @@ def test_independent_wheels_in_both_gateway_process_modes(tmp_path: Path) -> Non
             "group_assertions",
         ):
             assert mode[evidence] is True
-        assert mode["gateway_queue_access"] in {"qualified", "unsupported"}
-    assert len({mode["gateway_queue_access"] for mode in report["modes"]}) == 1
-    if os.environ.get("HOUMAO_CCCC_REQUIRE_QUEUE_ACCESS") == "1":
-        assert all(mode["gateway_queue_access"] == "qualified" for mode in report["modes"])
+        assert mode["gateway_chat_inbox"] == "qualified"
     outcomes = {mode["execution_mode"]: mode for mode in report["modes"]}
     assert outcomes["detached_process"]["body_replacement_fenced"] is True
     assert outcomes["tmux_auxiliary_window"]["body_death_fenced"] is True

@@ -41,11 +41,11 @@ Each run requires a fresh work root. Its retained `venv/bin/python` and `venv/bi
 
 The current-wheel run connects to the selected CCCC service with distinct Actor grants. It verifies ordinary Chat and Mail using signed self and admin calls, verifies the connection control before and after first-key registration, and dispatches to a broader receiver with explicit settings and a seeded admin. The installed Mail CLI uses `--signer-binding` with an owner-private fixture file.
 
-When the selected receiver advertises gateway queue reads, the installed run peeks and pops during active turns in scheduled pull, push ASAP, and timed push. It verifies exact receipt acknowledgment, ordinary notification after a selection loses its claim, and recovery through a replacement gateway. For a release qualification that requires these checks, set `HOUMAO_CCCC_REQUIRE_QUEUE_ACCESS=1` in the installed distribution pytest invocation. Against an ordinary v2 service, the same test verifies the typed unsupported queue response and ordinary delivery.
+The installed run requires the receiver's `chat_inbox_notices_v1` capability. Scheduled pull, push ASAP, and timed push exercise in-turn header listing, bounded body reads, and acknowledgment of selected events. The fixture releases each active turn after the runner checks that the addressed inbox drained. The runner discards an acknowledgment response, reattaches the gateway, and repeats the original receipt. It checks that old handles are rejected and that already acknowledged messages stay cleared.
 
 ## Run Two Real Coding Agents
 
-Use the supported [local agent fixture configuration](../../agents/test-fixtures/README.md) and choose a real client/profile explicitly. For the cloud-api DeepSeek example, keep `DEEPSEEK_API_KEY` and the matching client base URL in the selected private `.env`; the driver delegates credential loading to the fixture helper.
+Use the supported fixture configuration and select a real client and model. The example uses Kimi Web and self-hosted Qwen 3.8. Keep the endpoint and credentials in a private environment file outside the checkout. [Agent fixture configuration](../../agents/test-fixtures/README.md)
 
 ```bash
 /external/private/cccc-installed-run/venv/bin/python -I \
@@ -53,10 +53,11 @@ Use the supported [local agent fixture configuration](../../agents/test-fixtures
   --source-root "$PWD" \
   --work-root "$HOME/.local/state/houmao/cccc-real-chat" \
   --endpoint http://127.0.0.1:8849 \
-  --env-file "$PWD/.env" --case cloud-api --client claude --model deepseek-flash
+  --env-file "$HOME/.config/houmao/cccc-self-hosted.env" \
+  --case self-hosted --client kimi --agent-mode web --model Qwen/Qwen3.8-27B-FP8
 ```
 
-Keep the normal developer `PATH` so the supported launcher captures the actual client and real tmux. Invoke the installed Python by absolute path; adding the stand-in environment's entire `bin/` directory to `PATH` would select its test-only tmux wrapper. The driver imports fixture utilities from their utility directory while requiring Houmao/plugin imports from the installed environment. It creates distinct managed owners and Actor grants, attaches their gateways, asks one agent to send chat, and verifies the peer's authored reply and native ancestry. Cleanup targets only captured agent identities and the owned Group.
+Keep the normal developer `PATH` so the supported launcher captures the actual client and real tmux. Invoke the installed Python by absolute path. The stand-in environment's `bin/` directory also contains a test-only tmux wrapper. The driver imports fixture utilities from the checkout and Houmao and the CCCC plugin from the installed environment. It creates distinct managed owners and Actor grants, attaches their gateways, and asks one agent to send chat. The receiver follows the count notice guide. The driver verifies its saved list, explicit read and acknowledgment results, provider notice outcome, and native reply ancestry. With Kimi Web it also records the prompt ID and byte length from the recipient's main native journal. Cleanup targets only captured agent identities and the owned Group.
 
 The driver prints a sanitized result. Native agent output and detailed failure traces remain in the private work root. A failed real-client or model request is an unresolved gate, even when stand-in tests pass.
 

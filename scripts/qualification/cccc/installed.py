@@ -7,7 +7,8 @@ wheelhouse only and copies its utility runner outside the source checkout.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import http.client
 import importlib.metadata
@@ -321,6 +322,8 @@ def _receipt(
     states: set[str],
     *,
     seconds: float = 25,
+    notice: bool = False,
+    inbox_state: str | None = None,
 ) -> dict[str, Any]:
     """Wait for one authoritative recipient attempt in an explicit terminal state."""
 
@@ -335,13 +338,12 @@ def _receipt(
             "/v1/plugins/cccc/chat/deliveries?" + urlencode({"event_ref": event_ref}),
         )
         observed.clear()
-        observed.extend(
-            str(row.get("state"))[:32]
-            for row in document.get("deliveries", [])
-            if isinstance(row, dict)
-        )
         for row in document.get("deliveries", []) if code == 200 else []:
-            if row.get("actor_id") == "receiver" and row.get("state") in states:
+            if row.get("actor_id") != "receiver" or (row.get("record_kind") == "notice") != notice:
+                continue
+            state = row.get("notice", {}).get("outcome") if notice else row.get("state")
+            observed.append(str(state)[:32])
+            if state in states and (inbox_state is None or row.get("inbox_state") == inbox_state):
                 result.update(row)
                 return True
         return False
@@ -360,6 +362,7 @@ def _receipt(
                 "offered",
                 "staged",
                 "started",
+                "deferred",
                 "accepted",
                 "refused",
                 "failed",
@@ -378,8 +381,8 @@ def _receipt(
     return result
 
 
-def _refuse_pending_chat(profile: Path, event_id: str) -> str:
-    """Settle one exact offered attempt as refused without handing it to a body."""
+def _refuse_inbox_notice(profile: Path, binding_id: str) -> str:
+    """Record one synthetic native refusal for a real provider notice decision."""
 
     import httpx
 
@@ -400,26 +403,35 @@ def _refuse_pending_chat(profile: Path, event_id: str) -> str:
                 )
             )
 
-        lease = rpc("lease.acquire", {"transport": "pull", "receiver": "gateway"})
+        tag = hashlib.sha256(binding_id.encode()).hexdigest()
+        lease = rpc(
+            "lease.acquire",
+            {
+                "transport": "pull",
+                "receiver": "gateway",
+                "chat_contract": "inbox_notices_v1",
+                "binding_tag": tag,
+            },
+        )
         scope = {field: lease[field] for field in ("lease_id", "lease_generation")}
         try:
-            offers = rpc("lease.next", {**scope, "limit": 1})["offers"]
+            bound = {**scope, "binding_tag": tag}
+            snapshot = rpc("chat.inbox.status", bound)
             _require(
-                len(offers) == 1 and offers[0]["event_id"] == event_id,
-                "Refusal fixture did not select the expected pending event",
+                snapshot["unread_count"] == 1,
+                "Refusal fixture did not isolate the expected unread event",
             )
-            attempt_id = str(offers[0]["attempt_id"])
             dispatch_id = uuid.uuid4().hex
             started = rpc(
-                "lease.start",
-                {**scope, "dispatch_id": dispatch_id, "attempt_ids": [attempt_id]},
+                "chat.notice.start",
+                {**bound, "dispatch_id": dispatch_id, "watermark": snapshot["watermark"]},
             )
             _require(started["outcome"] == "started", "Refusal fixture did not start")
             rpc(
-                "lease.settle",
-                {**scope, "dispatch_id": dispatch_id, "outcome": "refused", "retryable": True},
+                "chat.notice.settle",
+                {**bound, "dispatch_id": dispatch_id, "outcome": "refused", "retryable": True},
             )
-            return attempt_id
+            return dispatch_id
         finally:
             rpc("lease.release", scope)
 
@@ -444,8 +456,10 @@ def _qualify_receipt_discovery(
     )
     _require(status == 200, "Receipt setup did not release gateway intake")
     event = _send(support, sender, "Synthetic receipt retry")["event"]
-    _receipt(support, sender, event["event_ref"], {"pending"})
-    refused_id = _refuse_pending_chat(root / "actor-credential.json", event["id"])
+    _receipt(support, sender, event["event_ref"], {"pending"}, inbox_state="available_unread")
+    refused_id = _refuse_inbox_notice(
+        root / "actor-credential.json", receiver["binding"]["binding_id"]
+    )
     _gateway_cli(
         work,
         sender,
@@ -464,14 +478,32 @@ def _qualify_receipt_discovery(
         url, "/v1/plugins/cccc/connection/connect", selection, client=admin
     )
     _require(status == 200, "Receipt setup did not reconnect gateway intake")
-    accepted = _receipt(support, sender, event["event_ref"], {"accepted"}, seconds=60)
+    accepted = _receipt(support, sender, event["event_ref"], {"accepted"}, seconds=60, notice=True)
     via_handle = _gateway_cli(work, sender, ["chat", "deliveries", "--handle", event["handle"]])
     via_ref = _gateway_cli(work, sender, ["chat", "deliveries", "--event-ref", event["event_ref"]])
     via_id = direct("chat", "deliveries", "--event-id", event["id"])
+
+    def outcomes(document: dict[str, Any]) -> list[tuple[object, ...]]:
+        """Compare exact recipient facts across native and gateway projections."""
+
+        return [
+            (
+                row["event_id"],
+                row["attempt_id"],
+                row["actor_id"],
+                row.get("record_kind"),
+                row.get("inbox_state"),
+                row.get("notice", {}).get("outcome")
+                if isinstance(row.get("notice"), dict)
+                else None,
+            )
+            for row in document["deliveries"]
+        ]
+
     _require(
         via_handle == via_ref
         and via_id["event_id"] == via_handle["event_id"] == event["id"]
-        and via_id["deliveries"] == via_handle["deliveries"],
+        and outcomes(via_id) == outcomes(via_handle),
         "Installed receipt selectors returned different results for one event",
     )
     attempts = via_handle["deliveries"]
@@ -479,7 +511,11 @@ def _qualify_receipt_discovery(
         work, sender, ["chat", "deliveries", "--handle", event["handle"], "--limit", "1"]
     )
     _require(
-        [(row["attempt_id"], row["state"]) for row in attempts]
+        [
+            (row["attempt_id"], row["notice"]["outcome"])
+            for row in attempts
+            if row.get("record_kind") == "notice"
+        ]
         == [(accepted["attempt_id"], "accepted"), (refused_id, "refused")]
         and via_handle["has_more"] is False
         and via_id["has_more"] is False
@@ -504,10 +540,80 @@ def _qualify_receipt_discovery(
     _require(direct_conflict.get("status") == 409, "Direct Group conflict lost its status")
     support._wait(lambda: support._ready(receiver["url"]), "Receipt retry did not finish")
     _require(_invocations(root) == baseline + 1, "Receipt retry did not hand off exactly once")
+    _ack_inbox_event(work, receiver, event["id"])
     return baseline + 1
 
 
-def _qualify_gateway_queue(
+def _inbox_handle(work: Path, receiver: dict[str, Any], event_id: str) -> str:
+    """Get the selected event's current handle from addressed unread headers."""
+
+    listing = _gateway_cli(work, receiver, ["chat", "inbox"])
+    item = next((header for header in listing["messages"] if header["event_id"] == event_id), {})
+    handle = item.get("handle")
+    if not isinstance(handle, str) or "text" in item:
+        raise QualificationError("Inbox did not contain a header-only entry for the exact event")
+    return handle
+
+
+def _open_inbox_event(
+    work: Path, receiver: dict[str, Any], event_id: str, *, max_bytes: int = 8192
+) -> tuple[str, str, str]:
+    """Read an addressed event in bounded pages and obtain its final receipt."""
+
+    handle = _inbox_handle(work, receiver, event_id)
+    command = ["chat", "details", "--handle", handle, "--max-bytes", str(max_bytes)]
+    pages: list[str] = []
+    cursor: str | None = None
+    for _ in range(64):
+        page = _gateway_cli(work, receiver, [*command, *(["--cursor", cursor] if cursor else [])])
+        _require(
+            page.get("event_id") == event_id
+            and page.get("handle") == handle
+            and len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode())
+            <= max_bytes,
+            "Installed bounded detail changed target or exceeded its budget",
+        )
+        pages.append(page["text"])
+        if page.get("complete") is True:
+            receipt = page.get("receipt")
+            _require(isinstance(receipt, str), "Final detail page did not issue a receipt")
+            return handle, "".join(pages), str(receipt)
+        next_cursor = page.get("cursor")
+        if not isinstance(next_cursor, str) or next_cursor == cursor or page.get("receipt"):
+            raise QualificationError("Incomplete detail page did not advance safely")
+        cursor = next_cursor
+    raise QualificationError("Exceeded the bounded detail page count")
+
+
+def _ack_inbox_event(work: Path, receiver: dict[str, Any], event_id: str) -> None:
+    """Open and mark one event read in the installed gateway CLI."""
+
+    _, _, receipt = _open_inbox_event(work, receiver, event_id)
+    acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--receipt", receipt])
+    _require(
+        acknowledged.get("event_id") == event_id and acknowledged.get("acknowledged") is True,
+        "Installed CLI did not acknowledge the exact event",
+    )
+
+
+@contextmanager
+def _hold_fixture_turn(root: Path, stage: str) -> Iterator[None]:
+    """Hold the next native fixture turn open until its observations finish."""
+
+    control_path = root / "control.json"
+    original = control_path.read_text()
+    release = root / f"release-{stage}-turn"
+    release.unlink(missing_ok=True)
+    control = json.loads(original)
+    control_path.write_text(json.dumps({**control, "turn_release_file": str(release)}))
+    try:
+        yield
+    finally:
+        control_path.write_text(original)
+        release.touch()
+
+
+def _qualify_gateway_inbox(
     support: ModuleType,
     work: Path,
     sender: dict[str, Any],
@@ -516,63 +622,83 @@ def _qualify_gateway_queue(
     *,
     restart: Any = None,
 ) -> int:
-    """Exercise exact tool reads and ordinary prompt claims against the same FIFO."""
+    """Exercise exact paged reads during a native turn and across reattachment."""
 
-    stage = "queue-restart" if restart is not None else f"queue-{policy}"
+    stage = "inbox-restart" if restart is not None else f"inbox-{policy}"
     print(json.dumps({"qualification_stage": stage}), flush=True)
     root = receiver["root"]
-    control_path = root / "control.json"
-    control = json.loads(control_path.read_text())
     baseline = _invocations(root)
-
-    def chat(*args: str, success: bool = True) -> dict[str, Any]:
-        """Use the selected receiver's signed installed CLI."""
-
-        return _gateway_cli(work, receiver, ["chat", *args], success=success)
-
-    def texts(document: dict[str, Any]) -> list[list[str]]:
-        """Compare batch order without comparing ephemeral reply handles."""
-
-        return [[message["text"] for message in batch] for batch in document["batches"]]
-
-    control_path.write_text(json.dumps({**control, "turn_seconds": 12.0}))
-    try:
-        busy = _send(support, sender, f"Synthetic active turn for {stage}")
-        _receipt(support, sender, busy["event"]["event_ref"], {"accepted"})
-        support._wait(lambda: _invocations(root) == baseline + 1, "Queue fixture never got busy")
-        expected = [f"Synthetic staged {stage} {index}" for index in range(2)]
-        stored = [_send(support, sender, text)["event"] for text in expected]
-        peek = chat("peek", "--min-messages", "2", "--wait-seconds", "8")
-        grouped = texts(peek)
+    with _hold_fixture_turn(root, stage):
+        busy = _send(support, sender, f"Synthetic active turn for {stage}")["event"]
+        _receipt(support, sender, busy["event_ref"], {"accepted"}, notice=True)
+        support._wait(lambda: _invocations(root) == baseline + 1, "Inbox fixture never got busy")
+        _ack_inbox_event(work, receiver, busy["id"])
+        expected = [
+            'A multibyte body with escaped data: 🐈\\n\\"\n' * 180,
+            f"Later question for {stage}",
+        ]
+        stored = [_send(support, sender, body)["event"] for body in expected]
+        listing = _gateway_cli(work, receiver, ["chat", "inbox"])
         _require(
-            [text for batch in grouped for text in batch] == expected
-            and isinstance(peek.get("snapshot"), str)
+            [entry["event_id"] for entry in listing["messages"]] == [row["id"] for row in stored]
+            and listing["unread_count"] == len(stored)
             and _invocations(root) == baseline + 1,
-            "Peek did not preserve the complete staged prefix during an active turn",
+            "Header listing did not preserve delivery order inside the active turn",
         )
-        if policy == "asap":
-            _require(len(grouped) == 2, "Queue pop would coalesce ASAP batch boundaries")
-        elif policy == "batch":
-            _require(len(grouped) == 1, "Queue peek split a sealed timed batch")
-        op_id = uuid.uuid4().hex
-        pop_args = ("pop", "--snapshot", peek["snapshot"], "--operation-id", op_id)
-        popped = chat(*pop_args)
-        _require(texts(popped) == grouped, "Pop changed the advertised batch boundaries")
-        for event in stored:
-            _receipt(support, sender, event["event_ref"], {"gateway_tool_retrieved"})
-    finally:
-        control_path.write_text(json.dumps(control))
+        handle, text, receipt = _open_inbox_event(work, receiver, stored[1]["id"], max_bytes=2048)
+        _require(text == expected[1], "Reading the later event selected the wrong body")
+        ack = ["chat", "ack", "--receipt", receipt]
+        if restart is not None:
+            listener = urlsplit(receiver["url"])
+            connection = http.client.HTTPConnection(listener.hostname, listener.port, timeout=25)
+            try:
+                request = support._prepare_request(
+                    receiver["url"], "/v1/plugins/cccc/chat/ack", {"receipt": receipt}
+                )
+                connection.request(
+                    request.get_method(),
+                    urlsplit(request.full_url).path,
+                    body=request.data,
+                    headers=dict(request.header_items()),
+                )
+                _receipt(
+                    support,
+                    sender,
+                    stored[1]["event_ref"],
+                    {"pending"},
+                    inbox_state="available_read",
+                )
+            finally:
+                connection.close()
+        else:
+            acknowledged = _gateway_cli(work, receiver, ack)
+            _require(
+                acknowledged == _gateway_cli(work, receiver, ack)
+                and acknowledged.get("event_id") == stored[1]["id"]
+                and acknowledged.get("acknowledged") is True,
+                "Repeat acknowledgment changed its exact outcome",
+            )
+        after = _gateway_cli(work, receiver, ["chat", "inbox"])
+        _require(
+            [entry["event_id"] for entry in after["messages"]] == [stored[0]["id"]],
+            "Acknowledging the later event cleared an unrelated inbox item",
+        )
+        _, text, earlier_receipt = _open_inbox_event(
+            work, receiver, stored[0]["id"], max_bytes=2048
+        )
+        _require(text == expected[0], "Bounded pages did not reconstruct the long message")
+        _gateway_cli(work, receiver, ["chat", "ack", "--receipt", earlier_receipt])
+        _require(
+            _gateway_cli(work, receiver, ["chat", "inbox"])["unread_count"] == 0
+            and not support._ready(receiver["url"])
+            and _invocations(root) == baseline + 1,
+            "The selected reads did not drain the inbox during the same active turn",
+        )
 
+    support._wait(lambda: support._ready(receiver["url"]), "The active turn did not finish")
     if restart is not None:
-        old_handle = popped["batches"][0][0]["handle"]
-        support._wait(
-            lambda: support._ready(receiver["url"]),
-            "The active turn did not finish before replacing its gateway",
-            seconds=25,
-        )
-        _require(_invocations(root) == baseline + 1, "A popped message started another turn")
-        _require(restart.detach_gateway().status == "ok", "Queue restart could not detach")
-        _require(restart.attach_gateway().status == "ok", "Queue restart could not reattach")
+        _require(restart.detach_gateway().status == "ok", "Inbox restart could not detach")
+        _require(restart.attach_gateway().status == "ok", "Inbox restart could not reattach")
         _record_live_gateway(support, restart, receiver)
         support._wait(
             lambda: (
@@ -582,85 +708,39 @@ def _qualify_gateway_queue(
             "Restarted gateway did not recover its Actor binding",
             seconds=60,
         )
-        stale_handle = chat("details", "--handle", old_handle, success=False)
+        stale_handle = _gateway_cli(
+            work, receiver, ["chat", "details", "--handle", handle], success=False
+        )
         _require(
             stale_handle.get("error_code") == "message_handle_stale",
-            "A reply handle survived its retired gateway",
+            "A message handle survived its retired gateway",
         )
-    recovered = chat("pop-result", "--operation-id", op_id)
-    repeated = chat(*pop_args)
-    _require(
-        recovered.get("found") is True
-        and texts(recovered) == texts(repeated) == grouped
-        and recovered["receipt"] == repeated["receipt"] == popped["receipt"],
-        "Lookup or same-operation replay changed the recorded pop",
-    )
-    if restart is not None:
+        recovered = _gateway_cli(work, receiver, ack)
         _require(
-            recovered["batches"][0][0]["handle"] != old_handle,
-            "Recovered pop did not mint a current gateway handle",
+            recovered.get("event_id") == stored[1]["id"] and recovered.get("acknowledged") is True,
+            "A committed lost response could not be reconciled after gateway replacement",
         )
-    ack_args = ("ack", "--receipt", recovered["receipt"])
-    acknowledged = chat(*ack_args)
-    _require(
-        acknowledged.get("acknowledged") is True and chat(*ack_args) == acknowledged,
-        "The exact tool-read receipt did not acknowledge idempotently",
-    )
-    for event in stored:
-        _receipt(support, sender, event["event_ref"], {"gateway_tool_read"})
-    reply = chat(
-        "reply",
-        "--handle",
-        recovered["batches"][0][0]["handle"],
-        "--operation-id",
-        uuid.uuid4().hex,
-        "--text",
-        f"Synthetic exact tool reply for {stage}",
-    )
-    _require(
-        reply["event"]["data"]["reply_to"] == stored[0]["id"],
-        "Queue-supplied handle changed the exact native reply parent",
-    )
-    stale = chat(
-        "pop", "--snapshot", peek["snapshot"], "--operation-id", uuid.uuid4().hex, success=False
-    )
-    _require(stale.get("error_code") == "queue_snapshot_stale", "Consumed snapshot was not stale")
-    support._wait(lambda: support._ready(receiver["url"]), "Queue fixture did not finish")
-    _require(_invocations(root) == baseline + 1, "A popped attempt also activated the body")
-    if restart is not None:
-        return baseline + 1
-
-    # Hold another active turn long enough for the next ordinary batch to seal.
-    control_path.write_text(json.dumps({**control, "turn_seconds": 6.0}))
-    try:
-        active = _send(support, sender, f"Synthetic ordinary contender for {stage}")
-        _receipt(support, sender, active["event"]["event_ref"], {"accepted"})
-        tail = _send(support, sender, f"Synthetic next eligible for {stage}")["event"]
-        next_selection = chat("peek", "--wait-seconds", "5")
+    else:
+        reply = _gateway_cli(
+            work,
+            receiver,
+            [
+                "chat",
+                "reply",
+                "--handle",
+                handle,
+                "--operation-id",
+                uuid.uuid4().hex,
+                "--text",
+                f"Synthetic exact reply for {stage}",
+            ],
+        )
         _require(
-            texts(next_selection) == [[tail["data"]["text"]]],
-            "The next eligible message did not become the queue head",
+            reply["event"]["data"]["reply_to"] == stored[1]["id"],
+            "Inbox-supplied handle changed the exact native reply parent",
         )
-    finally:
-        control_path.write_text(json.dumps(control))
-    _receipt(support, sender, tail["event_ref"], {"accepted"})
-    conflict = chat(
-        "pop",
-        "--snapshot",
-        next_selection["snapshot"],
-        "--operation-id",
-        uuid.uuid4().hex,
-        success=False,
-    )
-    _require(
-        conflict.get("error_code") == "queue_snapshot_stale",
-        "A peek whose head was claimed by a prompt could still pop",
-    )
-    support._wait(
-        lambda: support._ready(receiver["url"]), "Ordinary queue contender did not finish"
-    )
-    _require(_invocations(root) == baseline + 3, "Ordinary prompt claim count changed")
-    return baseline + 3
+    _require(_invocations(root) == baseline + 1, "Drained chat created another ordinary notice")
+    return baseline + 1
 
 
 def _failure_cases(
@@ -680,31 +760,30 @@ def _failure_cases(
     control_path = root / "control.json"
     control = json.loads(control_path.read_text())
     support._wait(lambda: support._ready(receiver["url"]), "Recipient did not become ready")
-    print(json.dumps({"qualification_stage": "busy-queue"}), flush=True)
+    print(json.dumps({"qualification_stage": "busy-inbox"}), flush=True)
     baseline = _invocations(root)
-    control["turn_seconds"] = 4.0
-    control_path.write_text(json.dumps(control))
-    first = _send(support, sender)
-    _receipt(support, sender, first["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: _invocations(root) == baseline + 1, "Busy fixture never started")
-    waiting = _send(support, sender)
-    _receipt(support, sender, waiting["event"]["event_ref"], {"staged", "offered", "pending"})
-    _require(_invocations(root) == baseline + 1, "Busy body received competing work")
-    control["turn_seconds"] = 0.25
-    control_path.write_text(json.dumps(control))
-    _receipt(support, sender, waiting["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: support._ready(receiver["url"]), "Waiting batch did not finish")
-    _require(_invocations(root) == baseline + 2, "Waiting chat handoff count differs")
-    _, capabilities = support._request(receiver["url"], prefix + "/capabilities")
-    queue_supported = capabilities.get("chat_queue") is True
-    if queue_supported:
-        _qualify_gateway_queue(support, work, sender, receiver, "pull")
-    else:
-        unsupported = _gateway_cli(work, receiver, ["chat", "peek"], success=False)
-        _require(
-            unsupported.get("error_code") == "queue_access_unsupported",
-            "An older provider did not return the typed queue capability error",
+    with _hold_fixture_turn(root, "busy-inbox"):
+        first = _send(support, sender)
+        _receipt(support, sender, first["event"]["event_ref"], {"accepted"}, notice=True)
+        support._wait(lambda: _invocations(root) == baseline + 1, "Busy fixture never started")
+        waiting = _send(support, sender)
+        _receipt(
+            support,
+            sender,
+            waiting["event"]["event_ref"],
+            {"pending"},
+            inbox_state="available_unread",
         )
+        _inbox_handle(work, receiver, waiting["event"]["id"])
+        _require(_invocations(root) == baseline + 1, "Busy body received competing work")
+    _receipt(support, sender, waiting["event"]["event_ref"], {"accepted"}, notice=True)
+    support._wait(lambda: support._ready(receiver["url"]), "Waiting notice did not finish")
+    _require(_invocations(root) == baseline + 2, "Waiting chat notice count differs")
+    for stored in (first, waiting):
+        _ack_inbox_event(work, receiver, stored["event"]["id"])
+    _, capabilities = support._request(receiver["url"], prefix + "/capabilities")
+    _require(capabilities.get("chat_inbox") is True, "Managed inbox was not qualified")
+    _qualify_gateway_inbox(support, work, sender, receiver, "pull")
 
     print(json.dumps({"qualification_stage": "live-push"}), flush=True)
     url = receiver["url"]
@@ -739,13 +818,13 @@ def _failure_cases(
 
     update({"transport": "push", "push_policy": "asap"}, initial["revision"])
     asap_baseline = _invocations(root)
-    asap = [_send(support, sender, f"ASAP delivery {index}") for index in range(2)]
-    for stored in asap:
-        _receipt(support, sender, stored["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: support._ready(url), "ASAP deliveries did not finish")
-    _require(_invocations(root) == asap_baseline + 2, "ASAP coalesced distinct offers")
-    if queue_supported:
-        _qualify_gateway_queue(support, work, sender, receiver, "asap")
+    for index in range(2):
+        stored = _send(support, sender, f"ASAP delivery {index}")["event"]
+        _receipt(support, sender, stored["event_ref"], {"accepted"}, notice=True)
+        support._wait(lambda: support._ready(url), "ASAP notice did not finish")
+        _ack_inbox_event(work, receiver, stored["id"])
+    _require(_invocations(root) == asap_baseline + 2, "ASAP missed a ready receipt")
+    _qualify_gateway_inbox(support, work, sender, receiver, "asap")
 
     update(
         {"transport": "push", "push_policy": "batch", "quiet_interval": 2.0, "max_wait": 6.0},
@@ -754,11 +833,12 @@ def _failure_cases(
     batch_baseline = _invocations(root)
     batch = [_send(support, sender, f"Timed push delivery {index}") for index in range(2)]
     for stored in batch:
-        _receipt(support, sender, stored["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: support._ready(url), "Timed push batch did not finish")
+        _receipt(support, sender, stored["event"]["event_ref"], {"accepted"}, notice=True)
+    support._wait(lambda: support._ready(url), "Timed push notice did not finish")
     _require(_invocations(root) == batch_baseline + 1, "Timed push did not group the burst")
-    if queue_supported:
-        _qualify_gateway_queue(support, work, sender, receiver, "batch")
+    for stored in batch:
+        _ack_inbox_event(work, receiver, stored["event"]["id"])
+    _qualify_gateway_inbox(support, work, sender, receiver, "batch")
 
     print(json.dumps({"qualification_stage": "direct-and-reconnect"}), flush=True)
     before_absence = _invocations(root)
@@ -819,7 +899,13 @@ def _failure_cases(
     acknowledged = direct("chat", "ack", "--receipt", pulled["receipt"])
     _require(acknowledged["acknowledged"] is True, "Direct receipt was not acknowledged")
     for stored in absent:
-        _receipt(support, sender, stored["event"]["event_ref"], {"direct_read"})
+        _receipt(
+            support,
+            sender,
+            stored["event"]["event_ref"],
+            {"direct_read"},
+            inbox_state="available_read",
+        )
     reply = direct(
         "chat",
         "reply",
@@ -873,7 +959,13 @@ def _failure_cases(
     )
 
     recovering = _send(support, sender, "Pending while gateway absent")
-    _receipt(support, sender, recovering["event"]["event_ref"], {"pending"})
+    _receipt(
+        support,
+        sender,
+        recovering["event"]["event_ref"],
+        {"pending"},
+        inbox_state="available_unread",
+    )
     _require(controller.attach_gateway().status == "ok", "Absent gateway did not restart")
     _record_live_gateway(support, controller, receiver)
     support._wait(
@@ -884,16 +976,14 @@ def _failure_cases(
         "Absent gateway did not reacquire its lease",
         seconds=60,
     )
-    _receipt(support, sender, recovering["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: support._ready(receiver["url"]), "Recovered batch did not finish")
+    _receipt(support, sender, recovering["event"]["event_ref"], {"accepted"}, notice=True)
+    support._wait(lambda: support._ready(receiver["url"]), "Recovered notice did not finish")
     baseline = _invocations(root)
-    _require(baseline == before_absence + 1, "Recovery did not deliver exactly the pending chat")
+    _require(baseline == before_absence + 1, "Recovery did not announce exactly the pending chat")
+    _ack_inbox_event(work, receiver, recovering["event"]["id"])
 
     baseline = _qualify_receipt_discovery(support, work, sender, receiver, direct)
-    if queue_supported:
-        baseline = _qualify_gateway_queue(
-            support, work, sender, receiver, "pull", restart=controller
-        )
+    baseline = _qualify_gateway_inbox(support, work, sender, receiver, "batch", restart=controller)
 
     replaced = root.parent.name == "detached_process"
     scenario = "generation_replaced" if replaced else "body_window_died"
@@ -918,6 +1008,8 @@ def _failure_cases(
             blocked["event"]["event_ref"],
             {"failed", "refused", "uncertain"},
             seconds=65,
+            notice=True,
+            inbox_state="available_unread",
         )
     finally:
         if replaced:
@@ -933,7 +1025,7 @@ def _failure_cases(
         "installed_receipt_targets": True,
         "limited_receipt_history": True,
         "group_assertions": True,
-        "gateway_queue_access": "qualified" if queue_supported else "unsupported",
+        "gateway_chat_inbox": "qualified",
         ("body_replacement_fenced" if replaced else "body_death_fenced"): True,
     }
 
@@ -1393,8 +1485,9 @@ def _mail_recovery_cases(
         "Explicit Mail operations directly launched a body",
     )
     maintained = _send(support, sender)
-    _receipt(support, sender, maintained["event"]["event_ref"], {"accepted"})
-    support._wait(lambda: body_ready(receiver), "Recovered chat handoff did not finish")
+    _receipt(support, sender, maintained["event"]["event_ref"], {"accepted"}, notice=True)
+    support._wait(lambda: body_ready(receiver), "Recovered chat notice did not finish")
+    _ack_inbox_event(work, receiver, maintained["event"]["id"])
     _require(
         _invocations(receiver["root"]) == counts[1] + 1,
         "Mail recovery broke ordinary chat admission",
@@ -1587,6 +1680,7 @@ def _installed(
                                         "group_id": group_id,
                                         "actor_id": actor_id,
                                         "actor_generation": grant["actor_generation"],
+                                        "delivery": {"transport": "pull"},
                                         **({"mail_max_bytes": 1048576} if mail_recovery else {}),
                                     },
                                 }
@@ -1657,23 +1751,31 @@ def _installed(
                         admin_payload={"expected_binding_id": sender["binding"]["binding_id"]},
                     )
                     _qualify_current_mail(support, work, sender, receiver)
-                stored = _send(support, sender, "Synthetic installed chat")
+                stored = _gateway_cli(
+                    work,
+                    sender,
+                    [
+                        "chat",
+                        "send",
+                        "--operation-id",
+                        uuid.uuid4().hex,
+                        "--to",
+                        "receiver",
+                        "--text",
+                        "Synthetic installed chat",
+                    ],
+                )
+                _require(stored.get("stored") is True, "Installed CLI did not store the chat")
                 event_id = stored["event"]["id"]
                 event_ref = stored["event"]["event_ref"]
-                query = urlencode({"event_ref": event_ref})
-
-                def received() -> bool:
-                    """Check the authoritative recipient handoff receipt."""
-
-                    code, document = support._request(
-                        sender["url"], prefix + "/chat/deliveries?" + query
-                    )
-                    return code == 200 and any(
-                        row.get("state") == "accepted" for row in document.get("deliveries", [])
-                    )
-
-                support._wait(
-                    received, "Installed receiver did not confirm actual body handoff", seconds=25
+                _receipt(support, sender, event_ref, {"accepted"}, notice=True)
+                handle, text, receipt = _open_inbox_event(work, receiver, event_id)
+                _require(text == "Synthetic installed chat", "Installed CLI read an incorrect body")
+                acknowledged = _gateway_cli(work, receiver, ["chat", "ack", "--receipt", receipt])
+                _require(
+                    acknowledged.get("event_id") == event_id
+                    and acknowledged.get("acknowledged") is True,
+                    "Installed CLI acknowledgment changed the recipient event",
                 )
                 code, history = support._request(receiver["url"], prefix + "/chat/history?limit=1")
                 _require(
@@ -1696,7 +1798,7 @@ def _installed(
                     prefix + "/chat/reply",
                     {
                         "operation_id": uuid.uuid4().hex,
-                        "handle": history["messages"][0]["handle"],
+                        "handle": handle,
                         "text": "Synthetic installed reply",
                     },
                 )
@@ -1754,7 +1856,8 @@ def _installed(
                         "execution_mode": mode,
                         "result": "passed",
                         "owner_isolation": True,
-                        "chat_handoff": True,
+                        "chat_notice_handoff": True,
+                        "chat_explicit_read_and_ack": True,
                         "reply_ancestry": True,
                         "reference_continuity": True,
                         "restart_no_replay": True,
