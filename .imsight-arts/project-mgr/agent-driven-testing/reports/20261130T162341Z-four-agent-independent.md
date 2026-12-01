@@ -19,7 +19,7 @@ Keeping earlier versions mattered. D’s archived v2 took **0.4708 ms**, while i
 
 ## Comparison With the Cooperative Team
 
-A later profile rebuilt all 17 correct frozen kernels on the same GB10. The cooperative submission won all 24 original finalist rounds. Independent D’s archived v2 won all eight rounds for one held-out ragged batch. [Matched GPU profile and hardware counters](20261201T061316Z-equal-ground-gdn-profile.md) · [Interactive case comparison](../../../../tmp/cccc-chat-report/g_594d38fe0997.html#comparison)
+A later profile rebuilt all 17 correct frozen kernels on the same GB10. The cooperative submission won all 24 original finalist rounds. Independent D’s archived v2 won all eight rounds for one held-out ragged batch. [Matched GPU profile and hardware counters](20261201T061316Z-equal-ground-gdn-profile.md) · [Interactive case comparison](20261130-g_594d38fe0997-discovery.html#comparison)
 
 The operator rebuilt three frozen files against the same driver and CUDA flags, then ran them serially in three rotating orders on the same GB10. Each file occupied each position once. All three passed every workload. [Measurement order and results][comparison]
 

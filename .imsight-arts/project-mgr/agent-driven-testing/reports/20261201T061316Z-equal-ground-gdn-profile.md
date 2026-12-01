@@ -2,7 +2,7 @@
 
 **The cooperative submission won all 24 paired rounds on the original five workloads.** Peer A’s team submission (v4) measured **0.3773 ms** against **0.4645 ms** for peer B’s independent winner (v3). The paired latency reduction ranged from **15.9% to 22.6%**, with a median of **19.0%**. A v4 was faster on each individual workload in every round. [Official timings][official]
 
-On six previously unseen workloads, A v4 also won the aggregate in **8/8** rounds, with a **25.2%** median paired latency reduction. One workload produced a clear exception across the four finalists. On a mixed ragged batch with initial state, independent peer D’s archived v2 beat both cooperative kernels in **8/8** rounds. [Held-out results][held] · [Per-workload leaders][leaders] · [Interactive case comparison](../../../../tmp/cccc-chat-report/g_594d38fe0997.html#comparison)
+On six previously unseen workloads, A v4 also won the aggregate in **8/8** rounds, with a **25.2%** median paired latency reduction. One workload produced a clear exception across the four finalists. On a mixed ragged batch with initial state, independent peer D’s archived v2 beat both cooperative kernels in **8/8** rounds. [Held-out results][held] · [Per-workload leaders][leaders] · [Interactive case comparison](20261130-g_594d38fe0997-discovery.html#comparison)
 
 ## Which Frozen Kernels Were Faster?
 
@@ -79,7 +79,7 @@ These results establish the speed of the frozen implementations on this GPU and 
 [driver-diff]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/holdout/driver.diff
 [leaders]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/holdout/workload-leaders.json
 [held-trials]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/holdout/timings.jsonl
-[figure]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/selected-kernel-latencies.png
+[figure]: 20261201T061316Z-equal-ground-gdn-profile.png
 [hw]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/hardware/summary.json
 [hw-plan]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/hardware/plan.json
 [ncu-a]: ../../../../tmp/cuda-equal-ground/20261201T061316Z/evidence/hardware/s01-1469393f173d.ncu-rep
