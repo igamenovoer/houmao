@@ -9,10 +9,26 @@ Can four Houmao-managed Qwen 3.8 peers use CCCC to organize their own work and c
 | Case | Workload | Decision |
 | --- | --- | --- |
 | [Discover managed team chat](cases/discover-managed-chat.md) | Set `DISCOVERY=1`, use either workload | Can peers discover Actor addressing and recover from mistakes through the manager? |
+| [Four independent implementations](cases/four-agent-independent.md) | GDN prefill, four isolated workers, 20 minutes | Which correct kernel does the operator select when participants work without peer communication? |
 | [GDN prefill](cases/four-agent-cuda-coop.md) | Manifest default, five verification shapes | Did peer discussion influence the work, and did the team choose its fastest verified kernel? |
 | [Fused MoE](cases/manifest-problem-switch.md) | Explicit `--problem fused_moe`, four verification shapes | Can a fresh team coordinate and choose its fastest correct MoE implementation? |
 
-Start each case with a fresh group and four fresh sessions. Record the two results individually. Each run samples up to 12 directed routes. Limit conclusions to the workload, observed routes, and twenty-minute window.
+Start each cooperative case with a fresh group and four fresh sessions. Each cooperative run samples up to 12 directed routes. The independent case runs four fresh sessions without a group. Record each run separately and limit conclusions to the workload and twenty-minute window.
+
+## Independent Work Control
+
+Use this entry point for the [four-agent independent case](cases/four-agent-independent.md). It runs the complete launch, Doctor, timed drive, cutoff, cleanup and independent grading flow. Supply an external model pool and a fresh Git-ignored output path. Use the same model selection as the cooperative comparison.
+
+```bash
+umask 077
+unset TMUX TMUX_PANE TMUX_TMPDIR
+: "${HOUMAO_TEST_MODEL_POOL:?Select the private external pool containing qwen38_kimi}"
+RUN_ROOT="$PWD/tmp/cuda-independent/$(date -u +%Y%m%dT%H%M%SZ)-${RANDOM}"
+pixi run --locked python tests/instructional/agent-cccc-cuda-coop/helpers/cuda_independent.py run \
+  --model-pool "$HOUMAO_TEST_MODEL_POOL" --pool-key qwen38_kimi --run-root "$RUN_ROOT"
+```
+
+The helper uses the same manifest and independent CUDA verifier as the cooperative case. It runs the selected stock native executable under a per-worker Linux Landlock policy. GPU access, installed system tools, the model service and stateless public search remain available. The operator reviews `$RUN_ROOT/evidence/agent-cccc-cuda-coop/four-agent-independent/`, including `doctor.json`, `kickoffs.json`, `timer.json`, `cutoff.json`, per-peer tool indexes, `stop.json`, `ranking.json`, and `winner.cu`. The usual skill report destination applies. Regrade an already stopped, frozen run with `cuda_independent.py rank --run-root "$RUN_ROOT"` through Pixi.
 
 ## Baseline and Isolation
 
