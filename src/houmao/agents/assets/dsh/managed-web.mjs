@@ -223,7 +223,9 @@ export function apply(ctx, config) {
       const path = request.dispatch_permission_path;
       if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Invalid permission path');
       const info = statSync(path);
-      if (!info.isFile() || (info.mode & 0o077)) throw new Error('Permission must remain private');
+      const ownPrivate = info.uid === process.getuid() && !(info.mode & 0o077);
+      const controllerReadable = process.getuid() !== 0 && info.uid === 0 && info.gid === process.getgid() && !(info.mode & 0o027);
+      if (!info.isFile() || (!ownPrivate && !controllerReadable)) throw new Error('Permission must remain owner-controlled');
       const permission = JSON.parse(readFileSync(path, 'utf8'));
       if (permission.active !== true || typeof permission.expires_at !== 'number' || !Number.isFinite(permission.expires_at) || Date.now() >= permission.expires_at * 1000) throw new Error('Inactive permission');
       if (!Number.isSafeInteger(permission.origin_pid) || permission.origin_pid <= 0 || typeof permission.origin_birth_token !== 'string') throw new Error('Missing caller identity');

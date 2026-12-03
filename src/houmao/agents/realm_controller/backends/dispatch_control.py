@@ -31,6 +31,8 @@ class HeadlessDispatchControl:
         self.m_cancelled: threading.Event = threading.Event()
         self.m_lock: threading.Lock = threading.Lock()
         self.m_permission_path: Path | None = None
+        self.m_permission_reader_gid: int | None = None
+        self.m_permission_manifest_path: Path | None = None
         self.m_manifest_path: Path | None = None
         self.m_generation_id: str | None = None
         self.m_origin_pid: int = os.getpid()
@@ -65,14 +67,24 @@ class HeadlessDispatchControl:
         if self.m_cancelled.is_set() or time.monotonic() >= self.m_deadline or not self.m_allowed():
             raise BackendExecutionError("Immediate dispatch permission is no longer active")
 
-    def prepare_bridge_permission(self, turn_dir: Path) -> Path:
+    def prepare_bridge_permission(
+        self,
+        turn_dir: Path,
+        *,
+        reader_gid: int | None = None,
+        manifest_path: Path | None = None,
+    ) -> Path:
         """Publish a payload-free launch fence for the separate bridge process."""
 
         self.require_allowed()
         if self.m_origin_birth_token is None:
             raise BackendExecutionError("Immediate dispatch origin identity is unavailable")
+        if reader_gid is not None and (os.geteuid() != 0 or reader_gid <= 0):
+            raise BackendExecutionError("A native reader group requires a root controller")
         with self.m_lock:
             self.m_permission_path = turn_dir / ".dispatch-permission.json"
+            self.m_permission_reader_gid = reader_gid
+            self.m_permission_manifest_path = manifest_path
             self._write_permission_locked(active=not self.m_cancelled.is_set())
             return self.m_permission_path
 
@@ -110,7 +122,9 @@ class HeadlessDispatchControl:
             "active": active,
             "attempt_id": path.parent.name,
             "expires_at": time.time() + max(0.0, self.m_deadline - time.monotonic()),
-            "manifest_path": str(self.m_manifest_path) if self.m_manifest_path else None,
+            "manifest_path": str(self.m_permission_manifest_path or self.m_manifest_path)
+            if self.m_permission_manifest_path or self.m_manifest_path
+            else None,
             "registry_generation_id": self.m_generation_id,
             "origin_pid": self.m_origin_pid,
             "origin_birth_token": self.m_origin_birth_token,
@@ -120,6 +134,9 @@ class HeadlessDispatchControl:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(payload, stream)
+            if self.m_permission_reader_gid is not None:
+                os.chown(temporary, 0, self.m_permission_reader_gid)
+                temporary.chmod(0o640)
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)

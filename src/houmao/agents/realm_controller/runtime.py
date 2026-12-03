@@ -6695,6 +6695,16 @@ def _gateway_process_start_failure_detail(*, log_path: Path, host: GatewayHost, 
     lowered = log_text.lower()
     if "address already in use" in lowered or "errno 98" in lowered:
         return f"Gateway attach failed because listener {host}:{port} is already in use."
+    if log_text and (runtime_root := os.environ.get("HOUMAO_GLOBAL_RUNTIME_DIR")):
+        try:
+            retained = Path(runtime_root).parent / "startup-diagnostics"
+            retained.mkdir(parents=True, exist_ok=True, mode=0o700)
+            target = retained / f"gateway-{time.time_ns()}.log"
+            target.write_text(log_text, encoding="utf-8")
+            target.chmod(0o600)
+            log_path = target
+        except OSError:
+            pass
     return f"Gateway attach failed before health readiness; see `{log_path}`."
 
 

@@ -98,6 +98,29 @@ def test_browser_entry_verifies_the_bound_peer_without_mutating_programmatic_con
     assert not Path(session.state.cookie_path).exists()
 
 
+def test_browser_entry_accepts_explicit_native_bootstrap_owner(
+    browser_session: tuple[DshWebSession, Mock, Mock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root controller recognizes only its selected non-root native bootstrap owner."""
+
+    session, _, _ = browser_session
+    session.m_plan = Mock(env={"NATIVE_PROCESS_UID": "29001"})
+    original_fstat = backend_module.os.fstat
+
+    def native_stat(descriptor: int) -> SimpleNamespace:
+        """Retain actual file mode and size while simulating the selected owner."""
+
+        actual = original_fstat(descriptor)
+        return SimpleNamespace(st_mode=actual.st_mode, st_size=actual.st_size, st_uid=29001)
+
+    monkeypatch.setattr(backend_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(backend_module.os, "fstat", native_stat)
+    assert session._read_web_launch_token(session.state) == "private+"
+    session.m_plan = Mock(env={"NATIVE_PROCESS_UID": "29002"})
+    with pytest.raises(DshWebError, match="invalid_credentials"):
+        session._read_web_launch_token(session.state)
+
+
 def test_read_only_web_state_uses_an_unpersisted_peer(
     browser_session: tuple[DshWebSession, Mock, Mock],
 ) -> None:
@@ -269,8 +292,10 @@ def test_startup_reports_redacted_exit_and_native_log(tmp_path: Path) -> None:
     assert artifact.read_text() == raw
 
 
+@pytest.mark.parametrize("native_web_port", [None, 10096])
+@pytest.mark.parametrize("startup_mcp", [False, True])
 def test_dsh_publishes_before_starting_private_supervisor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_web_port: int | None, startup_mcp: bool
 ) -> None:
     """Home preparation preserves declared values while deriving DSH-owned paths."""
 
@@ -278,6 +303,12 @@ def test_dsh_publishes_before_starting_private_supervisor(
     setup.write_text(
         json.dumps(
             {
+                "native_web_port": native_web_port,
+                "mcp_servers": [
+                    {"name": "approved", "type": "http", "url": "http://127.0.0.1:9876/mcp"}
+                ]
+                if startup_mcp
+                else [],
                 "provider": {
                     "adapter": "pi-ai",
                     "protocol": "openai-completions",
@@ -345,6 +376,15 @@ def test_dsh_publishes_before_starting_private_supervisor(
             artifact = Path(shlex.split(args[-1])[-1])
             assert stat.S_IMODE(artifact.stat().st_mode) == 0o600
             environment = json.loads(artifact.read_text())["environment"]
+            command = json.loads(artifact.read_text())["command"]
+            patch = json.loads(Path(command[command.index("--patch") + 1]).read_text())
+            managers = [row for row in patch if row.get("id") == "mcp-manager"]
+            assert len(managers) == int(startup_mcp)
+            if startup_mcp:
+                connector = managers[0]["config"]["servers"]["approved"]
+                assert connector["transport"] == "streamable-http"
+                assert connector["url"] == "http://127.0.0.1:9876/mcp"
+            assert command[command.index("--port") + 1] == str(native_web_port or 0)
             assert environment["DSH_HOME"] == str(home)
             assert environment["DSH_AGENTS_HOME"] == str(home / "shared-agents")
             assert environment["REVIEW_BASE_URL"] == public_env["REVIEW_BASE_URL"]

@@ -394,7 +394,7 @@ class DshWebSession:
             raise BackendExecutionError("DSH Web requires resolved launch permissions")
         mcp_environment = (
             read_dsh_mcp_environment(setup, self.plan.metadata.get("env_source_file"))
-            if setup.managed_web_mcp
+            if setup.mcp_servers
             else {}
         )
         prepared = prepare_dsh_home(
@@ -447,11 +447,12 @@ class DshWebSession:
         mcp_lineage: str | None = None
         mcp_connectors = frozenset(server.name for server in setup.mcp_servers)
         mcp_control: dict[str, object] | None = None
+        aliases = {
+            name: f"HOUMAO_DSH_MCP_CREDENTIAL_{index}"
+            for index, name in enumerate(sorted(mcp_environment))
+        }
+        environment.update({aliases[name]: value for name, value in mcp_environment.items()})
         if setup.managed_web_mcp and version == QUALIFIED_BUILD:
-            aliases = {
-                name: f"HOUMAO_DSH_MCP_CREDENTIAL_{index}"
-                for index, name in enumerate(sorted(mcp_environment))
-            }
             mcp_lineage, mount = self._provision_file_mount(
                 identity["agent_id"], mcp_connectors=mcp_connectors
             )
@@ -468,7 +469,6 @@ class DshWebSession:
                     for server in setup.mcp_servers
                 },
             }
-            environment.update({aliases[name]: value for name, value in mcp_environment.items()})
         root = self.plan.home_path / "houmao-web" / uuid4().hex
         startup = current_runtime_startup()
         if startup is None:
@@ -507,6 +507,27 @@ class DshWebSession:
             if entry.get("id") != "acp"
         ]
         dsh_assets = files("houmao.agents").joinpath("assets/dsh")
+        if setup.mcp_servers and not setup.managed_web_mcp:
+            patch.append(
+                {
+                    "id": "mcp-manager",
+                    "config": {
+                        "servers": {
+                            server.name: {
+                                "transport": "streamable-http",
+                                "url": server.url,
+                                "headers": {
+                                    header.name: "${credential:" + aliases[header.env_ref] + "}"
+                                    for header in server.headers or []
+                                },
+                                "startupTimeoutMs": 30000,
+                                "toolCallTimeoutMs": 90000,
+                            }
+                            for server in setup.mcp_servers
+                        }
+                    },
+                }
+            )
         patch.extend(
             [
                 {
@@ -566,7 +587,7 @@ class DshWebSession:
                         "--host",
                         "127.0.0.1",
                         "--port",
-                        "0",
+                        str(setup.native_web_port or 0),
                         "--no-open",
                     ],
                 },
@@ -988,11 +1009,17 @@ class DshWebSession:
         finally:
             client.close()
 
-    @staticmethod
-    def _read_web_launch_token(state: DshWebSessionState) -> str:
+    def _read_web_launch_token(self, state: DshWebSessionState) -> str:
         """Read only the private regular bootstrap for the persisted Web owner."""
 
         try:
+            expected_uid = os.geteuid()
+            if self.m_plan is not None and expected_uid == 0:
+                selected_uid = self.m_plan.env.get("NATIVE_PROCESS_UID")
+                if selected_uid is not None:
+                    expected_uid = int(selected_uid)
+                    if expected_uid <= 0:
+                        raise ValueError
             path = Path(state.bootstrap_path)
             if path.resolve(strict=True) != path:
                 raise ValueError
@@ -1001,7 +1028,7 @@ class DshWebSession:
                 info = os.fstat(stream.fileno())
                 if (
                     not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.geteuid()
+                    or info.st_uid != expected_uid
                     or info.st_mode & 0o077
                     or info.st_size > 4096
                 ):
@@ -1217,7 +1244,34 @@ class DshWebSession:
             with self.m_operation_lock:
                 self.m_active_operations[id(control)] = operation
         try:
-            dispatch_permission = control.prepare_bridge_permission(turn_dir) if control else None
+            dispatch_permission = None
+            if control is not None:
+                native_gid_text = self.plan.env.get("NATIVE_PROCESS_GID")
+                if os.geteuid() == 0 and native_gid_text is not None:
+                    native_gid = int(native_gid_text)
+                    fence_root = self.plan.home_path.parent.parent / "native-dispatch"
+                    fence_root.mkdir(mode=0o750, exist_ok=True)
+                    os.chown(fence_root, 0, native_gid)
+                    fence_root.chmod(0o750)
+                    fence_dir = fence_root / operation
+                    fence_dir.mkdir(mode=0o750)
+                    os.chown(fence_dir, 0, native_gid)
+                    fence_dir.chmod(0o750)
+                    identity_path = fence_dir / "identity.json"
+                    _write_private_json(
+                        identity_path,
+                        {
+                            "registry_generation_id": identity["generation"],
+                            "backend_state": {"web_identity": identity},
+                        },
+                    )
+                    os.chown(identity_path, 0, native_gid)
+                    identity_path.chmod(0o640)
+                    dispatch_permission = control.prepare_bridge_permission(
+                        fence_dir, reader_gid=native_gid, manifest_path=identity_path
+                    )
+                else:
+                    dispatch_permission = control.prepare_bridge_permission(turn_dir)
             receipt = client.prompt(
                 identity,
                 prompt,

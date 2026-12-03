@@ -93,9 +93,12 @@ class GatewayEndpointDescriptor(BaseModel):
     challenge_path: Literal["/v1/auth/challenge"] = "/v1/auth/challenge"
     public_operations: tuple[Literal["messages", "public_prompt"], ...] = ()
 
-    _validate_advertised_url = field_validator("advertised_url")(
-        GatewayDeployment._validate_advertised_url
-    )
+    @field_validator("advertised_url")
+    @classmethod
+    def _validate_advertised_url(cls, value: str | None) -> str | None:
+        """Validate the endpoint URL without rebinding another model's validator."""
+
+        return None if value is None else validate_gateway_base_url(value)
 
     @field_validator("public_operations", mode="before")
     @classmethod

@@ -1073,11 +1073,6 @@ def test_dsh_mcp_references_survive_project_authoring_and_home_construction(
         "--mode",
         "web",
     )
-    rejected = runner.invoke(cli, ["project", "agents", "launch", "--profile", "bound"])
-    assert rejected.exit_code != 0
-    assert "MCP declarations are unsupported by backend 'dsh_web'" in rejected.output
-    assert "synthetic-private-mcp-value" not in rejected.output
-
     request = BuildRequest(
         agent_def_dir=overlay.agents_root,
         runtime_root=tmp_path / "runtime",
@@ -1088,6 +1083,8 @@ def test_dsh_mcp_references_survive_project_authoring_and_home_construction(
         preset_path=preset.path,
         preset_model_config=preset.launch_model_config,
     )
+    web_prepared = validate_brain_inputs(request, backend="dsh_web")
+    assert web_prepared is not None
     prepared = validate_brain_inputs(request, backend="dsh_acp")
     manifest = build_brain_home(replace(request, validated_inputs=prepared)).manifest
     contract = manifest["runtime"]["launch_contract"]

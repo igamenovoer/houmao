@@ -15,6 +15,7 @@ from typing import Any
 from houmao.agents.realm_controller.backends.dispatch_control import _dispatch_origin_birth_token
 from houmao.agents.realm_controller.backends.dsh_acp_connection import _read_process_lineage
 from houmao.agents.realm_controller.backends.dsh_acp_driver import _write_private_json
+from houmao.agents.realm_controller.backends.native_identity import prepare_native_identity
 
 
 def _capture_descendants(pid: int, birth: str, owned: dict[int, str]) -> None:
@@ -83,11 +84,26 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGHUP, request_stop)
+    environment = dict(private["environment"])
+    identity = prepare_native_identity(environment, [Path(environment["DSH_HOME"])])
+    if native_home := environment.get("NATIVE_PROCESS_HOME"):
+        environment.update(
+            {
+                "HOME": native_home,
+                "XDG_CONFIG_HOME": f"{native_home}/.config",
+                "XDG_CACHE_HOME": f"{native_home}/.cache",
+                "XDG_DATA_HOME": f"{native_home}/.data",
+                "XDG_STATE_HOME": f"{native_home}/.state",
+            }
+        )
     try:
         native = subprocess.Popen(
             private["command"],
             cwd=private["working_directory"],
-            env=private["environment"],
+            env=environment,
+            user=identity.uid if identity else None,
+            group=identity.gid if identity else None,
+            extra_groups=[] if identity else None,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

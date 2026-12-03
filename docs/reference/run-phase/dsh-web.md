@@ -26,6 +26,12 @@ Web runtime, native authentication/admission, shared-session identity, and actua
 
 DSH selects `dsh_web` in `web` mode and requires version 0.2.2-rc.1 or later. A Web host uses a private DSH home, an explicit model/provider catalog, a loopback listener, and `--no-open`. Port zero requests an available listener. Houmao records the port that the host binds. The host's tmux session supervises its process and private logs.
 
+Set `native_web_port` in DSH tool parameters to reserve a particular loopback port. Omit it to retain native dynamic port selection.
+
+For fixed startup MCP configuration, declare named HTTP `mcp_servers` and leave `managed_web_mcp` false. Houmao projects those connectors through DSH's native MCP manager, including private header environment references. Confirm connection health and model-visible tools through common-plugin observation before admitting work. This works with unattended permissions. `managed_web_mcp` selects the separate versioned declaration-mount protocol, which still requires its qualified build, standard preset, and explicit publication; changing that flag does not convert startup declarations into published files. Existing skill roots remain available without enabling a versioned skill mount.
+
+An operator-owned container can explicitly set `NATIVE_PROCESS_UID`, `NATIVE_PROCESS_GID`, and `NATIVE_PROCESS_HOME` in its launch environment to run the native DSH child as a non-root user. The controller must be root; native homes are transferred to the selected user and supplementary groups are cleared. The root controller retains private authorization storage. It needs access to its child's process descriptors to prove listener ownership, for example `SYS_PTRACE` inside a private container PID namespace. Managed dispatch uses a read-only group-readable cancellation fence and a minimal identity snapshot; it does not expose the controller's full runtime manifest to the native child.
+
 | Field or Control | Web Meaning |
 | --- | --- |
 | Specialist/recipe `tool: dsh` | Selects the maintained DSH tool and explicit API setup. |

@@ -549,6 +549,7 @@ class DshPartialToolParams(StrictToolParams):
     skill_roots: list[str] | None = None
     managed_web_skills: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     managed_web_mcp: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    native_web_port: int | None = Field(default=None, ge=1, le=65535)
     mcp_servers: Sequence[DshPartialMcpServer] | None = None
     permissions: DshPermissionParams = Field(default_factory=DshPermissionParams)
 
@@ -753,6 +754,8 @@ class DshToolParamsAdapter(ToolParamsAdapter[DshPartialToolParams, DshEffectiveT
             raise DshConfigurationError("DSH tool_params require a DSH launch backend")
         if effective.managed_web_skills and backend not in {"raw_launch", "dsh_web"}:
             raise DshConfigurationError("managed_web_skills requires the DSH Web backend.")
+        if effective.native_web_port is not None and backend not in {"raw_launch", "dsh_web"}:
+            raise DshConfigurationError("native_web_port requires the DSH Web backend.")
         if backend == "dsh_headless" and effective.mcp_servers:
             declarations = ", ".join(
                 f"{server.name!r} ({server.type or 'stdio'})" for server in effective.mcp_servers
@@ -769,8 +772,9 @@ class DshToolParamsAdapter(ToolParamsAdapter[DshPartialToolParams, DshEffectiveT
             raise DshConfigurationError(
                 "DSH Web managed MCP requires named owner-approved HTTP connectors."
             )
-        if backend == "dsh_web" and effective.mcp_servers and not effective.managed_web_mcp:
-            raise DshConfigurationError(
-                f"DSH tool_params MCP declarations are unsupported by backend {backend!r}."
-            )
+        if backend == "dsh_web" and any(
+            server.type != "http" or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", server.name)
+            for server in effective.mcp_servers
+        ):
+            raise DshConfigurationError("DSH Web startup MCP requires named HTTP connectors.")
         return ()

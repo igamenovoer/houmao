@@ -26,6 +26,35 @@ from houmao.agents.realm_controller.backends.headless_runner import (
 from houmao.agents.realm_controller.errors import BackendExecutionError
 
 
+def test_native_reader_permission_retains_owner_control_on_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expose only a read-only native fence and preserve it on atomic revocation."""
+
+    ownership: list[tuple[int, int]] = []
+    monkeypatch.setattr(dispatch_control.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        dispatch_control.os, "chown", lambda _path, uid, gid: ownership.append((uid, gid))
+    )
+    identity = tmp_path / "identity.json"
+    identity.write_text('{"registry_generation_id":"one"}')
+    control = HeadlessDispatchControl.from_callbacks(
+        allowed=lambda: True,
+        confirmed=lambda: None,
+        deadline=time.monotonic() + 10,
+        generation_id="one",
+    )
+    permission = control.prepare_bridge_permission(
+        tmp_path, reader_gid=29001, manifest_path=identity
+    )
+    assert permission.stat().st_mode & 0o777 == 0o640
+    assert json.loads(permission.read_text())["manifest_path"] == str(identity)
+    control.cancel()
+    assert permission.stat().st_mode & 0o777 == 0o640
+    assert json.loads(permission.read_text())["active"] is False
+    assert ownership == [(0, 29001), (0, 29001)]
+
+
 @pytest.mark.parametrize(
     "reason",
     ["cancellation", "expiry", "replacement", "missing_manifest", "dead_origin", "reused_origin"],

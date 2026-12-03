@@ -150,10 +150,30 @@ class DshAcpConnection:
         instance.m_notification_sink = notification_sink
         instance.m_framing = framing
         instance.m_write_timeout = write_timeout
+        from houmao.agents.realm_controller.backends.native_identity import prepare_native_identity
+
+        environment = dict(env)
+        homes = [
+            Path(environment[name]) for name in ("CODEX_HOME", "DSH_HOME") if environment.get(name)
+        ]
+        identity = prepare_native_identity(environment, homes)
+        if native_home := environment.get("NATIVE_PROCESS_HOME"):
+            environment.update(
+                {
+                    "HOME": native_home,
+                    "XDG_CONFIG_HOME": f"{native_home}/.config",
+                    "XDG_CACHE_HOME": f"{native_home}/.cache",
+                    "XDG_DATA_HOME": f"{native_home}/.data",
+                    "XDG_STATE_HOME": f"{native_home}/.state",
+                }
+            )
         instance.m_process = subprocess.Popen(
             list(command),
             cwd=cwd,
-            env=dict(env),
+            env=environment,
+            user=identity.uid if identity else None,
+            group=identity.gid if identity else None,
+            extra_groups=[] if identity else None,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
