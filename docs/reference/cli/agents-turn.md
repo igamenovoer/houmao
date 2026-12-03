@@ -14,7 +14,7 @@ A headless control receipt identifies the saved turn for inspection, including a
 
 ## Commands
 
-Submit input with `control prompt`. Supply `--text` or pipe the prompt on stdin. Headless targets accept request-scoped `--model` and `--reasoning-level`. Save the returned turn ID for replay.
+Submit input with `control prompt`. Supply `--text` or pipe the prompt on stdin. Headless targets accept request-scoped `--model` and `--reasoning-level`. Service-mode targets default to unbounded execution budgets while healthy and accept optional `--turn-timeout-seconds` and `--inactivity-timeout-seconds` overrides (positive finite seconds; inactivity accounting pauses during active tool calls, and expiration sends native cancellation before ever marking a turn uncertain). Non-service modes reject service timeout flags explicitly. Save the returned turn ID for replay.
 
 ### `status`
 

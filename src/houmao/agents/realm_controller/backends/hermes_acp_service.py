@@ -25,6 +25,12 @@ from houmao.agents.realm_controller.backends.hermes_native import (
     HermesDaemonIdentity,
     hermes_daemon_environment,
 )
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceActivityTracker,
+    ServiceTimeoutReason,
+    service_timeout_event,
+)
 from houmao.agents.realm_controller.backends.service_runtime import (
     HermesStartupPhase,
     ServiceOperationContext,
@@ -45,8 +51,7 @@ from houmao.agents.realm_controller.models import SessionEvent
 
 
 _START_TIMEOUT = 30.0
-_PROMPT_TIMEOUT = 300.0
-_CANCEL_TIMEOUT = 20.0
+_CANCEL_TIMEOUT = DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
 _OUTPUT_LIMIT = 1024 * 1024
 _TOOL_EVENT_LIMIT = 256
 _MAX_EDIT_MODE = "dont_ask"
@@ -74,6 +79,9 @@ class _AcpPrompt:
     request_id: str
     response: Future[dict[str, Any]] | None = None
     cancel_deadline: float | None = None
+    operation: ServiceOperationContext | None = None
+    timeout_reason: ServiceTimeoutReason | None = None
+    timeout_seconds: float | None = None
     text_chunks: list[str] = field(default_factory=list)
     text_size: int = 0
     tools: dict[str, tuple[str, str, str]] = field(default_factory=dict)
@@ -105,6 +113,7 @@ class HermesAcpServiceProvider:
         self.m_turn_index: int = 0
         self.m_api_key: str | None = config.environment.get(HERMES_API_KEY_ENV)
         self.m_unattended: bool = hermes_unattended_launch(config.metadata)
+        self.m_activity: ServiceActivityTracker = ServiceActivityTracker()
 
     def start(self) -> None:
         """Open ACP and verify the native workspace before publishing readiness."""
@@ -342,8 +351,9 @@ class HermesAcpServiceProvider:
             raise BackendExecutionError("Hermes ACP native gateway changed. Relaunch the service.")
         if not self.m_daemon.resolve_session(self.m_session_id).ready:
             raise BackendExecutionError("Hermes ACP native conversation is busy or unresolved")
-        active = _AcpPrompt(operation.request_id)
+        active = _AcpPrompt(operation.request_id, operation=operation)
         authorized = False
+        began = time.monotonic()
 
         def authorize() -> None:
             """Record that the request may reach the provider before writing the frame."""
@@ -351,6 +361,11 @@ class HermesAcpServiceProvider:
             nonlocal authorized
             operation.authorize_native_write()
             authorized = True
+            self.m_activity.bind(
+                request_id=operation.request_id,
+                session_id=self.m_session_id,
+                on_flush=operation.report_activity,
+            )
 
         try:
             with self.m_lock:
@@ -366,7 +381,7 @@ class HermesAcpServiceProvider:
                     },
                     before_write=authorize,
                 )
-            stop_reason = self._await_prompt(active)
+            stop_reason = self._await_prompt(active, operation, began)
             if self.m_daemon.discover() != self.m_daemon_identity:
                 raise BackendExecutionError("Hermes gateway changed during the ACP operation")
             if stop_reason == "cancelled" and active.cancel_deadline is None:
@@ -386,6 +401,19 @@ class HermesAcpServiceProvider:
             if self.m_api_key:
                 text = text.replace(self.m_api_key, "[redacted]")
             events = active.tool_events[:]
+            if (
+                outcomes[stop_reason] == "interrupted"
+                and active.timeout_reason is not None
+                and active.timeout_seconds is not None
+            ):
+                events.append(
+                    service_timeout_event(
+                        reason=active.timeout_reason,
+                        timeout_seconds=active.timeout_seconds,
+                        turn_index=self.m_turn_index,
+                        extra_payload={"native_session_id": self.m_session_id},
+                    )
+                )
             if text and outcomes[stop_reason] == "completed":
                 events.append(SessionEvent("assistant", text, self.m_turn_index))
             return ServicePromptResult(events=events, outcome=outcomes[stop_reason])
@@ -409,6 +437,7 @@ class HermesAcpServiceProvider:
                 outcome="uncertain",
             )
         finally:
+            self.m_activity.unbind(request_id=operation.request_id)
             with self.m_lock:
                 if self.m_active is active:
                     self.m_active = None
@@ -432,7 +461,8 @@ class HermesAcpServiceProvider:
                 self.m_ready = False
                 return False
             active.cancel_deadline = time.monotonic() + _CANCEL_TIMEOUT
-            return True
+        self.m_activity.record_cancelling(session_id=self.m_session_id)
+        return True
 
     def close(self) -> None:
         """Reap the ACP client and stop the verified managed daemon."""
@@ -462,23 +492,67 @@ class HermesAcpServiceProvider:
         except (DshAcpProtocolError, DshAcpRequestError, OSError, TimeoutError, ValueError) as exc:
             raise ServiceStartupCompatibilityError(check) from exc
 
-    def _await_prompt(self, active: _AcpPrompt) -> object:
+    def _trigger_timeout_cancel(
+        self,
+        active: _AcpPrompt,
+        *,
+        reason: ServiceTimeoutReason,
+        timeout_seconds: float,
+    ) -> None:
+        """Send session-scoped cancel on configured timeout expiration before uncertainty."""
+
+        with self.m_lock:
+            if active.cancel_deadline is not None:
+                return
+            active.timeout_reason = reason
+            active.timeout_seconds = timeout_seconds
+        self.m_activity.record_cancelling(session_id=self.m_session_id)
+        if not self.cancel(active.request_id):
+            raise TimeoutError("Hermes ACP timeout cancellation could not be delivered")
+
+    def _await_prompt(
+        self, active: _AcpPrompt, operation: ServiceOperationContext, began: float
+    ) -> object:
         """Allow reverse interactions and bounded cancellation while waiting for settlement."""
 
         response = active.response
         assert response is not None
-        deadline = time.monotonic() + _PROMPT_TIMEOUT
-        while True:
-            remaining = min(deadline, active.cancel_deadline or deadline) - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Hermes ACP prompt settlement timed out")
+        turn_timeout = operation.turn_timeout_seconds
+        inactivity_timeout = operation.inactivity_timeout_seconds
+        while not response.done():
+            self.m_activity.flush_if_dirty()
+            now = time.monotonic()
+            with self.m_lock:
+                cancel_deadline = active.cancel_deadline
+            if cancel_deadline is not None:
+                if now >= cancel_deadline:
+                    raise TimeoutError("Hermes ACP prompt cancellation timed out")
+                wait_timeout = min(0.1, max(0.0, cancel_deadline - now))
+            else:
+                if turn_timeout is not None and (now - began) >= turn_timeout:
+                    self._trigger_timeout_cancel(
+                        active, reason="turn_timeout", timeout_seconds=turn_timeout
+                    )
+                    continue
+                if (
+                    inactivity_timeout is not None
+                    and self.m_activity.inactivity_elapsed(now) >= inactivity_timeout
+                ):
+                    self._trigger_timeout_cancel(
+                        active, reason="inactivity_timeout", timeout_seconds=inactivity_timeout
+                    )
+                    continue
+                wait_timeout = 0.1
+                if turn_timeout is not None:
+                    wait_timeout = min(wait_timeout, max(0.0, (began + turn_timeout) - now))
             try:
-                return response.result(timeout=min(0.1, remaining)).get("stopReason")
+                return response.result(timeout=wait_timeout).get("stopReason")
             except TimeoutError:
                 continue
+        return response.result().get("stopReason")
 
     def _retain_notification(self, frame: dict[str, Any], _size: int) -> None:
-        """Collect selected-session text and tool state during the active prompt."""
+        """Collect selected-session text and tool state and publish live mid-turn activity."""
 
         if frame.get("method") != "session/update":
             return
@@ -488,26 +562,36 @@ class HermesAcpServiceProvider:
         update = params.get("update")
         if not isinstance(update, dict):
             return
+        published_event: SessionEvent | None = None
+        active_operation: ServiceOperationContext | None = None
+        active_turn = False
         with self.m_lock:
             active = self.m_active
             if active is None or active.response is None or active.response.done():
                 return
+            active_turn = True
+            active_operation = active.operation
             kind = update.get("sessionUpdate")
             if kind in ("tool_call", "tool_call_update"):
-                self._retain_tool_update(active, update)
-                return
-            content = update.get("content")
-            if kind != "agent_message_chunk" or not isinstance(content, dict):
-                return
-            text = content.get("text")
-            if content.get("type") != "text" or not isinstance(text, str):
-                return
-            retained = text[: max(0, _OUTPUT_LIMIT - active.text_size)]
-            if retained:
-                active.text_chunks.append(retained)
-                active.text_size += len(retained)
+                published_event = self._retain_tool_update(active, update)
+            elif kind == "agent_message_chunk":
+                content = update.get("content")
+                if isinstance(content, dict) and content.get("type") == "text":
+                    text = content.get("text")
+                    if isinstance(text, str):
+                        retained = text[: max(0, _OUTPUT_LIMIT - active.text_size)]
+                        if retained:
+                            active.text_chunks.append(retained)
+                            active.text_size += len(retained)
+        if not active_turn:
+            return
+        if published_event is not None and active_operation is not None:
+            active_operation.publish_event(published_event)
+        self.m_activity.record_acp_session_update(update, session_id=self.m_session_id)
 
-    def _retain_tool_update(self, active: _AcpPrompt, update: dict[str, Any]) -> None:
+    def _retain_tool_update(
+        self, active: _AcpPrompt, update: dict[str, Any]
+    ) -> SessionEvent | None:
         """Project status without retaining tool titles, inputs, or outputs."""
 
         native_id = update.get("toolCallId")
@@ -518,11 +602,11 @@ class HermesAcpServiceProvider:
             or not 0 < len(native_id) <= 256
             or status not in ("pending", "in_progress", "completed", "failed")
         ):
-            return
+            return None
         earlier = active.tools.get(native_id)
         if update["sessionUpdate"] == "tool_call":
             if earlier is not None:
-                return
+                return None
             native_kind = update.get("kind")
             kind = (
                 native_kind
@@ -533,45 +617,49 @@ class HermesAcpServiceProvider:
             event_kind = "tool_call"
         else:
             if earlier is None:
-                return
+                return None
             call_id, kind, previous_status = earlier
             if previous_status == status or previous_status in ("completed", "failed"):
-                return
+                return None
             event_kind = "tool_result" if status in ("completed", "failed") else "progress"
         active.tools[native_id] = (call_id, kind, status)
-        active.tool_events.append(
-            SessionEvent(
-                event_kind,
-                f"Hermes tool {kind} {status.replace('_', ' ')}",
-                self.m_turn_index,
-                {"tool_call_id": call_id, "tool_kind": kind, "status": status},
-            )
+        event = SessionEvent(
+            event_kind,
+            f"Hermes tool {kind} {status.replace('_', ' ')}",
+            self.m_turn_index,
+            {"tool_call_id": call_id, "tool_kind": kind, "status": status},
         )
+        active.tool_events.append(event)
+        return event
 
     def _handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Answer only an attributable, qualified reverse tool-permission request."""
 
         if method != "session/request_permission":
             raise NotImplementedError
-        with self.m_lock:
-            active = self.m_active
-            options = params.get("options")
-            if (
-                active is not None
-                and active.response is not None
-                and not active.response.done()
-                and active.cancel_deadline is None
-                and params.get("sessionId") == self.m_session_id
-                and isinstance(options, list)
-            ):
-                option_id = _permission_option_id(options, "reject_once")
-                if self.m_unattended and _is_tool_permission(params.get("toolCall")):
-                    once = _permission_option_id(options, "allow_once")
-                    if once is not None and self.connection_ready:
-                        option_id = once
-                if option_id is not None:
-                    return {"outcome": {"outcome": "selected", "optionId": option_id}}
-        return {"outcome": {"outcome": "cancelled"}}
+        self.m_activity.record_permission_started(session_id=self.m_session_id)
+        try:
+            with self.m_lock:
+                active = self.m_active
+                options = params.get("options")
+                if (
+                    active is not None
+                    and active.response is not None
+                    and not active.response.done()
+                    and active.cancel_deadline is None
+                    and params.get("sessionId") == self.m_session_id
+                    and isinstance(options, list)
+                ):
+                    option_id = _permission_option_id(options, "reject_once")
+                    if self.m_unattended and _is_tool_permission(params.get("toolCall")):
+                        once = _permission_option_id(options, "allow_once")
+                        if once is not None and self.connection_ready:
+                            option_id = once
+                    if option_id is not None:
+                        return {"outcome": {"outcome": "selected", "optionId": option_id}}
+            return {"outcome": {"outcome": "cancelled"}}
+        finally:
+            self.m_activity.record_permission_finished(session_id=self.m_session_id)
 
     def _connection(self) -> DshAcpConnection:
         """Return the established private transport."""

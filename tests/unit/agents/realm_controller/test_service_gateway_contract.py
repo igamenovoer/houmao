@@ -271,3 +271,343 @@ def test_gateway_requires_signed_control_and_projects_exact_native_turn(
         saved = GatewayServiceRequestSnapshotV1.model_validate_json(recovered.content)
         assert saved.state == "uncertain" and saved.native_turn_id == active.native_turn_id
         assert app_client.post(prompt, json={"prompt": "retry"}).status_code == 503
+
+
+@pytest.mark.usefixtures("gateway_fixture_access")
+def test_gateway_propagates_service_timeouts_and_projects_live_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate and forward service turn timeouts and project live activity on status/requests."""
+
+    import math
+    import threading
+    from houmao.agents.realm_controller.gateway_models import (
+        GatewayPromptControlRequestV1,
+        GatewayRequestPayloadSubmitPromptV1,
+    )
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+
+    # Model-level validation rejects invalid values and omits None cleanly.
+    default_req = GatewayPromptControlRequestV1(prompt="hello")
+    assert "turn_timeout_seconds" not in default_req.model_dump(mode="json")
+    assert "inactivity_timeout_seconds" not in default_req.model_dump(mode="json")
+    for bad in (0, -5, True, math.nan, math.inf):
+        with pytest.raises(ValidationError):
+            GatewayPromptControlRequestV1(prompt="hello", turn_timeout_seconds=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            GatewayRequestPayloadSubmitPromptV1(prompt="hello", inactivity_timeout_seconds=bad)  # type: ignore[arg-type]
+
+    generation = "fixture-generation"
+    runtime_id = "managed-kimi"
+    manifest_path = default_manifest_path(tmp_path, "kimi_acp", runtime_id)
+    socket_path = str(tmp_path / "tmux.sock")
+    backend_state = ManagedServiceSessionState(
+        runtime_session_id=runtime_id,
+        generation_id=generation,
+        service_incarnation="native-owner",
+        native_session_id="native-session",
+        working_directory=str(tmp_path),
+        tmux_session_name="HOUMAO-service",
+        tmux_pane_id="%0",
+        tmux_window_id="@0",
+    ).to_payload()
+    plan = LaunchPlan(
+        backend="kimi_acp",
+        tool="kimi",
+        executable="kimi",
+        args=["acp"],
+        working_directory=tmp_path,
+        home_env_var="KIMI_CODE_HOME",
+        home_path=tmp_path / "home",
+        env={},
+        env_var_names=[],
+        role_injection=RoleInjectionPlan(
+            method="native_home_system_prompt", role_name="role", prompt="role prompt"
+        ),
+        metadata={"tmux_socket_path": socket_path},
+        execution_binding=observed_local_binding(
+            working_directory=tmp_path,
+            runtime_root=tmp_path / "runtime",
+            registry_root=tmp_path / "registry",
+            tmux_socket=socket_path,
+        ),
+    )
+    raw_manifest = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=plan,
+            role_name="role",
+            brain_manifest_path=tmp_path / "brain.yaml",
+            backend_state=backend_state,
+            agent_name="HOUMAO-service",
+            agent_id="fixture-agent",
+            tmux_session_name="HOUMAO-service",
+            session_id=runtime_id,
+            agent_def_dir=tmp_path / "agents",
+            registry_generation_id=generation,
+        )
+    )
+    write_session_manifest(manifest_path, raw_manifest)
+    manifest = parse_session_manifest_payload(raw_manifest, source=str(manifest_path))
+    paths = ensure_gateway_capability(
+        GatewayCapabilityPublication(
+            manifest_path=manifest_path,
+            backend="kimi_acp",
+            tool="kimi",
+            session_id=runtime_id,
+            tmux_session_name="HOUMAO-service",
+            working_directory=tmp_path,
+            backend_state=backend_state,
+            agent_def_dir=tmp_path / "agents",
+        )
+    )
+    assert load_gateway_manifest(paths.gateway_manifest_path) is not None
+
+    activity = ServiceTurnActivityV1(
+        phase="thinking",
+        last_activity_at_utc="2026-12-03T00:00:05.000000+00:00",
+        activity_sequence=4,
+        active_tool_count=0,
+        thought_chunks_seen=12,
+        message_chunks_seen=0,
+    )
+    obs = ManagedControlObservationV1(
+        source="service_native",
+        freshness="current",
+        observed_at_utc="2026-12-03T00:00:05.000000+00:00",
+        owner_available=True,
+        connection_ready=True,
+        can_accept_prompt_now=True,
+        service_incarnation="native-owner",
+        native_session_id="native-session",
+    )
+    sent_calls: list[dict[str, object]] = []
+    sent_event = threading.Event()
+    snapshots: dict[str, ServiceRequestSnapshot] = {}
+
+    backend = ManagedServiceSession.from_launch_plan(
+        launch_plan=plan,
+        session_manifest_path=manifest_path,
+        state=ManagedServiceSessionState.from_payload(backend_state),
+        provider_start=False,
+    )
+
+    def _fake_send_prompt(
+        prompt: str,
+        *,
+        turn_artifact_dir_name: str | None = None,
+        session_selection: object = None,
+        execution_model: object = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
+        on_progress: object = None,
+    ) -> list[SessionEvent]:
+        del session_selection, execution_model, on_progress
+        assert turn_artifact_dir_name is not None
+        sent_calls.append(
+            {
+                "prompt": prompt,
+                "request_id": turn_artifact_dir_name,
+                "turn_timeout_seconds": turn_timeout_seconds,
+                "inactivity_timeout_seconds": inactivity_timeout_seconds,
+            }
+        )
+        snapshots[turn_artifact_dir_name] = ServiceRequestSnapshot(
+            request_id=turn_artifact_dir_name,
+            generation_id=generation,
+            service_incarnation="native-owner",
+            native_session_id="native-session",
+            native_turn_id="turn-1",
+            state="completed",
+            accepted_at_utc="2026-12-03T00:00:00+00:00",
+            handoff_at_utc="2026-12-03T00:00:01+00:00",
+            completed_at_utc="2026-12-03T00:00:06+00:00",
+            events=[],
+            activity=activity,
+        )
+        sent_event.set()
+        return []
+
+    monkeypatch.setattr(backend, "send_prompt", _fake_send_prompt)
+    monkeypatch.setattr(backend, "read_request", snapshots.get)
+    controller = SimpleNamespace(
+        registry_generation_id=generation,
+        backend_session=backend,
+        require_managed_control_owner=lambda: manifest,
+        execution_scope=nullcontext,
+        observe_managed_service=lambda: obs,
+    )
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.gateway_service.resume_runtime_session",
+        lambda **_: controller,
+    )
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.owner_admission._owner_manifest",
+        lambda _path, _gen: manifest,
+    )
+    monkeypatch.setattr(
+        GatewayServiceRuntime, "_verified_owner_manifest", lambda *_, **__: manifest
+    )
+    monkeypatch.setattr(GatewayServiceRuntime, "_owner_prompt_attempt", lambda *_: None)
+
+    runtime = GatewayServiceRuntime.from_gateway_root(
+        gateway_root=paths.gateway_root, host="127.0.0.1", port=43124
+    )
+    app_client = gateway_fixture_client(runtime)
+    admin, signer = fixture_admin_key(tmp_path, "service-timeout-admin")
+    with app_client:
+        enroll_fixture_admin(app_client, admin, signer)
+        app_client.auth = FixtureProofAuth(signer, purpose="caller")
+
+        # Invalid timeout value fails HTTP validation before reservation/dispatch.
+        bad_resp = app_client.post(
+            "/v1/control/prompt",
+            json={"prompt": "bad", "turn_timeout_seconds": 0},
+        )
+        assert bad_resp.status_code == 422
+        assert sent_calls == []
+
+        # Valid per-turn timeout override propagates through immediate dispatch.
+        ok_resp = app_client.post(
+            "/v1/control/prompt",
+            json={
+                "prompt": "optimize",
+                "turn_timeout_seconds": 600,
+                "inactivity_timeout_seconds": 90.5,
+            },
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        operation_id = ok_resp.json()["operation_id"]
+        assert sent_event.wait(3.0)
+        assert sent_calls == [
+            {
+                "prompt": "optimize",
+                "request_id": operation_id,
+                "turn_timeout_seconds": 600.0,
+                "inactivity_timeout_seconds": 90.5,
+            }
+        ]
+        req_resp = app_client.get(f"/v1/control/service/requests/{operation_id}")
+        assert req_resp.status_code == 200, req_resp.text
+        fetched = GatewayServiceRequestSnapshotV1.model_validate_json(req_resp.content)
+        assert fetched.activity == activity
+
+        # Live observation exposes activity fields on GET /v1/status.
+        obs = ManagedControlObservationV1(
+            source="service_native",
+            freshness="current",
+            observed_at_utc="2026-12-03T00:00:05.000000+00:00",
+            owner_available=True,
+            connection_ready=True,
+            can_accept_prompt_now=False,
+            service_incarnation="native-owner",
+            native_session_id="native-session",
+            active_request_id="req-live",
+            activity_phase="thinking",
+            last_activity_at_utc="2026-12-03T00:00:05.000000+00:00",
+            activity_sequence=4,
+            active_tool_count=0,
+        )
+        status_payload = app_client.get("/v1/status").json()
+        assert status_payload["service"]["activity_phase"] == "thinking"
+        assert status_payload["service"]["activity_sequence"] == 4
+        assert status_payload["service"]["active_tool_count"] == 0
+        assert (
+            status_payload["service"]["last_activity_at_utc"] == "2026-12-03T00:00:05.000000+00:00"
+        )
+
+
+@pytest.mark.usefixtures("gateway_fixture_access")
+def test_gateway_rejects_service_timeout_overrides_on_non_service_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicitly reject service turn timeout overrides when targeting headless mode."""
+
+    generation = "fixture-headless-gen"
+    runtime_id = "managed-headless-kimi"
+    manifest_path = default_manifest_path(tmp_path, "kimi_headless", runtime_id)
+    socket_path = str(tmp_path / "tmux.sock")
+    plan = LaunchPlan(
+        backend="kimi_headless",
+        tool="kimi",
+        executable="kimi",
+        args=[],
+        working_directory=tmp_path,
+        home_env_var="KIMI_CODE_HOME",
+        home_path=tmp_path / "home",
+        env={},
+        env_var_names=[],
+        role_injection=RoleInjectionPlan(
+            method="native_home_system_prompt", role_name="role", prompt="role prompt"
+        ),
+        metadata={"tmux_socket_path": socket_path},
+        execution_binding=observed_local_binding(
+            working_directory=tmp_path,
+            runtime_root=tmp_path / "runtime",
+            registry_root=tmp_path / "registry",
+            tmux_socket=socket_path,
+        ),
+    )
+    raw_manifest = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=plan,
+            role_name="role",
+            brain_manifest_path=tmp_path / "brain.yaml",
+            backend_state={
+                "tmux_session_name": "HOUMAO-headless",
+                "working_directory": str(tmp_path),
+            },
+            agent_name="HOUMAO-headless",
+            agent_id="fixture-headless",
+            tmux_session_name="HOUMAO-headless",
+            session_id=runtime_id,
+            agent_def_dir=tmp_path / "agents",
+            registry_generation_id=generation,
+        )
+    )
+    write_session_manifest(manifest_path, raw_manifest)
+    manifest = parse_session_manifest_payload(raw_manifest, source=str(manifest_path))
+    paths = ensure_gateway_capability(
+        GatewayCapabilityPublication(
+            manifest_path=manifest_path,
+            backend="kimi_headless",
+            tool="kimi",
+            session_id=runtime_id,
+            tmux_session_name="HOUMAO-headless",
+            working_directory=tmp_path,
+            backend_state={
+                "tmux_session_name": "HOUMAO-headless",
+                "working_directory": str(tmp_path),
+            },
+            agent_def_dir=tmp_path / "agents",
+        )
+    )
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.gateway_service.tmux_session_exists",
+        lambda **_: True,
+    )
+    monkeypatch.setattr(
+        GatewayServiceRuntime, "_verified_owner_manifest", lambda *_, **__: manifest
+    )
+    monkeypatch.setattr(GatewayServiceRuntime, "_owner_prompt_attempt", lambda *_: None)
+    runtime = GatewayServiceRuntime.from_gateway_root(
+        gateway_root=paths.gateway_root, host="127.0.0.1", port=43125
+    )
+    app_client = gateway_fixture_client(runtime)
+    admin, signer = fixture_admin_key(tmp_path, "headless-timeout-admin")
+    with app_client:
+        enroll_fixture_admin(app_client, admin, signer)
+        app_client.auth = FixtureProofAuth(signer, purpose="caller")
+
+        direct = app_client.post(
+            "/v1/control/prompt",
+            json={"prompt": "hello", "turn_timeout_seconds": 300},
+        )
+        assert direct.status_code == 422
+        assert direct.json()["detail"]["error_code"] == "unsupported_control"
+
+        queued = app_client.post(
+            "/v1/control/prompt",
+            json={"prompt": "hello", "dispatch": "queued", "inactivity_timeout_seconds": 60},
+        )
+        assert queued.status_code == 422
+        assert "service-mode agents" in queued.json()["detail"]

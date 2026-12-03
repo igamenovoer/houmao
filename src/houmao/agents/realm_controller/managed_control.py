@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -47,6 +48,69 @@ ManagedControlEvidenceSource = Literal[
 ]
 ManagedControlCorrelation = Literal["none", "surface", "request", "native_turn"]
 ManagedControlOutcome = Literal["completed", "failed", "interrupted", "uncertain"]
+ServiceActivityPhase = Literal[
+    "starting",
+    "thinking",
+    "responding",
+    "tool_running",
+    "awaiting_permission",
+    "cancelling",
+]
+
+
+def validate_optional_service_timeout(
+    value: object, *, field_name: str = "timeout"
+) -> float | None:
+    """Validate an optional positive finite timeout budget in seconds."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{field_name} must be a positive finite number or null")
+    normalized = float(value)
+    if not math.isfinite(normalized) or normalized <= 0.0:
+        raise ValueError(f"{field_name} must be a positive finite number")
+    return normalized
+
+
+class ServiceTurnActivityV1(BaseModel):
+    """Bounded, secret-free live activity summary for one active service request."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    phase: ServiceActivityPhase
+    last_activity_at_utc: str
+    activity_sequence: int
+    active_tool_count: int = 0
+    thought_chunks_seen: int = 0
+    message_chunks_seen: int = 0
+
+    @field_validator("last_activity_at_utc")
+    @classmethod
+    def _validate_timestamp(cls, value: str) -> str:
+        """Require a nonempty single-line activity timestamp."""
+
+        if not value.strip() or any(character in value for character in "\x00\r\n"):
+            raise ValueError("last_activity_at_utc must be a nonempty single-line string")
+        return value
+
+    @field_validator("activity_sequence")
+    @classmethod
+    def _validate_sequence(cls, value: int) -> int:
+        """Require a positive integer sequence counter."""
+
+        if isinstance(value, bool) or value < 1:
+            raise ValueError("activity_sequence must be >= 1")
+        return value
+
+    @field_validator("active_tool_count", "thought_chunks_seen", "message_chunks_seen")
+    @classmethod
+    def _validate_nonnegative(cls, value: int) -> int:
+        """Require nonnegative integer activity counters."""
+
+        if isinstance(value, bool) or value < 0:
+            raise ValueError("activity counters must be >= 0")
+        return value
 
 
 class ManagedControlCapabilitiesV1(BaseModel):
@@ -106,6 +170,10 @@ class ManagedControlObservationV1(BaseModel):
     terminal_attachment: Literal["attached", "detached", "unverified", "other_session"] | None = (
         None
     )
+    activity_phase: ServiceActivityPhase | None = None
+    last_activity_at_utc: str | None = None
+    activity_sequence: int | None = None
+    active_tool_count: int | None = None
 
     @field_validator(
         "observed_at_utc",
@@ -116,6 +184,7 @@ class ManagedControlObservationV1(BaseModel):
         "last_request_id",
         "last_turn_id",
         "native_admission_id",
+        "last_activity_at_utc",
     )
     @classmethod
     def _require_identifier(cls, value: str | None) -> str | None:
@@ -123,6 +192,24 @@ class ManagedControlObservationV1(BaseModel):
 
         if value is not None and (not value.strip() or any(c in value for c in "\x00\r\n")):
             raise ValueError("Observation values must be nonempty single-line strings")
+        return value
+
+    @field_validator("activity_sequence")
+    @classmethod
+    def _validate_activity_sequence(cls, value: int | None) -> int | None:
+        """Require a positive integer sequence counter when live activity is present."""
+
+        if value is not None and (isinstance(value, bool) or value < 1):
+            raise ValueError("activity_sequence must be >= 1")
+        return value
+
+    @field_validator("active_tool_count")
+    @classmethod
+    def _validate_active_tool_count(cls, value: int | None) -> int | None:
+        """Require a nonnegative active tool count when live activity is present."""
+
+        if value is not None and (isinstance(value, bool) or value < 0):
+            raise ValueError("active_tool_count must be >= 0")
         return value
 
     @model_validator(mode="after")

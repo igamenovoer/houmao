@@ -2635,6 +2635,21 @@ def control_group() -> None:
 @click.option(
     "--reasoning-level", type=click.IntRange(min=0), help="Request-scoped reasoning preset."
 )
+@click.option(
+    "--turn-timeout-seconds",
+    type=float,
+    default=None,
+    help="Optional wall-clock timeout in seconds for a service-mode turn (default: unbounded).",
+)
+@click.option(
+    "--inactivity-timeout-seconds",
+    type=float,
+    default=None,
+    help=(
+        "Optional idle-model timeout in seconds for a service-mode turn "
+        "(pauses during active tools; default: unbounded)."
+    ),
+)
 @pair_port_option()
 def control_prompt_command(
     text: str | None,
@@ -2644,14 +2659,27 @@ def control_prompt_command(
     chat_session_id: str | None,
     model: str | None,
     reasoning_level: int | None,
+    turn_timeout_seconds: float | None,
+    inactivity_timeout_seconds: float | None,
     port: int | None,
 ) -> None:
     """Submit a prompt and return its gateway, native, or bare local receipt."""
+
+    from houmao.agents.realm_controller.managed_control import validate_optional_service_timeout
 
     if (chat_session_mode == "exact") != (chat_session_id is not None):
         raise click.UsageError(
             "--chat-session-id and --chat-session-mode exact must be used together."
         )
+    try:
+        validated_turn_timeout = validate_optional_service_timeout(
+            turn_timeout_seconds, field_name="--turn-timeout-seconds"
+        )
+        validated_inactivity_timeout = validate_optional_service_timeout(
+            inactivity_timeout_seconds, field_name="--inactivity-timeout-seconds"
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
     selector = (
         GatewayChatSessionSelectorV1(mode=chat_session_mode, id=chat_session_id)
         if chat_session_mode
@@ -2669,6 +2697,8 @@ def control_prompt_command(
             if admission_policy
             else None,
             chat_session=selector,
+            turn_timeout_seconds=validated_turn_timeout,
+            inactivity_timeout_seconds=validated_inactivity_timeout,
         )
     except GatewayPromptControlCliError as exc:
         ctx = click.get_current_context()

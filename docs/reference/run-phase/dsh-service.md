@@ -12,7 +12,7 @@ The manager and authenticated gateway use the same current owner. The gateway en
 
 ## Lifecycle
 
-A failed gateway limits the managed agent to saved observations until relaunch. An interrupt targets the active operation and waits for bounded native settlement. Stop closes the native session and reaps the owned service. An explicit exact relaunch creates a new service incarnation using the saved conversation in the same workspace and private home.
+A failed gateway limits the managed agent to saved observations until relaunch. During an active prompt, Houmao projects correlated ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and `usage_update`) into live `ServiceTurnActivityV1` observations while keeping final replies and usage tied to the verified native journal flush. Service turns default to unbounded execution budgets while the ACP connection stays healthy; if a caller sets `turn_timeout_seconds` or `inactivity_timeout_seconds` and it expires, the adapter sends session-scoped `session/cancel` first and settles cleanly as `interrupted` before degrading to `uncertain`. An interrupt targets the active operation and waits for bounded native settlement. Stop closes the native session and reaps the owned service. An explicit exact relaunch creates a new service incarnation using the saved conversation in the same workspace and private home.
 
 ```bash
 houmao-mgr agents single --agent-id "$agent_id" state

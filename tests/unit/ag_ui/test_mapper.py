@@ -160,3 +160,95 @@ def test_mapper_maps_tui_status_and_final_text_without_tool_calls() -> None:
     assert payloads[0]["activityType"] == "houmao.tui.status"
     assert payloads[2]["delta"] == "final answer"
     assert "TOOL_CALL_START" not in {payload["type"] for payload in payloads}
+
+
+def test_mapper_maps_service_live_activity_progress_and_reasoning_policy() -> None:
+    """Map service live activity, correlated progress, and policy-gated reasoning safely."""
+
+    from houmao.agents.realm_controller.gateway_models import GatewayServiceRequestSnapshotV1
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+    from houmao.agents.realm_controller.models import SessionEvent
+
+    snapshot = GatewayServiceRequestSnapshotV1(
+        request_id="req-1",
+        generation_id="gen-1",
+        service_incarnation="inc-1",
+        native_session_id="sess-1",
+        native_turn_id="turn-1",
+        state="handed_off",
+        activity=ServiceTurnActivityV1(
+            phase="thinking",
+            last_activity_at_utc="2026-12-03T00:00:01.000000+00:00",
+            activity_sequence=3,
+            active_tool_count=0,
+            thought_chunks_seen=8,
+            message_chunks_seen=0,
+        ),
+    )
+
+    hidden_mapper = AgUiEventMapper(thread_id="thread-1", run_id="run-1", expose_reasoning=False)
+    activity_payloads = _payloads(hidden_mapper.map_service_request(snapshot))
+    assert activity_payloads[0]["type"] == "ACTIVITY_SNAPSHOT"
+    assert json.loads(str(activity_payloads[0]["content"]))["activity"]["activity_sequence"] == 3
+
+    tool_event = SessionEvent(
+        kind="tool_call",
+        message="Hermes tool read pending",
+        turn_index=1,
+        payload={"native_session_id": "sess-1", "native_turn_id": "turn-1"},
+    )
+    reasoning_event = SessionEvent(
+        kind="reasoning",
+        message="sensitive reasoning",
+        turn_index=1,
+        payload={"native_session_id": "sess-1", "native_turn_id": "turn-1"},
+    )
+    foreign_event = SessionEvent(
+        kind="tool_call",
+        message="foreign tool",
+        turn_index=1,
+        payload={"native_session_id": "other-session", "native_turn_id": "turn-1"},
+    )
+    assistant_event = SessionEvent(
+        kind="assistant",
+        message="final text",
+        turn_index=1,
+        payload={"native_session_id": "sess-1", "native_turn_id": "turn-1"},
+    )
+
+    assert (
+        _payloads(
+            hidden_mapper.map_service_progress_event(snapshot, foreign_event, sequence_index=0)
+        )
+        == []
+    )
+    assert (
+        _payloads(
+            hidden_mapper.map_service_progress_event(snapshot, assistant_event, sequence_index=1)
+        )
+        == []
+    )
+
+    tool_payloads = _payloads(
+        hidden_mapper.map_service_progress_event(snapshot, tool_event, sequence_index=2)
+    )
+    assert tool_payloads[0]["type"] == "ACTIVITY_SNAPSHOT"
+    assert tool_payloads[0]["activityType"] == "houmao.service.progress"
+
+    redacted = _payloads(
+        hidden_mapper.map_service_progress_event(snapshot, reasoning_event, sequence_index=3)
+    )
+    assert redacted[0]["type"] == "CUSTOM"
+    assert redacted[0]["name"] == "houmao.reasoning_redacted"
+    assert "sensitive reasoning" not in json.dumps(redacted)
+
+    exposed_mapper = AgUiEventMapper(thread_id="thread-1", run_id="run-1", expose_reasoning=True)
+    exposed = _payloads(
+        exposed_mapper.map_service_progress_event(snapshot, reasoning_event, sequence_index=3)
+    )
+    assert [item["type"] for item in exposed] == [
+        "REASONING_MESSAGE_START",
+        "REASONING_MESSAGE_CONTENT",
+        "REASONING_MESSAGE_END",
+    ]
+    assert exposed[1]["delta"] == "sensitive reasoning"

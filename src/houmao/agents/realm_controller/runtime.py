@@ -1018,11 +1018,19 @@ class RuntimeSessionController:
         session_selection: HeadlessTurnSessionSelection | None = None,
         turn_artifact_dir_name: str | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
         refresh_registry: bool = True,
     ) -> list[SessionEvent]:
         """Send a prompt and persist updated session state."""
 
         self._reset_operation_warnings()
+        if (
+            turn_timeout_seconds is not None or inactivity_timeout_seconds is not None
+        ) and not isinstance(self.backend_session, ManagedServiceSession):
+            raise SessionManifestError(
+                "Service turn timeout overrides are supported only for service-mode agents."
+            )
         if self.launch_plan.tool == "hermes" and execution_model is not None:
             raise SessionManifestError("Hermes requests use the launch-selected model.")
         if self.launch_plan.backend == "hermes_tui" and session_selection is not None:
@@ -1049,6 +1057,8 @@ class RuntimeSessionController:
                 prompt,
                 turn_artifact_dir_name=turn_artifact_dir_name,
                 execution_model=execution_model,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
             )
         elif isinstance(self.backend_session, HeadlessInteractiveSession):
             if self.gateway_mode == "managed":

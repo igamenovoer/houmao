@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -25,6 +26,12 @@ from houmao.agents.realm_controller.backends.dsh_acp_connection import (
     DshAcpConnection,
     DshAcpProtocolError,
     DshAcpRequestError,
+)
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceActivityTracker,
+    ServiceTimeoutReason,
+    service_timeout_event,
 )
 from houmao.agents.realm_controller.backends.service_runtime import (
     ServiceOperationContext,
@@ -50,8 +57,7 @@ _ARGUMENTS = ("app-server", "--listen", "stdio://")
 _SETUP_TIMEOUT = 10.0
 _WRITE_TIMEOUT = 5.0
 _HANDLE_TIMEOUT = 20.0
-_PROMPT_TIMEOUT = 300.0
-_INTERRUPT_TIMEOUT = 15.0
+_INTERRUPT_TIMEOUT = DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
 _MAX_QUEUED_EVENTS = 256
 _MAX_EVENT_BUFFER = 4 * 1024 * 1024
 _MAX_ITEMS = 256
@@ -68,7 +74,15 @@ _TERMINAL_OUTCOMES: dict[str, ServiceOutcome] = {
     "interrupted": "interrupted",
 }
 _TURN_NOTIFICATIONS = frozenset(
-    {"turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta"}
+    {
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+        "item/agentMessage/delta",
+        "item/reasoning/summaryTextDelta",
+        "item/reasoning/textDelta",
+    }
 )
 _TOOL_ITEMS = frozenset(
     {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall"}
@@ -86,6 +100,9 @@ class _ActiveTurn:
     hinted_turn_id: str | None = None
     has_client_message: bool = False
     cancelling: bool = False
+    cancel_deadline: float | None = None
+    timeout_reason: ServiceTimeoutReason | None = None
+    timeout_seconds: float | None = None
     terminal: ServiceOutcome | None = None
     rollout_baseline_offset: int = 0
     notifications: deque[tuple[dict[str, Any], int]] = field(default_factory=deque)
@@ -116,6 +133,7 @@ class CodexAppServerProvider:
         self.m_retired_turns: deque[str] = deque(maxlen=256)
         self.m_turn_index: int = 0
         self.m_available: bool = False
+        self.m_activity: ServiceActivityTracker = ServiceActivityTracker()
 
     def start(self) -> None:
         """Verify the selected executable and establish its exact native thread."""
@@ -370,7 +388,13 @@ class CodexAppServerProvider:
             )
             native_turn = self._bind_turn(active, start)
             operation.confirm_native_handoff(native_turn)
-            outcome = self._await_terminal(active, deadline=began + _PROMPT_TIMEOUT)
+            self.m_activity.bind(
+                request_id=operation.request_id,
+                session_id=self.m_thread_id,
+                turn_id=native_turn,
+                on_flush=operation.report_activity,
+            )
+            outcome = self._await_terminal(active, began=began)
             self._persist_turn(active, outcome, birth, usage, began)
             return ServicePromptResult(
                 events=active.events, outcome=outcome, native_turn_id=native_turn
@@ -398,6 +422,7 @@ class CodexAppServerProvider:
                 events=active.events, outcome="uncertain", native_turn_id=active.native_turn_id
             )
         finally:
+            self.m_activity.unbind(request_id=operation.request_id)
             with self.m_condition:
                 if active.native_turn_id is not None:
                     self.m_retired_turns.append(active.native_turn_id)
@@ -497,19 +522,80 @@ class CodexAppServerProvider:
             active.buffered += size
             self.m_condition.notify_all()
 
-    def _await_terminal(self, active: _ActiveTurn, *, deadline: float) -> ServiceOutcome:
-        """Keep reading the owned turn through a typed terminal or bounded loss."""
+    def _await_terminal(self, active: _ActiveTurn, *, began: float) -> ServiceOutcome:
+        """Keep reading the owned turn through a typed terminal or cancel-first timeout."""
 
+        turn_timeout = active.operation.turn_timeout_seconds
+        inactivity_timeout = active.operation.inactivity_timeout_seconds
+        interrupt_future: Future[dict[str, Any]] | None = None
         while True:
+            self.m_activity.flush_if_dirty()
+            if interrupt_future is not None and interrupt_future.done():
+                exc = interrupt_future.exception()
+                interrupt_future = None
+                if exc is not None and active.terminal is None:
+                    raise DshAcpProtocolError(
+                        "Codex app-server timeout interruption failed"
+                    ) from None
+            frame: dict[str, Any] | None = None
+            trigger_interrupt_turn_id: str | None = None
             with self.m_condition:
                 if active.notifications:
                     frame, size = active.notifications.popleft()
                     active.buffered -= size
                 else:
-                    if time.monotonic() >= deadline or not self._connection().healthy:
+                    if not self._connection().healthy:
                         raise DshAcpProtocolError("Codex app-server turn settlement unavailable")
-                    self.m_condition.wait(timeout=0.05)
-                    continue
+                    now = time.monotonic()
+                    if active.cancel_deadline is not None:
+                        if now >= active.cancel_deadline:
+                            raise DshAcpProtocolError(
+                                "Codex app-server turn cancellation timed out"
+                            )
+                        self.m_condition.wait(
+                            timeout=min(0.05, max(0.0, active.cancel_deadline - now))
+                        )
+                        continue
+                    if not active.cancelling:
+                        expired_reason: ServiceTimeoutReason | None = None
+                        expired_seconds: float | None = None
+                        if turn_timeout is not None and (now - began) >= turn_timeout:
+                            expired_reason = "turn_timeout"
+                            expired_seconds = turn_timeout
+                        elif (
+                            inactivity_timeout is not None
+                            and self.m_activity.inactivity_elapsed(now) >= inactivity_timeout
+                        ):
+                            expired_reason = "inactivity_timeout"
+                            expired_seconds = inactivity_timeout
+                        if expired_reason is not None and expired_seconds is not None:
+                            active.cancelling = True
+                            active.cancel_deadline = now + _INTERRUPT_TIMEOUT
+                            active.timeout_reason = expired_reason
+                            active.timeout_seconds = expired_seconds
+                            trigger_interrupt_turn_id = active.native_turn_id
+                        else:
+                            wait_timeout = 0.05
+                            if turn_timeout is not None:
+                                wait_timeout = min(
+                                    wait_timeout, max(0.0, (began + turn_timeout) - now)
+                                )
+                            self.m_condition.wait(timeout=wait_timeout)
+                            continue
+                    else:
+                        self.m_condition.wait(timeout=0.05)
+                        continue
+            if trigger_interrupt_turn_id is not None:
+                self.m_activity.record_cancelling(
+                    session_id=self.m_thread_id, turn_id=trigger_interrupt_turn_id
+                )
+                interrupt_future = self._connection().request(
+                    "turn/interrupt",
+                    {"threadId": self.m_thread_id, "turnId": trigger_interrupt_turn_id},
+                    before_write=lambda: self._verify_cancel(active),
+                )
+                continue
+            assert frame is not None
             if _notification_turn(frame) != active.native_turn_id:
                 continue
             outcome = self._turn_event(active, frame)
@@ -530,8 +616,20 @@ class CodexAppServerProvider:
                 if item_id in active.assistant_deltas or len(active.assistant_deltas) < _MAX_ITEMS:
                     previous = active.assistant_deltas.get(item_id, "")
                     active.assistant_deltas[item_id] = (previous + delta)[:_MAX_ITEM_CHARS]
+            self.m_activity.record_message_chunk(
+                session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
+        elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            self.m_activity.record_thought_chunk(
+                session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
         elif method == "item/started":
-            self._tool_progress(active, params.get("item"), finished=False)
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                self.m_activity.record_thought_chunk(
+                    session_id=self.m_thread_id, turn_id=active.native_turn_id
+                )
+            self._tool_progress(active, item, finished=False)
         elif method == "item/completed":
             self._item(active, params.get("item"))
         elif method == "turn/completed":
@@ -553,6 +651,22 @@ class CodexAppServerProvider:
             self._preserve_partial(active)
             if outcome == "failed":
                 self._publish(active, "error", "Codex native turn failed")
+            if (
+                outcome == "interrupted"
+                and active.timeout_reason is not None
+                and active.timeout_seconds is not None
+            ):
+                event = service_timeout_event(
+                    reason=active.timeout_reason,
+                    timeout_seconds=active.timeout_seconds,
+                    turn_index=active.turn_index,
+                    extra_payload={
+                        "native_session_id": self.m_thread_id,
+                        "native_turn_id": active.native_turn_id,
+                    },
+                )
+                active.events.append(event)
+                active.operation.publish_event(event)
             self._publish(
                 active, "completion", f"Codex native turn {outcome}", {"native_status": status}
             )
@@ -580,6 +694,13 @@ class CodexAppServerProvider:
         if kind == "agentMessage" and isinstance(item.get("text"), str):
             active.assistant_deltas.pop(item_id, None)
             self._publish(active, "assistant", item["text"][:_MAX_ITEM_CHARS], {"item_id": item_id})
+            self.m_activity.record_message_chunk(
+                session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
+        elif kind == "reasoning":
+            self.m_activity.record_thought_chunk(
+                session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
         else:
             self._tool_progress(active, item, finished=True)
 
@@ -597,6 +718,13 @@ class CodexAppServerProvider:
             if len(active.started_tools) >= _MAX_ITEMS:
                 raise DshAcpProtocolError("Codex app-server active tool capacity exceeded")
             active.started_tools.add(item_id)
+            self.m_activity.record_tool_started(
+                item_id, session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
+        else:
+            self.m_activity.record_tool_finished(
+                item_id, session_id=self.m_thread_id, turn_id=active.native_turn_id
+            )
         phase = "completed" if finished else "started"
         self._publish(
             active,
@@ -645,7 +773,9 @@ class CodexAppServerProvider:
             ):
                 return False
             active.cancelling = True
+            active.cancel_deadline = time.monotonic() + _INTERRUPT_TIMEOUT
             turn_id = active.native_turn_id
+        self.m_activity.record_cancelling(session_id=self.m_thread_id, turn_id=turn_id)
         try:
             deadline = time.monotonic() + _INTERRUPT_TIMEOUT
             guarded = self._connection().request(
@@ -678,28 +808,32 @@ class CodexAppServerProvider:
     def _answer_native_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Decline only supported human interactions on the verified current turn."""
 
-        with self.m_condition:
-            active = self.m_active
-            turn = _uuid(params.get("turnId"))
-            if (
-                params.get("threadId") != self.m_thread_id
-                or turn is None
-                or active is None
-                or not active.authorized
-                or active.terminal
-                or turn != (active.native_turn_id or active.hinted_turn_id)
-            ):
-                raise NotImplementedError
-            if method in (
-                "item/commandExecution/requestApproval",
-                "item/fileChange/requestApproval",
-            ):
-                return {"decision": "decline"}
-            if method == "item/permissions/requestApproval":
-                return {"permissions": {}, "scope": "turn"}
-            if method == "item/tool/requestUserInput":
-                return {"answers": {}}
-        raise NotImplementedError
+        self.m_activity.record_permission_started(session_id=self.m_thread_id)
+        try:
+            with self.m_condition:
+                active = self.m_active
+                turn = _uuid(params.get("turnId"))
+                if (
+                    params.get("threadId") != self.m_thread_id
+                    or turn is None
+                    or active is None
+                    or not active.authorized
+                    or active.terminal
+                    or turn != (active.native_turn_id or active.hinted_turn_id)
+                ):
+                    raise NotImplementedError
+                if method in (
+                    "item/commandExecution/requestApproval",
+                    "item/fileChange/requestApproval",
+                ):
+                    return {"decision": "decline"}
+                if method == "item/permissions/requestApproval":
+                    return {"permissions": {}, "scope": "turn"}
+                if method == "item/tool/requestUserInput":
+                    return {"answers": {}}
+            raise NotImplementedError
+        finally:
+            self.m_activity.record_permission_finished(session_id=self.m_thread_id)
 
     def _begin_usage(self, active: _ActiveTurn) -> UsageService | None:
         """Preserve an accounting baseline before sending the prompt."""

@@ -82,11 +82,23 @@ while line := sys.stdin.readline():
         elif prompt == "tools":
             start = {"sessionUpdate": "tool_call", "toolCallId": "private-id", "title": "private title", "kind": "read"}
             tool_update(start, "another-session")
+            tool_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private thought"}})
             tool_update(start)
             tool_update(start)
             tool_update({"sessionUpdate": "tool_call_update", "toolCallId": "private-id", "status": "completed", "rawOutput": "private output"})
             update(prompt)
             result = {"stopReason": "end_turn"}
+        elif prompt == "silent_tool":
+            import time as _time
+            tool_update({"sessionUpdate": "tool_call", "toolCallId": "slow-1", "status": "in_progress", "kind": "execute"})
+            _time.sleep(0.22)
+            tool_update({"sessionUpdate": "tool_call_update", "toolCallId": "slow-1", "status": "completed"})
+            update("done")
+            result = {"stopReason": "end_turn"}
+        elif prompt == "ignore_cancel":
+            cancel = json.loads(sys.stdin.readline())
+            assert cancel["method"] == "session/cancel"
+            continue
         else:
             options = [
                 {"kind": "allow_always", "optionId": "approve"},
@@ -447,3 +459,79 @@ def test_acp_tool_updates_keep_only_attributable_progress(provider, tmp_path):
     assert first.payload == {"tool_call_id": "1", "tool_kind": "read", "status": "pending"}
     assert last.payload == {"tool_call_id": "1", "tool_kind": "read", "status": "completed"}
     assert all("private" not in event.message for event in result.events)
+
+
+def test_acp_streams_live_activity_redacted_tools_and_cancel_first_timeouts(
+    provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publish live mid-turn activity, pause inactivity during tools, and cancel before uncertainty."""
+
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+    from houmao.agents.realm_controller.models import SessionEvent
+
+    backend, _daemon = provider
+    observed: list[ServiceTurnActivityV1] = []
+    published: list[SessionEvent] = []
+    op_tools = ServiceOperationContext(
+        request_id="req-tools",
+        turn_dir=tmp_path,
+        authorize_native_write=lambda: None,
+        record_handoff=lambda _: None,
+        publish_event=published.append,
+        report_activity=observed.append,
+    )
+    res_tools = backend.prompt("tools", execution_model=None, operation=op_tools)
+    assert res_tools.outcome == "completed"
+    phases = [snap.phase for snap in observed]
+    assert "thinking" in phases
+    assert "tool_running" in phases
+    assert "responding" in phases
+    assert max(snap.thought_chunks_seen for snap in observed) >= 1
+    assert [e.kind for e in published] == ["tool_call", "tool_result"]
+    assert all("private" not in e.message for e in published)
+
+    # Silent active tool execution pauses inactivity timeout.
+    op_tool_wait = ServiceOperationContext(
+        request_id="req-silent-tool",
+        turn_dir=tmp_path,
+        authorize_native_write=lambda: None,
+        record_handoff=lambda _: None,
+        publish_event=lambda _: None,
+        inactivity_timeout_seconds=0.1,
+    )
+    assert (
+        backend.prompt("silent_tool", execution_model=None, operation=op_tool_wait).outcome
+        == "completed"
+    )
+
+    # Configured wall-clock timeout sends session/cancel and settles as interrupted.
+    op_timeout = ServiceOperationContext(
+        request_id="req-timeout",
+        turn_dir=tmp_path,
+        authorize_native_write=lambda: None,
+        record_handoff=lambda _: None,
+        publish_event=lambda _: None,
+        turn_timeout_seconds=0.1,
+    )
+    res_timeout = backend.prompt("cancel me", execution_model=None, operation=op_timeout)
+    assert res_timeout.outcome == "interrupted"
+    assert any(
+        e.payload and e.payload.get("timeout_reason") == "turn_timeout" for e in res_timeout.events
+    )
+    assert backend.connection_ready is True
+
+    # Ignored cancel degrades to uncertain after _CANCEL_TIMEOUT.
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.backends.hermes_acp_service._CANCEL_TIMEOUT", 0.12
+    )
+    op_stuck = ServiceOperationContext(
+        request_id="req-stuck",
+        turn_dir=tmp_path,
+        authorize_native_write=lambda: None,
+        record_handoff=lambda _: None,
+        publish_event=lambda _: None,
+        turn_timeout_seconds=0.08,
+    )
+    res_stuck = backend.prompt("ignore_cancel", execution_model=None, operation=op_stuck)
+    assert res_stuck.outcome == "uncertain"
+    assert backend.connection_ready is False

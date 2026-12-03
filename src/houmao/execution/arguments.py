@@ -13,6 +13,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayPromptAdmissionPolicy,
     GatewayTuiTrackingTimingOverridesV1,
 )
+from houmao.agents.realm_controller.managed_control import validate_optional_service_timeout
 from houmao.agents.realm_controller.models import RelaunchChatSessionSelection
 from houmao.execution.models import ExecutionOperation, ExecutionRequestV1
 from houmao.execution.tmux_selection import TmuxServerSelector
@@ -58,13 +59,22 @@ class InterruptArguments(NoArguments):
 
 
 class PromptArguments(InterruptArguments):
-    """Provider prompt and optional model overrides."""
+    """Provider prompt and optional model or service timeout overrides."""
 
     prompt: str = Field(min_length=1)
     admission_policy: GatewayPromptAdmissionPolicy | None = None
     chat_session: GatewayChatSessionSelectorV1 | None = None
     model: str | None = None
     reasoning_level: int | None = Field(default=None, ge=0)
+    turn_timeout_seconds: float | None = None
+    inactivity_timeout_seconds: float | None = None
+
+    @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
+    @classmethod
+    def _validate_service_timeouts(cls, value: object) -> float | None:
+        """Validate optional positive finite service turn budgets."""
+
+        return validate_optional_service_timeout(value, field_name="service timeout")
 
 
 class RefreshArguments(NoArguments):

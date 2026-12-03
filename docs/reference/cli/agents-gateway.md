@@ -65,7 +65,7 @@ The command prints `url`, `mode`, and `expires_at_utc`. Keep the URL private as 
 
 ### Control Prompt and Interrupt
 
-Use `agents single --agent-id ID control prompt --text TEXT` for verbatim input and `control interrupt` to interrupt execution. Immediate dispatch is the default. Choose `--dispatch queued` for supported durable queue admissions. A bare target supports same-host immediate control. A queued receipt identifies the accepted operation. Use the saved turn ID for headless status, events, stdout and stderr.
+Use `agents single --agent-id ID control prompt --text TEXT` for verbatim input and `control interrupt` to interrupt execution. Immediate dispatch is the default. Choose `--dispatch queued` for supported durable queue admissions. A bare target supports same-host immediate control. Service-mode targets default to unbounded turn budgets while the owner and native pipe stay healthy; pass `--turn-timeout-seconds <seconds>` or `--inactivity-timeout-seconds <seconds>` when a hard wall-clock or idle-model cap is desired (inactivity pauses during active tools, and expiration sends native cancellation before uncertainty). Non-service targets reject those flags with HTTP 422. Live service progress appears on `agents single --agent-id ID state` and `gateway status` through `activity_phase`, `last_activity_at_utc`, `activity_sequence`, and `active_tool_count`. A queued receipt identifies the accepted operation. Use the saved turn ID for headless status, events, stdout and stderr.
 
 ### `send-keys`
 

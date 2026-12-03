@@ -134,7 +134,27 @@ while (frame := receive()) is not None:
             assert reverse("fs/read_text_file", {"sessionId": session}, "unsupported")["error"]["code"] == -32601
         if text == "hold":
             assert receive() == {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}
-        reason = "cancelled" if text == "hold" else "failed" if text == "fail" else "completed"
+        if text == "stream_activity":
+            send({"method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking step"}}}})
+            send({"method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc-1", "status": "in_progress"}}})
+            send({"method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}}})
+            updates("STREAMED ACP MESSAGE")
+        if text == "silent_tool":
+            import time as _time
+            send({"method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc-slow", "status": "in_progress"}}})
+            _time.sleep(0.25)
+            send({"method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "tc-slow", "status": "completed"}}})
+        if text == "idle_stall":
+            assert receive() == {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}
+        if text == "ignore_cancel":
+            assert receive() == {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}
+            continue
+        reason = "cancelled" if text in ("hold", "idle_stall") else "failed" if text == "fail" else "completed"
         record({"type": "context.append_loop_event", "event": {"type": "content.part",
             "turnId": str(ordinal), "part": {"type": "text", "text": f"journal {ordinal}"}}})
         record({"type": "turn.ended", "turnId": ordinal, "reason": reason})
@@ -561,3 +581,150 @@ def test_advertised_model_must_match_explicit_launch_selection(
     with pytest.raises(BackendExecutionError, match="configured native model"):
         create_kimi_service_provider(config)
     assert not (config.root / "kimi-acp-binding.json").exists()
+
+
+def test_kimi_streams_live_thinking_and_tool_activity_while_journal_stays_authoritative(
+    peer_config: ServiceOwnerConfig,
+) -> None:
+    """Project live ACP thought/tool/message chunks while keeping journal output authoritative."""
+
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+
+    provider = create_kimi_service_provider(peer_config)
+    observed: list[ServiceTurnActivityV1] = []
+    try:
+        directory = peer_config.root / "req-stream"
+        directory.mkdir()
+        op = ServiceOperationContext(
+            request_id="req-stream",
+            turn_dir=directory,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            report_activity=observed.append,
+        )
+        result = provider.prompt("stream_activity", execution_model=None, operation=op)
+        assert result.outcome == "completed"
+        assistant_texts = [event.message for event in result.events if event.kind == "assistant"]
+        assert assistant_texts == ["journal 0"]
+        phases = [item.phase for item in observed]
+        assert "starting" in phases
+        assert "thinking" in phases
+        assert "tool_running" in phases
+        assert "responding" in phases
+        assert max(item.thought_chunks_seen for item in observed) >= 1
+        assert max(item.active_tool_count for item in observed) == 1
+        assert observed[-1].active_tool_count == 0
+    finally:
+        provider.close()
+
+
+def test_kimi_configured_timeout_cancels_cleanly_and_keeps_service_open(
+    peer_config: ServiceOwnerConfig,
+) -> None:
+    """Cancel on configured turn timeout, settle as interrupted, and keep session reusable."""
+
+    provider = create_kimi_service_provider(peer_config)
+    try:
+        dir1 = peer_config.root / "req-timeout"
+        dir1.mkdir()
+        op1 = ServiceOperationContext(
+            request_id="req-timeout",
+            turn_dir=dir1,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            turn_timeout_seconds=0.12,
+        )
+        first = provider.prompt("hold", execution_model=None, operation=op1)
+        assert first.outcome == "interrupted"
+        timeout_events = [
+            e
+            for e in first.events
+            if e.payload and e.payload.get("timeout_reason") == "turn_timeout"
+        ]
+        assert len(timeout_events) == 1
+        assert provider.connection_ready is True
+
+        # Follow-up prompt still succeeds on the same live Kimi process without relaunch.
+        dir2 = peer_config.root / "req-next"
+        dir2.mkdir()
+        op2 = ServiceOperationContext(
+            request_id="req-next",
+            turn_dir=dir2,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+        )
+        second = provider.prompt("hello", execution_model=None, operation=op2)
+        assert second.outcome == "completed"
+    finally:
+        provider.close()
+
+
+def test_kimi_inactivity_timeout_pauses_for_active_tools_and_cancels_when_idle(
+    peer_config: ServiceOwnerConfig,
+) -> None:
+    """Pause inactivity timer while a tool runs and cancel cleanly when idle with no tool."""
+
+    provider = create_kimi_service_provider(peer_config)
+    try:
+        dir1 = peer_config.root / "req-silent-tool"
+        dir1.mkdir()
+        op1 = ServiceOperationContext(
+            request_id="req-silent-tool",
+            turn_dir=dir1,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            inactivity_timeout_seconds=0.12,
+        )
+        tool_result = provider.prompt("silent_tool", execution_model=None, operation=op1)
+        assert tool_result.outcome == "completed"
+
+        dir2 = peer_config.root / "req-idle-stall"
+        dir2.mkdir()
+        op2 = ServiceOperationContext(
+            request_id="req-idle-stall",
+            turn_dir=dir2,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            inactivity_timeout_seconds=0.12,
+        )
+        idle_result = provider.prompt("idle_stall", execution_model=None, operation=op2)
+        assert idle_result.outcome == "interrupted"
+        assert any(
+            e.payload and e.payload.get("timeout_reason") == "inactivity_timeout"
+            for e in idle_result.events
+        )
+        assert provider.connection_ready is True
+    finally:
+        provider.close()
+
+
+def test_kimi_timeout_degrades_to_uncertain_when_peer_ignores_cancel(
+    peer_config: ServiceOwnerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Degrade to uncertain only when native cancellation fails to settle in time."""
+
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.backends.kimi_acp_service._CANCEL_TIMEOUT", 0.15
+    )
+    provider = create_kimi_service_provider(peer_config)
+    try:
+        directory = peer_config.root / "req-ignore-cancel"
+        directory.mkdir()
+        op = ServiceOperationContext(
+            request_id="req-ignore-cancel",
+            turn_dir=directory,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            turn_timeout_seconds=0.1,
+        )
+        result = provider.prompt("ignore_cancel", execution_model=None, operation=op)
+        assert result.outcome == "uncertain"
+        assert provider.connection_ready is False
+    finally:
+        provider.close()

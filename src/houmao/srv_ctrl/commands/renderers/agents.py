@@ -96,6 +96,14 @@ def _agent_state_fields(
         )
         if control.get("approval_pending") is True:
             fields.append(("interaction", "Awaiting native approval"))
+        if control.get("activity_phase") is not None:
+            fields.append(("activity_phase", _pv(control.get("activity_phase"))))
+            if control.get("last_activity_at_utc") is not None:
+                fields.append(("last_activity_at_utc", _pv(control.get("last_activity_at_utc"))))
+            if control.get("activity_sequence") is not None:
+                fields.append(("activity_sequence", _pv(control.get("activity_sequence"))))
+            if control.get("active_tool_count") is not None:
+                fields.append(("active_tool_count", _pv(control.get("active_tool_count"))))
     turn = data.get("turn")
     if isinstance(turn, dict):
         fields.append(("turn_phase", _pv(turn.get("phase"))))

@@ -2161,6 +2161,7 @@ class _ManagedServiceGatewayAdapter:
             handoff_at_utc=snapshot.handoff_at_utc,
             completed_at_utc=snapshot.completed_at_utc,
             events=snapshot.events,
+            activity=snapshot.activity,
         )
 
     def submit_prompt(
@@ -2183,6 +2184,8 @@ class _ManagedServiceGatewayAdapter:
         execution_model: ModelConfig | None,
         allowed: Callable[[], bool],
         expected_session_id: str | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> GatewayServiceRequestSnapshotV1 | None:
         """Dispatch one reserved prompt and read its durable owner evidence."""
 
@@ -2200,6 +2203,8 @@ class _ManagedServiceGatewayAdapter:
                 control=control,
                 execution_model=execution_model,
                 expected_session_id=expected_session_id,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
             )
         except (RuntimeError, OSError, ValueError) as exc:
             snapshot = self.read_request(claim.request_id)
@@ -2216,6 +2221,8 @@ class _ManagedServiceGatewayAdapter:
         control: HeadlessDispatchControl,
         execution_model: ModelConfig | None = None,
         expected_session_id: str | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> None:
         """Use the live service transport while leaving settlement to the owner."""
 
@@ -2233,6 +2240,8 @@ class _ManagedServiceGatewayAdapter:
                     else None,
                     execution_model=execution_model,
                     turn_artifact_dir_name=request_id,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                    inactivity_timeout_seconds=inactivity_timeout_seconds,
                 )
         finally:
             backend.configure_request_dispatch(None)
@@ -4650,6 +4659,17 @@ class GatewayServiceRuntime:
                 )
                 if execution_rejection is not None:
                     raise HTTPException(status_code=422, detail=execution_rejection)
+                if (
+                    submit_payload.turn_timeout_seconds is not None
+                    or submit_payload.inactivity_timeout_seconds is not None
+                ) and dispatch_mode != "service":
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Service turn timeout overrides are supported only for "
+                            "service-mode agents."
+                        ),
+                    )
                 if dispatch_mode == "native_tui":
                     self._validate_prompt_control_locked(
                         status=status,
@@ -4917,6 +4937,17 @@ class GatewayServiceRuntime:
                     raise HTTPException(
                         status_code=422,
                         detail="Per-request execution settings are unavailable for Web prompt control",
+                    )
+                if (
+                    submit.turn_timeout_seconds is not None
+                    or submit.inactivity_timeout_seconds is not None
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Service turn timeout overrides are supported only for "
+                            "service-mode agents."
+                        ),
                     )
                 if selector is not None and (
                     selector.mode not in {"current", "exact"}
@@ -6081,6 +6112,18 @@ class GatewayServiceRuntime:
                     error_code="invalid_execution",
                     detail=execution_rejection,
                 )
+            if (
+                request_payload.turn_timeout_seconds is not None
+                or request_payload.inactivity_timeout_seconds is not None
+            ) and dispatch_mode != "service":
+                self._raise_prompt_control_http_error(
+                    status_code=422,
+                    admission_policy=admission_policy,
+                    error_code="unsupported_control",
+                    detail=(
+                        "Service turn timeout overrides are supported only for service-mode agents."
+                    ),
+                )
             if admission_policy == "ready_only":
                 self._require_prompt_ready_locked(
                     status=status,
@@ -6154,6 +6197,8 @@ class GatewayServiceRuntime:
                     consume_next_prompt_override=consume_headless_override,
                     claim=claim,
                     authority=authority,
+                    turn_timeout_seconds=request_payload.turn_timeout_seconds,
+                    inactivity_timeout_seconds=request_payload.inactivity_timeout_seconds,
                 )
             tracking = self.m_tui_tracking
             use_tui_reset_workflow = (
@@ -6271,6 +6316,19 @@ class GatewayServiceRuntime:
                         error_code="unsupported_control",
                         detail="Hermes uses its launch-selected model for every turn.",
                     )
+                if (
+                    request.turn_timeout_seconds is not None
+                    or request.inactivity_timeout_seconds is not None
+                ):
+                    self._raise_prompt_control_http_error(
+                        status_code=422,
+                        admission_policy=policy,
+                        error_code="unsupported_control",
+                        detail=(
+                            "Service turn timeout overrides are supported only for "
+                            "service-mode agents."
+                        ),
+                    )
                 self._require_prompt_ready_locked(
                     status=status, dispatch_mode="native_tui", admission_policy=policy
                 )
@@ -6327,6 +6385,8 @@ class GatewayServiceRuntime:
         session_selection: HeadlessTurnSessionSelection | None,
         execution_model: ModelConfig | None,
         authority: GatewayGrant | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> Literal["interrupted"] | None:
         """Use the native control guard when one real managed owner reserved input."""
 
@@ -6352,6 +6412,8 @@ class GatewayServiceRuntime:
                 execution_model=execution_model,
                 allowed=lambda: self._native_access_is_current(authority),
                 expected_session_id=session_selection.session_id if session_selection else None,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
             )
             if snapshot is None or snapshot.state not in {"completed", "interrupted", "failed"}:
                 raise GatewayError("The service owner could not verify its request outcome")
@@ -7430,6 +7492,8 @@ class GatewayServiceRuntime:
         consume_next_prompt_override: bool,
         claim: OwnerPromptClaim | None = None,
         authority: GatewayGrant | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> GatewayPromptControlResultV1:
         """Start one native headless prompt in the background and return immediately."""
 
@@ -7443,6 +7507,8 @@ class GatewayServiceRuntime:
                 "execution_model": execution_model,
                 "claim": claim,
                 "authority": authority,
+                "turn_timeout_seconds": turn_timeout_seconds,
+                "inactivity_timeout_seconds": inactivity_timeout_seconds,
             },
             name=f"gateway-direct-prompt-{turn_id}",
             daemon=True,
@@ -7493,6 +7559,8 @@ class GatewayServiceRuntime:
         execution_model: ModelConfig | None,
         claim: OwnerPromptClaim | None = None,
         authority: GatewayGrant | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> None:
         """Execute one native headless direct prompt in a background thread."""
 
@@ -7504,6 +7572,8 @@ class GatewayServiceRuntime:
                 session_selection=session_selection,
                 execution_model=execution_model,
                 authority=authority,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
             )
         except GatewayAccessError as exc:
             if claim is not None:
@@ -10224,6 +10294,8 @@ class GatewayServiceRuntime:
                             expected_session_id=session_selection.session_id
                             if session_selection
                             else None,
+                            turn_timeout_seconds=payload.turn_timeout_seconds,
+                            inactivity_timeout_seconds=payload.inactivity_timeout_seconds,
                         )
                         self._finish_service_queue_request(request_id, snapshot)
                         return
@@ -11987,6 +12059,8 @@ def create_app(*, runtime: GatewayServiceRuntime) -> FastAPI:
                         prompt=request_payload.prompt,
                         chat_session=request_payload.chat_session,
                         execution=request_payload.execution,
+                        turn_timeout_seconds=request_payload.turn_timeout_seconds,
+                        inactivity_timeout_seconds=request_payload.inactivity_timeout_seconds,
                     ),
                 ),
                 request,

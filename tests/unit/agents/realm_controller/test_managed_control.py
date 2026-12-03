@@ -144,3 +144,133 @@ def test_headless_evidence_orders_owner_request_ids_by_actual_turn(tmp_path: Pat
     assert observation.can_accept_prompt_now is False
     assert observation.last_request_id == "b-latest"
     assert observation.last_outcome == "uncertain"
+
+
+def test_service_activity_and_timeout_models_deserialize_backward_compatibly(
+    tmp_path: Path,
+) -> None:
+    """Deserialize pre-existing observation, snapshot, and service config payloads safely."""
+
+    from houmao.agents.realm_controller.backends.service_activity import ServiceTurnActivityV1
+    from houmao.agents.realm_controller.backends.service_runtime import (
+        ServiceOwnerConfig,
+        ServiceRequest,
+        ServiceRequestSnapshot,
+    )
+    from houmao.agents.realm_controller.gateway_models import GatewayServiceRequestSnapshotV1
+
+    legacy_obs = ManagedControlObservationV1.model_validate(
+        {
+            "source": "service_native",
+            "freshness": "current",
+            "owner_available": True,
+            "connection_ready": True,
+            "can_accept_prompt_now": True,
+        }
+    )
+    assert legacy_obs.activity_phase is None
+    assert legacy_obs.last_activity_at_utc is None
+    assert legacy_obs.activity_sequence is None
+    assert legacy_obs.active_tool_count is None
+
+    active_obs = ManagedControlObservationV1.model_validate(
+        {
+            "source": "service_native",
+            "freshness": "current",
+            "owner_available": True,
+            "connection_ready": True,
+            "can_accept_prompt_now": False,
+            "active_request_id": "req-1",
+            "activity_phase": "thinking",
+            "last_activity_at_utc": "2026-12-03T00:00:01.000000+00:00",
+            "activity_sequence": 4,
+            "active_tool_count": 0,
+        }
+    )
+    assert active_obs.activity_phase == "thinking"
+    assert active_obs.activity_sequence == 4
+
+    with pytest.raises(ValidationError):
+        ManagedControlObservationV1.model_validate(
+            {
+                "source": "service_native",
+                "freshness": "current",
+                "activity_sequence": 0,
+            }
+        )
+
+    activity = ServiceTurnActivityV1(
+        phase="tool_running",
+        last_activity_at_utc="2026-12-03T00:00:05.000000+00:00",
+        activity_sequence=7,
+        active_tool_count=2,
+        thought_chunks_seen=12,
+        message_chunks_seen=1,
+    )
+    legacy_snapshot = ServiceRequestSnapshot.model_validate(
+        {
+            "request_id": "req-1",
+            "generation_id": "gen-1",
+            "service_incarnation": "inc-1",
+            "native_session_id": "sess-1",
+            "state": "handed_off",
+            "accepted_at_utc": "2026-12-03T00:00:00+00:00",
+        }
+    )
+    assert legacy_snapshot.activity is None
+
+    gw_snapshot = GatewayServiceRequestSnapshotV1.model_validate(
+        {
+            "request_id": "req-1",
+            "generation_id": "gen-1",
+            "service_incarnation": "inc-1",
+            "native_session_id": "sess-1",
+            "state": "handed_off",
+            "activity": activity.model_dump(mode="json"),
+        }
+    )
+    assert gw_snapshot.activity == activity
+
+    owner_cfg = ServiceOwnerConfig.model_validate(
+        {
+            "backend": "kimi_acp",
+            "executable": "/bin/true",
+            "arguments": [],
+            "working_directory": str(tmp_path),
+            "home_path": str(tmp_path),
+            "environment": {},
+            "metadata": {},
+            "root": str(tmp_path),
+            "manifest_path": str(tmp_path / "manifest.json"),
+            "agent_id": "agent-1",
+            "runtime_session_id": "rt-1",
+            "generation_id": "gen-1",
+            "service_incarnation": "inc-1",
+        }
+    )
+    assert owner_cfg.turn_timeout_seconds is None
+    assert owner_cfg.inactivity_timeout_seconds is None
+
+    req = ServiceRequest.model_validate(
+        {
+            "operation": "prompt",
+            "generation_id": "gen-1",
+            "service_incarnation": "inc-1",
+            "request_id": "req-1",
+            "prompt": "hello",
+            "turn_timeout_seconds": 600,
+            "inactivity_timeout_seconds": 90.5,
+        }
+    )
+    assert req.turn_timeout_seconds == 600.0
+    assert req.inactivity_timeout_seconds == 90.5
+
+    with pytest.raises(ValidationError):
+        ServiceRequest.model_validate(
+            {
+                "operation": "prompt",
+                "generation_id": "gen-1",
+                "service_incarnation": "inc-1",
+                "turn_timeout_seconds": True,
+            }
+        )

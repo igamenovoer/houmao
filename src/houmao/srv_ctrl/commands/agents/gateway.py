@@ -278,6 +278,21 @@ def terminal_entry_gateway_command(interact: bool, signer: Path | None) -> None:
     default=None,
     help="Request-scoped headless tool/model-specific reasoning preset index override (>=0).",
 )
+@click.option(
+    "--turn-timeout-seconds",
+    type=float,
+    default=None,
+    help="Optional wall-clock timeout in seconds for a service-mode turn (default: unbounded).",
+)
+@click.option(
+    "--inactivity-timeout-seconds",
+    type=float,
+    default=None,
+    help=(
+        "Optional idle-model timeout in seconds for a service-mode turn "
+        "(pauses during active tools; default: unbounded)."
+    ),
+)
 @_current_session_option
 @_target_tmux_session_option
 @_gateway_pair_port_option(
@@ -288,6 +303,8 @@ def prompt_gateway_command(
     admission_policy: str,
     model: str | None,
     reasoning_level: int | None,
+    turn_timeout_seconds: float | None,
+    inactivity_timeout_seconds: float | None,
     current_session: bool,
     target_tmux_session: str | None,
     pair_port: int | None,
@@ -297,6 +314,17 @@ def prompt_gateway_command(
 ) -> None:
     """Submit the explicit gateway-mediated prompt path for one managed agent."""
 
+    from houmao.agents.realm_controller.managed_control import validate_optional_service_timeout
+
+    try:
+        validated_turn_timeout = validate_optional_service_timeout(
+            turn_timeout_seconds, field_name="--turn-timeout-seconds"
+        )
+        validated_inactivity_timeout = validate_optional_service_timeout(
+            inactivity_timeout_seconds, field_name="--inactivity-timeout-seconds"
+        )
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
     target = _resolve_gateway_command_target(
         agent_id=agent_id,
         agent_name=agent_name,
@@ -313,6 +341,8 @@ def prompt_gateway_command(
                 admission_policy=_PROMPT_ADMISSION_POLICY_BY_CLI_VALUE[admission_policy],
                 model=model,
                 reasoning_level=reasoning_level,
+                turn_timeout_seconds=validated_turn_timeout,
+                inactivity_timeout_seconds=validated_inactivity_timeout,
             )
         )
     except GatewayPromptControlCliError as exc:

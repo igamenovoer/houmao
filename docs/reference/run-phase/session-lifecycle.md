@@ -380,6 +380,21 @@ Every tmux operation uses the captured socket and exact agent handles. Delegated
 
 See [agent execution contexts](execution-contexts.md) for trusted profile configuration, independent same-user credential bindings, transport limits, and failed-publication reconciliation.
 
+## Service Mode Timing Contracts and Live Activity
+
+Persistent service backends (`kimi_acp`, `dsh_acp`, `hermes_service`, and `codex_app_server`) separate always-finite control-plane bounds from configurable turn execution budgets:
+
+| Timing Contract | Scope | Default | Behavior on Expiration |
+| --- | --- | --- | --- |
+| Startup and handshake | Process spawn, ACP initialization, and session binding | Finite (`8s` RPC / `45s` startup) | Fails launch cleanly and rolls back startup resources |
+| Pre-handoff admission fence | Dispatch authorization before native write crosses the wire | Finite (`300s`) | Refuses dispatch before mutating native state |
+| Owner-channel liveness | Caller UNIX socket read watchdog paired with `15s` owner heartbeats | Finite (`60s` per-frame socket read watchdog) | Detects a hung or dead owner process within ~60 seconds while resetting on every `handoff`, `progress`, or `heartbeat` frame |
+| Turn execution budgets | Wall-clock `turn_timeout_seconds` and idle-model `inactivity_timeout_seconds` | Unbounded (`null` / omitted) | Sends attributable native cancellation first (`20s` cancel window) and settles as `interrupted` with a structured timeout diagnostic; degrades to `uncertain` only if cancellation fails to settle or the native pipe breaks |
+
+Both `turn_timeout_seconds` and `inactivity_timeout_seconds` can be set as service launch defaults or per-prompt overrides (rejecting `0`, negative, boolean, or non-finite values before dispatch). Active tool executions and pending native permission waits pause `inactivity_timeout_seconds` accounting and reset the idle anchor upon completion so silent long-running commands are not mistaken for stalled models.
+
+While a service turn is active, the owner maintains a bounded, secret-free `ServiceTurnActivityV1` summary on `service-request.json` and projects `activity_phase` (`starting`, `thinking`, `responding`, `tool_running`, `awaiting_permission`, or `cancelling`), `last_activity_at_utc`, monotonic `activity_sequence`, and `active_tool_count` onto `ManagedControlObservationV1`. High-frequency token chunks coalesce in memory and flush at most once per second while phase, tool, and permission transitions flush immediately.
+
 ## See Also
 
 - [Launch Plan](launch-plan.md) — how launch plans are composed from brain manifests and roles

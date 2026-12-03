@@ -513,3 +513,183 @@ def test_service_rejects_invalid_forwarded_props_before_request_creation() -> No
 
     assert exc_info.value.status_code == 422
     assert runtime.created_requests == []
+
+
+@pytest.mark.anyio
+async def test_service_stream_emits_incremental_activity_past_300s_and_isolates_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default unbounded AG-UI observation streams live activity past 300s without duplicating text."""
+
+    import json
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+
+    clock = [1000.0]
+    monkeypatch.setattr("houmao.ag_ui.service.monotonic", lambda: clock[0])
+
+    thinking_activity = ServiceTurnActivityV1(
+        phase="thinking",
+        last_activity_at_utc="2026-12-03T00:00:01.000000+00:00",
+        activity_sequence=1,
+        active_tool_count=0,
+        thought_chunks_seen=5,
+        message_chunks_seen=0,
+    )
+    tool_activity = ServiceTurnActivityV1(
+        phase="tool_running",
+        last_activity_at_utc="2026-12-03T00:06:00.000000+00:00",
+        activity_sequence=2,
+        active_tool_count=1,
+        thought_chunks_seen=5,
+        message_chunks_seen=0,
+    )
+    tool_event = SessionEvent(
+        kind="tool_call",
+        message="Hermes tool execute in progress",
+        turn_index=1,
+        payload={"native_session_id": "native-session", "native_turn_id": "turn-1"},
+    )
+    reasoning_event = SessionEvent(
+        kind="reasoning",
+        message="SECRET_CHAIN_OF_THOUGHT",
+        turn_index=1,
+        payload={"native_session_id": "native-session", "native_turn_id": "turn-1"},
+    )
+    assistant_event = SessionEvent(
+        kind="assistant",
+        message="FINAL_SERVICE_ANSWER",
+        turn_index=1,
+        payload={"native_session_id": "native-session", "native_turn_id": "turn-1"},
+    )
+
+    base_snapshot = GatewayServiceRequestSnapshotV1(
+        request_id="request-1",
+        generation_id="generation",
+        service_incarnation="native-owner",
+        native_session_id="native-session",
+        native_turn_id="turn-1",
+        state="handed_off",
+        events=[],
+        activity=thinking_activity,
+    )
+    runtime = _Runtime(
+        target_family="service",
+        status_payload=_status(mode="service", backend="kimi_acp", service=_ready_service()),
+        observed_request=AgUiObservedRequestState(
+            request_id="request-1",
+            request_kind="submit_prompt",
+            state="running",
+            accepted_at_utc="2026-12-03T00:00:00Z",
+            service_request=base_snapshot,
+        ),
+    )
+    service = AgUiRunService(runtime=runtime, poll_interval_seconds=0.001)  # type: ignore[arg-type]
+    assert service.m_observation_timeout_seconds is None
+    admitted = service.admit_run(_run_input())
+    stream = service.stream_run_events(admitted_run=admitted, request=_ConnectedRequest())
+
+    # Step 1: RUN_STARTED + initial thinking ACTIVITY_SNAPSHOT
+    first_events = [await anext(stream), await anext(stream)]
+    assert [e.type.value for e in first_events] == ["RUN_STARTED", "ACTIVITY_SNAPSHOT"]
+    assert json.loads(first_events[1].content)["activity"]["phase"] == "thinking"  # type: ignore[attr-defined]
+
+    # Step 2: Advance synthetic clock +600s (>300s) and advance activity_sequence + progress events
+    clock[0] += 600.0
+    assert runtime.observed_request is not None
+    runtime.observed_request = replace(
+        runtime.observed_request,
+        service_request=base_snapshot.model_copy(
+            update={"activity": tool_activity, "events": [tool_event, reasoning_event]}
+        ),
+    )
+    mid_events = [await anext(stream), await anext(stream), await anext(stream)]
+    assert [e.type.value for e in mid_events] == [
+        "ACTIVITY_SNAPSHOT",
+        "ACTIVITY_SNAPSHOT",
+        "CUSTOM",
+    ]
+    assert json.loads(mid_events[0].content)["activity"]["phase"] == "tool_running"  # type: ignore[attr-defined]
+    assert mid_events[1].activity_type == "houmao.service.progress"  # type: ignore[attr-defined]
+    assert mid_events[2].name == "houmao.reasoning_redacted"  # type: ignore[attr-defined]
+    assert "SECRET_CHAIN_OF_THOUGHT" not in mid_events[2].model_dump_json()
+
+    # Step 3: Settle completed and confirm final assistant text appears exactly once
+    runtime.observed_request = replace(
+        runtime.observed_request,
+        state="completed",
+        result={
+            "operation_id": "request-1",
+            "outcome": "completed",
+            "source": "service_native",
+            "native_session_id": "native-session",
+            "service_incarnation": "native-owner",
+            "native_turn_ids": ["turn-1"],
+        },
+        service_request=base_snapshot.model_copy(
+            update={
+                "state": "completed",
+                "activity": tool_activity,
+                "events": [tool_event, reasoning_event, assistant_event],
+            }
+        ),
+    )
+    tail = [event async for event in stream]
+    assert tail[-1].type.value == "RUN_FINISHED"
+    text_deltas = [
+        event.delta
+        for event in tail
+        if event.type.value == "TEXT_MESSAGE_CONTENT"  # type: ignore[attr-defined]
+    ]
+    assert text_deltas == ["FINAL_SERVICE_ANSWER"]
+
+
+@pytest.mark.anyio
+async def test_service_stream_honors_explicit_timeout_and_client_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Honor explicit finite observation timeout while leaving disconnected turns untouched."""
+
+    clock = [100.0]
+    monkeypatch.setattr("houmao.ag_ui.service.monotonic", lambda: clock[0])
+
+    running_state = AgUiObservedRequestState(
+        request_id="request-1",
+        request_kind="submit_prompt",
+        state="running",
+        accepted_at_utc="2026-12-03T00:00:00Z",
+        service_request=GatewayServiceRequestSnapshotV1(
+            request_id="request-1",
+            generation_id="generation",
+            service_incarnation="native-owner",
+            native_session_id="native-session",
+            state="handed_off",
+        ),
+    )
+    runtime = _Runtime(
+        target_family="service",
+        status_payload=_status(mode="service", backend="kimi_acp", service=_ready_service()),
+        observed_request=running_state,
+    )
+
+    # Explicit finite observation timeout fires RUN_ERROR when elapsed.
+    bounded = AgUiRunService(
+        runtime=runtime,
+        poll_interval_seconds=0.001,
+        observation_timeout_seconds=10.0,  # type: ignore[arg-type]
+    )
+    admitted = bounded.admit_run(_run_input())
+    stream = bounded.stream_run_events(admitted_run=admitted, request=_ConnectedRequest())
+    assert (await anext(stream)).type.value == "RUN_STARTED"
+    assert (await anext(stream)).type.value == "ACTIVITY_SNAPSHOT"
+    clock[0] += 15.0
+    rest = [event async for event in stream]
+    assert [event.type.value for event in rest] == ["RUN_ERROR"]
+
+    # Client disconnect ends stream cleanly without altering observed_request.
+    unbounded = AgUiRunService(runtime=runtime, poll_interval_seconds=0.001)  # type: ignore[arg-type]
+    conn = _ConnectedRequest()
+    stream2 = unbounded.stream_run_events(admitted_run=admitted, request=conn)
+    assert (await anext(stream2)).type.value == "RUN_STARTED"
+    conn.disconnected = True
+    assert [event async for event in stream2] == []
+    assert runtime.observed_request == running_state

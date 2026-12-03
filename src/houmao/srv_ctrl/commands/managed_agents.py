@@ -72,6 +72,7 @@ from houmao.agents.model_selection import ModelConfig, normalize_model_config
 from houmao.agents.realm_controller.agent_identity import normalize_agent_identity_name
 from houmao.agents.realm_controller.backends.kimi_web import KimiWebSession
 from houmao.agents.realm_controller.backends.service_runtime import ManagedServiceSession
+from houmao.agents.realm_controller.managed_control import validate_optional_service_timeout
 from houmao.agents.realm_controller.backends.hermes_tui import (
     HermesTuiSession,
     HermesAdmissionUncertain,
@@ -2685,22 +2686,35 @@ def prompt_managed_agent(
     dispatch: Literal["immediate", "queued"] = "immediate",
     admission_policy: GatewayPromptAdmissionPolicy | None = None,
     chat_session: GatewayChatSessionSelectorV1 | None = None,
+    turn_timeout_seconds: float | None = None,
+    inactivity_timeout_seconds: float | None = None,
 ) -> object:
     """Submit scoped verbatim control under the selected target's immutable mode."""
 
-    if target.mode == "executor":
-        return _executor_payload(
-            target,
-            "prompt",
-            {
-                "prompt": prompt,
-                "model": model,
-                "reasoning_level": reasoning_level,
-                "dispatch": dispatch,
-                "admission_policy": admission_policy,
-                "chat_session": chat_session.model_dump(mode="json") if chat_session else None,
-            },
+    try:
+        validated_turn_timeout = validate_optional_service_timeout(
+            turn_timeout_seconds, field_name="turn_timeout_seconds"
         )
+        validated_inactivity_timeout = validate_optional_service_timeout(
+            inactivity_timeout_seconds, field_name="inactivity_timeout_seconds"
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+
+    if target.mode == "executor":
+        executor_payload: dict[str, Any] = {
+            "prompt": prompt,
+            "model": model,
+            "reasoning_level": reasoning_level,
+            "dispatch": dispatch,
+            "admission_policy": admission_policy,
+            "chat_session": chat_session.model_dump(mode="json") if chat_session else None,
+        }
+        if validated_turn_timeout is not None:
+            executor_payload["turn_timeout_seconds"] = validated_turn_timeout
+        if validated_inactivity_timeout is not None:
+            executor_payload["inactivity_timeout_seconds"] = validated_inactivity_timeout
+        return _executor_payload(target, "prompt", executor_payload)
     if (
         _target_uses_pair_api(target)
         or _read_running_agent_manifest(
@@ -2716,6 +2730,8 @@ def prompt_managed_agent(
             dispatch=dispatch,
             admission_policy=admission_policy or "ready_only",
             chat_session=chat_session,
+            turn_timeout_seconds=validated_turn_timeout,
+            inactivity_timeout_seconds=validated_inactivity_timeout,
         )
     if dispatch != "immediate" or admission_policy is not None:
         raise click.ClickException(
@@ -2747,6 +2763,12 @@ def prompt_managed_agent(
     generation = controller.require_managed_control_owner().registry_generation_id
     request_id = uuid.uuid4().hex
     backend = controller.backend_session
+    if (
+        validated_turn_timeout is not None or validated_inactivity_timeout is not None
+    ) and not isinstance(backend, ManagedServiceSession):
+        raise click.ClickException(
+            "Service turn timeout overrides are supported only for service-mode agents."
+        )
     if isinstance(backend, HermesTuiSession):
         with controller.execution_scope():
             try:
@@ -2800,6 +2822,8 @@ def prompt_managed_agent(
             session_selection=selection,
             execution_model=execution,
             turn_artifact_dir_name=request_id if guarded is not None else None,
+            turn_timeout_seconds=validated_turn_timeout,
+            inactivity_timeout_seconds=validated_inactivity_timeout,
         )
     except BackendExecutionError:
         result = (
@@ -3613,8 +3637,20 @@ def gateway_prompt(
     reasoning_level: int | None = None,
     dispatch: Literal["immediate", "queued"] = "immediate",
     chat_session: GatewayChatSessionSelectorV1 | None = None,
+    turn_timeout_seconds: float | None = None,
+    inactivity_timeout_seconds: float | None = None,
 ) -> GatewayPromptControlResultV1 | GatewayAcceptedRequestV1:
     """Submit the requested dispatch policy under the selected gateway's authority."""
+
+    try:
+        validated_turn_timeout = validate_optional_service_timeout(
+            turn_timeout_seconds, field_name="turn_timeout_seconds"
+        )
+        validated_inactivity_timeout = validate_optional_service_timeout(
+            inactivity_timeout_seconds, field_name="inactivity_timeout_seconds"
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
 
     execution = _resolve_execution_model_override(model=model, reasoning_level=reasoning_level)
     _require_headless_execution_override_target(target=target, execution_model=execution)
@@ -3624,6 +3660,8 @@ def gateway_prompt(
         execution=_execution_override_payload(execution),
         dispatch=dispatch,
         chat_session=chat_session,
+        turn_timeout_seconds=validated_turn_timeout,
+        inactivity_timeout_seconds=validated_inactivity_timeout,
     )
     if _target_uses_pair_api(target):
         assert target.client is not None

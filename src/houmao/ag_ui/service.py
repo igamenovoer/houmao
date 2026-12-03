@@ -34,7 +34,10 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayWebControlStateV1,
     GatewayWebExecutionIdentityV1,
 )
-from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
+from houmao.agents.realm_controller.managed_control import (
+    ManagedControlObservationV1,
+    validate_optional_service_timeout,
+)
 from houmao.agents.realm_controller.backends.headless_output import (
     CanonicalHeadlessEvent,
     load_canonical_headless_events,
@@ -71,13 +74,15 @@ class AgUiRunService:
         *,
         runtime: AgUiRuntimeObservationProtocol,
         poll_interval_seconds: float = 0.2,
-        observation_timeout_seconds: float = 300.0,
+        observation_timeout_seconds: float | None = None,
     ) -> None:
         """Initialize the service with one gateway runtime."""
 
         self.m_runtime: AgUiRuntimeObservationProtocol = runtime
         self.m_poll_interval_seconds: float = poll_interval_seconds
-        self.m_observation_timeout_seconds: float = observation_timeout_seconds
+        self.m_observation_timeout_seconds: float | None = validate_optional_service_timeout(
+            observation_timeout_seconds, field_name="observation_timeout_seconds"
+        )
 
     def admit_run(
         self,
@@ -224,10 +229,16 @@ class AgUiRunService:
         emitted_tui_initial = False
         emitted_web_state: str | None = None
         emitted_service_state: str | None = None
+        emitted_service_activity_seq: int | None = None
+        emitted_service_event_count = 0
         emitted_native_tui_state: str | None = None
         native_tui_admission_id = admitted_run.accepted_request.native_prompt_id
         web_sequence = 0
-        deadline = monotonic() + self.m_observation_timeout_seconds
+        deadline = (
+            monotonic() + self.m_observation_timeout_seconds
+            if self.m_observation_timeout_seconds is not None
+            else None
+        )
         yield mapper.run_started_event(admitted_run.run_input)
         try:
             while True:
@@ -262,10 +273,30 @@ class AgUiRunService:
                                 code="houmao_native_outcome_uncertain",
                             )
                             return
-                        if service_request.state != emitted_service_state:
+                        current_activity_seq = (
+                            service_request.activity.activity_sequence
+                            if service_request.activity is not None
+                            else None
+                        )
+                        if (
+                            service_request.state != emitted_service_state
+                            or current_activity_seq != emitted_service_activity_seq
+                        ):
                             for event in mapper.map_service_request(service_request):
                                 yield event
                             emitted_service_state = service_request.state
+                            emitted_service_activity_seq = current_activity_seq
+                        if len(service_request.events) > emitted_service_event_count:
+                            for offset, session_event in enumerate(
+                                service_request.events[emitted_service_event_count:]
+                            ):
+                                for mapped in mapper.map_service_progress_event(
+                                    service_request,
+                                    session_event,
+                                    sequence_index=emitted_service_event_count + offset,
+                                ):
+                                    yield mapped
+                            emitted_service_event_count = len(service_request.events)
                 if (
                     admitted_run.target_transport_family == "native_tui"
                     and request_state is not None
@@ -395,7 +426,7 @@ class AgUiRunService:
                         )
                     return
 
-                if monotonic() >= deadline:
+                if deadline is not None and monotonic() >= deadline:
                     yield mapper.run_error_event(
                         message="The observation deadline expired before a verified request outcome.",
                         code="houmao_native_outcome_uncertain",

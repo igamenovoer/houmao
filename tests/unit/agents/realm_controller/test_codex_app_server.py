@@ -164,6 +164,27 @@ while (frame := receive()) is not None:
             reply(interrupt, {})
             time.sleep(0.05)
             status = "interrupted"
+        elif text == "stream_activity":
+            emit("item/reasoning/summaryTextDelta", turnId=turn, itemId="r1", delta="step")
+            tool = {"type": "commandExecution", "id": "cmd-1", "command": "PRIVATE CMD"}
+            emit("item/started", turnId=turn, item=tool)
+            emit("item/completed", turnId=turn, item=tool)
+            assistant = {"type": "agentMessage", "id": "assistant", "text": "streamed answer"}
+            emit("item/completed", turnId=turn, item=assistant)
+            items = [assistant]
+        elif text == "silent_tool":
+            tool = {"type": "commandExecution", "id": "cmd-slow", "command": "nvcc"}
+            emit("item/started", turnId=turn, item=tool)
+            time.sleep(0.22)
+            emit("item/completed", turnId=turn, item=tool)
+            assistant = {"type": "agentMessage", "id": "assistant", "text": "compiled"}
+            emit("item/completed", turnId=turn, item=assistant)
+            items = [assistant]
+        elif text == "ignore_cancel":
+            interrupt = receive()
+            assert interrupt["method"] == "turn/interrupt"
+            reply(interrupt, {})
+            continue
         elif text == "failed":
             status = "failed"
         else:
@@ -573,3 +594,105 @@ def test_app_server_supervisor_publishes_only_safe_startup_check(
 
     write_service_record(failure, {"check": "private peer detail"})
     assert str(_service_startup_failure(failure)).startswith("Native service startup failed.")
+
+
+def test_app_server_streams_live_activity_and_honors_cancel_first_timeouts(
+    peer_config: ServiceOwnerConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Project live reasoning/tool/message phases and interrupt cleanly on configured timeouts."""
+
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+
+    provider = create_codex_service_provider(peer_config)
+    try:
+        observed: list[ServiceTurnActivityV1] = []
+        dir_stream = peer_config.root / "req-stream"
+        dir_stream.mkdir()
+        op_stream = ServiceOperationContext(
+            request_id="req-stream",
+            turn_dir=dir_stream,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            report_activity=observed.append,
+        )
+        res_stream = provider.prompt("stream_activity", execution_model=None, operation=op_stream)
+        assert res_stream.outcome == "completed"
+        phases = [snap.phase for snap in observed]
+        assert "starting" in phases
+        assert "thinking" in phases
+        assert "tool_running" in phases
+        assert "responding" in phases
+        assert max(snap.thought_chunks_seen for snap in observed) >= 1
+        assert max(snap.active_tool_count for snap in observed) == 1
+        assert observed[-1].active_tool_count == 0
+        assert all("PRIVATE CMD" not in e.message for e in res_stream.events)
+
+        # Silent active tool call pauses inactivity_timeout_seconds.
+        dir_tool = peer_config.root / "req-silent-tool"
+        dir_tool.mkdir()
+        op_tool = ServiceOperationContext(
+            request_id="req-silent-tool",
+            turn_dir=dir_tool,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            inactivity_timeout_seconds=0.1,
+        )
+        assert (
+            provider.prompt("silent_tool", execution_model=None, operation=op_tool).outcome
+            == "completed"
+        )
+
+        # Configured wall-clock timeout sends turn/interrupt and settles as interrupted.
+        dir_timeout = peer_config.root / "req-timeout"
+        dir_timeout.mkdir()
+        op_timeout = ServiceOperationContext(
+            request_id="req-timeout",
+            turn_dir=dir_timeout,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            turn_timeout_seconds=0.1,
+        )
+        res_timeout = provider.prompt("hold", execution_model=None, operation=op_timeout)
+        assert res_timeout.outcome == "interrupted"
+        assert any(
+            e.payload and e.payload.get("timeout_reason") == "turn_timeout"
+            for e in res_timeout.events
+        )
+        assert provider.connection_ready is True
+
+        # Follow-up turn succeeds on the same thread without relaunch.
+        dir_next = peer_config.root / "req-next"
+        dir_next.mkdir()
+        op_next = ServiceOperationContext(
+            request_id="req-next",
+            turn_dir=dir_next,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+        )
+        assert (
+            provider.prompt("hello", execution_model=None, operation=op_next).outcome == "completed"
+        )
+
+        # Ignored turn/interrupt degrades to uncertain after _INTERRUPT_TIMEOUT.
+        monkeypatch.setattr(
+            "houmao.agents.realm_controller.backends.codex_app_server._INTERRUPT_TIMEOUT", 0.12
+        )
+        dir_stuck = peer_config.root / "req-stuck"
+        dir_stuck.mkdir()
+        op_stuck = ServiceOperationContext(
+            request_id="req-stuck",
+            turn_dir=dir_stuck,
+            authorize_native_write=lambda: None,
+            record_handoff=lambda _: None,
+            publish_event=lambda _: None,
+            turn_timeout_seconds=0.08,
+        )
+        res_stuck = provider.prompt("ignore_cancel", execution_model=None, operation=op_stuck)
+        assert res_stuck.outcome == "uncertain"
+        assert provider.connection_ready is False
+    finally:
+        provider.close()

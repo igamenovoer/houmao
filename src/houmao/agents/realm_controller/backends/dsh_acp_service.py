@@ -43,6 +43,12 @@ from houmao.agents.realm_controller.backends.dsh_diagnostics import (
 from houmao.agents.realm_controller.errors import BackendExecutionError
 from houmao.agents.realm_controller.models import SessionEvent
 from houmao.agents.realm_controller.owner_admission import OwnerPromptClaim
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceActivityTracker,
+    ServiceTimeoutReason,
+    service_timeout_event,
+)
 from houmao.agents.realm_controller.backends.service_runtime import (
     ServiceOperationContext,
     ServiceOutcome,
@@ -63,8 +69,7 @@ from houmao.agents.realm_controller.usage_store import UsageStoreError
 
 
 _SETUP_TIMEOUT = 40.0
-_TURN_TIMEOUT = 300.0
-_CANCEL_TIMEOUT = 12.0
+_CANCEL_TIMEOUT = DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
 _FLUSH_TIMEOUT = 8.0
 
 
@@ -76,7 +81,6 @@ class DshAcpServiceProvider:
         self.m_lock: threading.Lock = threading.Lock()
         self.m_stop: threading.Event = threading.Event()
         self.m_connection: DshAcpConnection | None = None
-        self.m_reader: threading.Thread | None = None
         self.m_raw: TextIO | None = None
         self.m_stderr: TextIO | None = None
         self.m_home_lock: int | None = None
@@ -90,8 +94,11 @@ class DshAcpServiceProvider:
         self.m_active_request: str | None = None
         self.m_pending: Future[dict[str, Any]] | None = None
         self.m_cancel_deadline: float | None = None
+        self.m_timeout_reason: ServiceTimeoutReason | None = None
+        self.m_timeout_seconds: float | None = None
         self.m_unavailable: bool = False
         self.m_turn_index: int = 0
+        self.m_activity: ServiceActivityTracker = ServiceActivityTracker()
 
     def start(self) -> None:
         """Materialize private companion controls, then negotiate one native session."""
@@ -197,15 +204,13 @@ class DshAcpServiceProvider:
             cwd=config.working_directory,
             env=environment,
             request_handler=self._permission,
+            notification_sink=self._on_notification,
             frame_sink=lambda line: self._private_line(self.m_raw, line),
             stderr_sink=lambda line: self._private_line(self.m_stderr, line),
             secret_values=self.m_secret_values,
+            retain_notifications=False,
         )
         connection = self._connection()
-        self.m_reader = threading.Thread(
-            target=self._drain, daemon=True, name="dsh-service-updates"
-        )
-        self.m_reader.start()
         initialized = connection.request(
             "initialize",
             {
@@ -304,24 +309,30 @@ class DshAcpServiceProvider:
             stream.write(line)
             stream.flush()
 
-    def _drain(self) -> None:
-        """Drain ACP updates continuously and retain raw frames privately.
+    def _on_notification(self, frame: dict[str, Any], _size: int) -> None:
+        """Project correlated live ACP updates into bounded mid-turn activity."""
 
-        RC.3 updates carry a session ID and no turn ID. The exact native journal
-        supplies the attributed semantic stream instead of relabeling these frames.
-        """
-
-        connection = self._connection()
-        while not self.m_stop.is_set() and connection.healthy:
-            connection.next_notification(timeout=0.1)
+        if frame.get("method") != "session/update":
+            return
+        params = frame.get("params")
+        if not isinstance(params, dict):
+            return
+        session_id = params.get("sessionId")
+        update = params.get("update")
+        if isinstance(session_id, str) and isinstance(update, dict):
+            self.m_activity.record_acp_session_update(update, session_id=session_id)
 
     def _permission(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Decline any remaining interactive permission under the exact active prompt."""
 
-        with self.m_lock:
-            if self.m_pending is None or self.m_pending.done():
-                raise DshAcpProtocolError("ACP interaction has no active service prompt")
-            return reject_dsh_acp_permission(method, params, session_id=self.m_session_id)
+        self.m_activity.record_permission_started(session_id=self.m_session_id)
+        try:
+            with self.m_lock:
+                if self.m_pending is None or self.m_pending.done():
+                    raise DshAcpProtocolError("ACP interaction has no active service prompt")
+                return reject_dsh_acp_permission(method, params, session_id=self.m_session_id)
+        finally:
+            self.m_activity.record_permission_finished(session_id=self.m_session_id)
 
     def prompt(
         self,
@@ -365,10 +376,13 @@ class DshAcpServiceProvider:
                     native_turn_id=result.native_turn_id,
                 )
             finally:
+                self.m_activity.unbind(request_id=operation.request_id)
                 with self.m_lock:
                     self.m_active_request = None
                     self.m_pending = None
                     self.m_cancel_deadline = None
+                    self.m_timeout_reason = None
+                    self.m_timeout_seconds = None
         return result
 
     def _run_prompt(
@@ -411,6 +425,11 @@ class DshAcpServiceProvider:
         )
         admitted = False
         began = time.monotonic()
+        self.m_activity.bind(
+            request_id=operation.request_id,
+            session_id=self.m_session_id,
+            on_flush=operation.report_activity,
+        )
         with self.m_lock:
             pending = self._connection().request(
                 "session/prompt",
@@ -420,17 +439,41 @@ class DshAcpServiceProvider:
                 },
             )
             self.m_pending = pending
+        turn_timeout = operation.turn_timeout_seconds
+        inactivity_timeout = operation.inactivity_timeout_seconds
         while True:
+            self.m_activity.flush_if_dirty()
             if not admitted and self._handoff(operation):
                 admitted = True
                 operation.confirm_native_handoff()
             if pending.done():
                 break
-            with self.m_lock:
-                deadline = self.m_cancel_deadline or began + _TURN_TIMEOUT
-            if time.monotonic() >= deadline:
+            if not self._connection().healthy:
                 self.m_unavailable = True
-                raise DshAcpProtocolError("DSH service prompt did not settle before its deadline")
+                raise DshAcpProtocolError("DSH service connection was lost during active prompt")
+            now = time.monotonic()
+            with self.m_lock:
+                cancel_deadline = self.m_cancel_deadline
+            if cancel_deadline is not None:
+                if now >= cancel_deadline:
+                    self.m_unavailable = True
+                    raise DshAcpProtocolError("DSH service prompt cancellation timed out")
+            else:
+                if turn_timeout is not None and (now - began) >= turn_timeout:
+                    self._trigger_timeout_cancel(
+                        operation.request_id, reason="turn_timeout", timeout_seconds=turn_timeout
+                    )
+                    continue
+                if (
+                    inactivity_timeout is not None
+                    and self.m_activity.inactivity_elapsed(now) >= inactivity_timeout
+                ):
+                    self._trigger_timeout_cancel(
+                        operation.request_id,
+                        reason="inactivity_timeout",
+                        timeout_seconds=inactivity_timeout,
+                    )
+                    continue
             time.sleep(0.02)
         outcome: ServiceOutcome
         try:
@@ -455,8 +498,23 @@ class DshAcpServiceProvider:
             reason = "error"
             outcome = "failed"
             errors = [self._error_event(exc)]
+        with self.m_lock:
+            timeout_reason = self.m_timeout_reason
+            timeout_seconds = self.m_timeout_seconds
         if not admitted:
             if reason == "cancelled" and not (turn_dir / "dsh-native-binding.json").exists():
+                if timeout_reason is not None and timeout_seconds is not None:
+                    return ServicePromptResult(
+                        events=[
+                            service_timeout_event(
+                                reason=timeout_reason,
+                                timeout_seconds=timeout_seconds,
+                                turn_index=self.m_turn_index,
+                                extra_payload={"native_session_id": self.m_session_id},
+                            )
+                        ],
+                        outcome="interrupted",
+                    )
                 return ServicePromptResult(
                     events=[
                         self._error_event(
@@ -468,6 +526,18 @@ class DshAcpServiceProvider:
             raise DshAcpProtocolError("DSH service did not prove native prompt admission")
         events, native_turn = self._flushed_events(operation, expected_reason=str(reason))
         self._finish_usage(accounting, turn_dir, began, str(outcome))
+        if outcome == "interrupted" and timeout_reason is not None and timeout_seconds is not None:
+            events.append(
+                service_timeout_event(
+                    reason=timeout_reason,
+                    timeout_seconds=timeout_seconds,
+                    turn_index=self.m_turn_index,
+                    extra_payload={
+                        "native_session_id": self.m_session_id,
+                        "native_turn_id": native_turn,
+                    },
+                )
+            )
         events.append(
             SessionEvent(
                 kind="completion",
@@ -483,6 +553,25 @@ class DshAcpServiceProvider:
         return ServicePromptResult(
             events=[*events, *errors], outcome=outcome, native_turn_id=native_turn
         )
+
+    def _trigger_timeout_cancel(
+        self,
+        operation_id: str,
+        *,
+        reason: ServiceTimeoutReason,
+        timeout_seconds: float,
+    ) -> None:
+        """Issue session-scoped cancellation when a configured timeout expires."""
+
+        with self.m_lock:
+            if self.m_cancel_deadline is not None:
+                return
+            self.m_timeout_reason = reason
+            self.m_timeout_seconds = timeout_seconds
+        self.m_activity.record_cancelling(session_id=self.m_session_id)
+        if not self.cancel(operation_id):
+            self.m_unavailable = True
+            raise DshAcpProtocolError("DSH service timeout cancellation could not be delivered")
 
     def _handoff(self, operation: ServiceOperationContext) -> bool:
         """Verify the native receipt against the original request, session, and worker."""
@@ -717,6 +806,7 @@ class DshAcpServiceProvider:
     def cancel(self, operation_id: str) -> bool:
         """Serialize session-scoped cancel against the exact still-pending prompt."""
 
+        sent = False
         with self.m_lock:
             if (
                 self.m_active_request != operation_id
@@ -727,7 +817,10 @@ class DshAcpServiceProvider:
             if self.m_cancel_deadline is None:
                 self._connection().notify("session/cancel", {"sessionId": self.m_session_id})
                 self.m_cancel_deadline = time.monotonic() + _CANCEL_TIMEOUT
-            return True
+                sent = True
+        if sent:
+            self.m_activity.record_cancelling(session_id=self.m_session_id)
+        return True
 
     def _error_event(self, error: Exception) -> SessionEvent:
         """Expose bounded redacted diagnostics without copying native frames."""
@@ -755,8 +848,6 @@ class DshAcpServiceProvider:
                 finally:
                     connection.close(timeout=3)
         finally:
-            if self.m_reader is not None:
-                self.m_reader.join(timeout=1)
             for stream in (self.m_raw, self.m_stderr):
                 if stream is not None:
                     stream.close()

@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from packaging.version import InvalidVersion, Version
 
@@ -28,6 +28,12 @@ from houmao.agents.realm_controller.backends.kimi_acp_journal import (
     KimiJournalInterval,
     KimiTurnClosure,
     kimi_session_journal,
+)
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceActivityTracker,
+    ServiceTimeoutReason,
+    service_timeout_event,
 )
 from houmao.agents.realm_controller.backends.service_runtime import (
     ServiceOperationContext,
@@ -49,8 +55,7 @@ from houmao.agents.tool_params.kimi import KIMI_PERMISSION_MODES
 
 _STARTUP_TIMEOUT = 8.0
 _PIPE_WRITE_TIMEOUT = 5.0
-_PROMPT_TIMEOUT = 300.0
-_CANCEL_TIMEOUT = 20.0
+_CANCEL_TIMEOUT = DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
 _JOURNAL_TIMEOUT = 3.0
 _CLOSE_TIMEOUT = 3.0
 _STOP_REASONS = frozenset({"end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"})
@@ -63,6 +68,8 @@ class _ActivePrompt:
     request_id: str
     pending: Future[dict[str, Any]] | None = None
     cancel_deadline: float | None = None
+    timeout_reason: ServiceTimeoutReason | None = None
+    timeout_seconds: float | None = None
 
 
 class KimiAcpServiceProvider:
@@ -84,6 +91,7 @@ class KimiAcpServiceProvider:
         self.m_available: bool = False
         self.m_active: _ActivePrompt | None = None
         self.m_turn_index: int = 0
+        self.m_activity: ServiceActivityTracker = ServiceActivityTracker()
 
     def start(self) -> None:
         """Negotiate and verify one private native session before making it ready."""
@@ -127,6 +135,7 @@ class KimiAcpServiceProvider:
             cwd=self.m_workspace,
             env=config.environment,
             request_handler=self._interaction,
+            notification_sink=self._on_notification,
             stderr_sink=self._diagnostic_line,
             secret_values=kimi_launch_diagnostic_secrets(config.environment),
             retain_notifications=False,
@@ -280,6 +289,11 @@ class KimiAcpServiceProvider:
                 nonlocal authorized
                 operation.authorize_native_write()
                 authorized = True
+                self.m_activity.bind(
+                    request_id=operation.request_id,
+                    session_id=self.m_session_id,
+                    on_flush=operation.report_activity,
+                )
 
             with self.m_lock:
                 active.pending = self._connection().request(
@@ -291,14 +305,14 @@ class KimiAcpServiceProvider:
                     before_write=authorize,
                 )
                 operation.confirm_native_handoff()
-            stop_reason = self._await_reply(active, began)
+            stop_reason = self._await_reply(active, operation, began)
             closure = self._settlement(interval, prompt_digest, stop_reason, active)
             if closure is None:
                 # A correlated cancellation can settle before a native turn ever exists.
-                return self._terminal_result("cancelled", None)
+                return self._terminal_result("cancelled", None, active)
             operation.confirm_native_handoff(closure.turn_id)
             self._persist_closure(operation, interval, closure, birth, usage, began)
-            return self._terminal_result(stop_reason, closure)
+            return self._terminal_result(stop_reason, closure, active)
         except (
             DshAcpProtocolError,
             DshAcpRequestError,
@@ -320,23 +334,81 @@ class KimiAcpServiceProvider:
                 outcome="uncertain",
             )
         finally:
+            self.m_activity.unbind(request_id=operation.request_id)
             with self.m_lock:
                 if self.m_active is active:
                     self.m_active = None
 
-    def _await_reply(self, active: _ActivePrompt, began: float) -> str:
+    def _on_notification(self, frame: dict[str, Any], _size: int) -> None:
+        """Project correlated live ACP updates without mutating history replay or usage."""
+
+        if frame.get("method") != "session/update":
+            return
+        params = frame.get("params")
+        if not isinstance(params, dict):
+            return
+        session_id = params.get("sessionId")
+        update = params.get("update")
+        if isinstance(session_id, str) and isinstance(update, dict):
+            self.m_activity.record_acp_session_update(update, session_id=session_id)
+
+    def _trigger_timeout_cancel(
+        self,
+        active: _ActivePrompt,
+        *,
+        reason: ServiceTimeoutReason,
+        timeout_seconds: float,
+    ) -> None:
+        """Send native session cancel on configured timeout expiration before uncertainty."""
+
+        with self.m_lock:
+            if active.cancel_deadline is not None:
+                return
+            active.timeout_reason = reason
+            active.timeout_seconds = timeout_seconds
+        self.m_activity.record_cancelling(session_id=self.m_session_id)
+        if not self.cancel(active.request_id):
+            raise DshAcpProtocolError("Kimi ACP timeout cancellation could not be delivered")
+
+    def _await_reply(
+        self, active: _ActivePrompt, operation: ServiceOperationContext, began: float
+    ) -> str:
         """Keep the native reader live and require the same prompt's correlated response."""
 
         pending = active.pending
         assert pending is not None
+        turn_timeout = operation.turn_timeout_seconds
+        inactivity_timeout = operation.inactivity_timeout_seconds
         while not pending.done():
+            self.m_activity.flush_if_dirty()
+            now = time.monotonic()
             with self.m_lock:
-                deadline = min(active.cancel_deadline or float("inf"), began + _PROMPT_TIMEOUT)
+                cancel_deadline = active.cancel_deadline
+            if cancel_deadline is not None:
+                if now >= cancel_deadline:
+                    raise DshAcpProtocolError("Kimi ACP prompt cancellation timed out")
+                wait_timeout = min(max(0.0, cancel_deadline - now), 0.1)
+            else:
+                if turn_timeout is not None and (now - began) >= turn_timeout:
+                    self._trigger_timeout_cancel(
+                        active, reason="turn_timeout", timeout_seconds=turn_timeout
+                    )
+                    continue
+                if (
+                    inactivity_timeout is not None
+                    and self.m_activity.inactivity_elapsed(now) >= inactivity_timeout
+                ):
+                    self._trigger_timeout_cancel(
+                        active, reason="inactivity_timeout", timeout_seconds=inactivity_timeout
+                    )
+                    continue
+                wait_timeout = 0.1
+                if turn_timeout is not None:
+                    wait_timeout = min(wait_timeout, max(0.0, (began + turn_timeout) - now))
             try:
-                pending.result(timeout=min(max(0.0, deadline - time.monotonic()), 0.1))
+                pending.result(timeout=wait_timeout)
             except TimeoutError:
-                if time.monotonic() >= deadline:
-                    raise DshAcpProtocolError("Kimi ACP prompt settlement timed out") from None
+                continue
             except DshAcpRequestError:
                 break
         try:
@@ -385,17 +457,35 @@ class KimiAcpServiceProvider:
         self,
         stop: str,
         closure: KimiTurnClosure | None,
+        active: _ActivePrompt | None = None,
     ) -> ServicePromptResult:
         """Project only text and outcome proven by the exact managed operation."""
 
         native_turn = closure.turn_id if closure is not None else None
         provenance = {"native_session_id": self.m_session_id, "native_turn_id": native_turn}
+        outcome: Literal["completed", "interrupted", "failed"] = (
+            closure.outcome if closure is not None else "interrupted"
+        )
         events: list[SessionEvent] = []
         if closure is not None and closure.text:
             events.append(SessionEvent("assistant", closure.text, self.m_turn_index, provenance))
         if closure is not None and closure.outcome == "failed":
             events.append(
                 SessionEvent("error", "Kimi native turn failed", self.m_turn_index, provenance)
+            )
+        if (
+            active is not None
+            and active.timeout_reason is not None
+            and active.timeout_seconds is not None
+            and outcome == "interrupted"
+        ):
+            events.append(
+                service_timeout_event(
+                    reason=active.timeout_reason,
+                    timeout_seconds=active.timeout_seconds,
+                    turn_index=self.m_turn_index,
+                    extra_payload=provenance,
+                )
             )
         events.append(
             SessionEvent(
@@ -407,7 +497,7 @@ class KimiAcpServiceProvider:
         )
         return ServicePromptResult(
             events=events,
-            outcome=closure.outcome if closure is not None else "interrupted",
+            outcome=outcome,
             native_turn_id=native_turn,
         )
 
@@ -430,32 +520,37 @@ class KimiAcpServiceProvider:
                 self.m_available = False
                 return False
             active.cancel_deadline = time.monotonic() + _CANCEL_TIMEOUT
-            return True
+        self.m_activity.record_cancelling(session_id=self.m_session_id)
+        return True
 
     def _interaction(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Decline remaining tool approvals and dismiss unsupported question forms."""
 
         if method != "session/request_permission":
             raise NotImplementedError
-        with self.m_lock:
-            active = self.m_active
-            if (
-                params.get("sessionId") != self.m_session_id
-                or active is None
-                or active.pending is None
-                or active.pending.done()
-            ):
+        self.m_activity.record_permission_started(session_id=self.m_session_id)
+        try:
+            with self.m_lock:
+                active = self.m_active
+                if (
+                    params.get("sessionId") != self.m_session_id
+                    or active is None
+                    or active.pending is None
+                    or active.pending.done()
+                ):
+                    return {"outcome": {"outcome": "cancelled"}}
+                options = params.get("options")
+                if isinstance(options, list):
+                    for option in options:
+                        if (
+                            isinstance(option, dict)
+                            and option.get("optionId") == "reject"
+                            and option.get("kind") == "reject_once"
+                        ):
+                            return {"outcome": {"outcome": "selected", "optionId": "reject"}}
                 return {"outcome": {"outcome": "cancelled"}}
-            options = params.get("options")
-            if isinstance(options, list):
-                for option in options:
-                    if (
-                        isinstance(option, dict)
-                        and option.get("optionId") == "reject"
-                        and option.get("kind") == "reject_once"
-                    ):
-                        return {"outcome": {"outcome": "selected", "optionId": "reject"}}
-            return {"outcome": {"outcome": "cancelled"}}
+        finally:
+            self.m_activity.record_permission_finished(session_id=self.m_session_id)
 
     def _begin_usage(self, operation: ServiceOperationContext) -> UsageService | None:
         """Snapshot accounting before the protected prompt reaches the provider."""

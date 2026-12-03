@@ -3422,3 +3422,91 @@ def test_headless_detail_uses_exit_artifact_with_unobservable_supervisor(
     assert detail.summary_state.turn.phase == "unknown"
     assert detail.summary_state.identity.lifecycle_state == "active"
     assert detail.summary_state.publication.lease_freshness == "current"
+
+
+def test_gateway_prompt_passes_service_timeout_overrides_and_rejects_invalid() -> None:
+    """Forward positive finite service timeout flags and reject invalid values early."""
+
+    from click.testing import CliRunner
+    from houmao.agents.realm_controller.gateway_models import GatewayPromptControlResultV1
+    from houmao.srv_ctrl.commands.agents.core import control_group
+
+    captured: list[object] = []
+
+    def _submit(agent_ref: str, payload: object) -> GatewayPromptControlResultV1:
+        captured.append((agent_ref, payload))
+        return GatewayPromptControlResultV1(
+            admission_policy="ready_only",
+            detail="Prompt dispatched.",
+        )
+
+    target = ManagedAgentTarget(
+        mode="server",
+        agent_ref="svc-1",
+        identity=_managed_identity(),
+        client=SimpleNamespace(control_managed_agent_gateway_prompt=_submit),
+    )
+
+    result = prompt_managed_agent(
+        target,
+        prompt="optimize kernel",
+        turn_timeout_seconds=600.0,
+        inactivity_timeout_seconds=90.5,
+    )
+    assert isinstance(result, GatewayPromptControlResultV1)
+    assert len(captured) == 1
+    _, sent_payload = captured[0]
+    assert sent_payload.turn_timeout_seconds == 600.0
+    assert sent_payload.inactivity_timeout_seconds == 90.5
+
+    runner = CliRunner()
+    bad_cli = runner.invoke(
+        control_group,
+        ["prompt", "--text", "hello", "--turn-timeout-seconds", "0"],
+    )
+    assert bad_cli.exit_code != 0
+    assert "positive finite number" in bad_cli.output
+
+
+def test_state_renderer_and_passive_service_detail_project_live_activity_fields() -> None:
+    """Project live activity phase, timestamp, sequence, and active tool count on state views."""
+
+    from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
+    from houmao.passive_server.compatibility import (
+        managed_service_detail_response,
+        managed_service_state_from_observation,
+    )
+    from houmao.srv_ctrl.commands.renderers.agents import _agent_state_fields
+
+    identity = _managed_identity().model_copy(
+        update={"mode": "service", "backend": "kimi_acp", "tool": "kimi"}
+    )
+    observation = ManagedControlObservationV1(
+        source="service_native",
+        freshness="current",
+        observed_at_utc="2026-12-03T00:00:05.000000+00:00",
+        owner_available=True,
+        connection_ready=True,
+        can_accept_prompt_now=False,
+        service_incarnation="inc-1",
+        native_session_id="sess-1",
+        active_request_id="req-1",
+        activity_phase="tool_running",
+        last_activity_at_utc="2026-12-03T00:00:05.000000+00:00",
+        activity_sequence=9,
+        active_tool_count=2,
+    )
+    summary = managed_service_state_from_observation(identity=identity, observation=observation)
+    detail = managed_service_detail_response(summary)
+
+    assert detail.summary_state.control is not None
+    assert detail.summary_state.control.activity_phase == "tool_running"
+    assert detail.summary_state.control.activity_sequence == 9
+    assert detail.detail.state.active_tool_count == 2
+    assert detail.detail.state.last_activity_at_utc == "2026-12-03T00:00:05.000000+00:00"
+
+    rendered = dict(_agent_state_fields(summary.model_dump(mode="json"), owner_policy=None))
+    assert rendered["activity_phase"] == "tool_running"
+    assert rendered["activity_sequence"] == "9"
+    assert rendered["active_tool_count"] == "2"
+    assert rendered["last_activity_at_utc"] == "2026-12-03T00:00:05.000000+00:00"

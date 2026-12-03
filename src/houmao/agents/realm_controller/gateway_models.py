@@ -28,6 +28,8 @@ from houmao.agents.realm_controller.managed_control import (
     MANAGED_WEB_BACKENDS,
     ManagedControlCapabilitiesV1,
     ManagedControlObservationV1,
+    ServiceTurnActivityV1,
+    validate_optional_service_timeout,
 )
 from houmao.agents.realm_controller.run_modes import (
     RUNTIME_OWNED_TMUX_BACKENDS,
@@ -1294,6 +1296,10 @@ class GatewayRequestPayloadSubmitPromptV1(_StrictGatewayModel):
     turn_id: str | None = None
     chat_session: GatewayChatSessionSelectorV1 | None = None
     execution: GatewayExecutionOverrideV1 | None = None
+    turn_timeout_seconds: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    inactivity_timeout_seconds: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("prompt", "turn_id")
     @classmethod
@@ -1305,6 +1311,13 @@ class GatewayRequestPayloadSubmitPromptV1(_StrictGatewayModel):
         if not value.strip():
             raise ValueError("must not be empty")
         return value
+
+    @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
+    @classmethod
+    def _validate_service_timeouts(cls, value: object) -> float | None:
+        """Validate optional positive finite service turn budgets."""
+
+        return validate_optional_service_timeout(value, field_name="service timeout")
 
 
 class GatewayRequestPayloadInterruptV1(_StrictGatewayModel):
@@ -1361,6 +1374,10 @@ class GatewayPromptControlRequestV1(_StrictGatewayModel):
     admission_policy: GatewayPromptAdmissionPolicy = "ready_only"
     chat_session: GatewayChatSessionSelectorV1 | None = None
     execution: GatewayExecutionOverrideV1 | None = None
+    turn_timeout_seconds: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    inactivity_timeout_seconds: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("prompt")
     @classmethod
@@ -1370,6 +1387,13 @@ class GatewayPromptControlRequestV1(_StrictGatewayModel):
         if not value.strip():
             raise ValueError("must not be empty")
         return value
+
+    @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
+    @classmethod
+    def _validate_service_timeouts(cls, value: object) -> float | None:
+        """Validate optional positive finite service turn budgets."""
+
+        return validate_optional_service_timeout(value, field_name="service timeout")
 
     @model_validator(mode="after")
     def _validate_schema(self) -> "GatewayPromptControlRequestV1":
@@ -2072,6 +2096,7 @@ class GatewayServiceRequestSnapshotV1(_StrictGatewayModel):
     handoff_at_utc: str | None = None
     completed_at_utc: str | None = None
     events: list[SessionEvent] = Field(default_factory=list)
+    activity: ServiceTurnActivityV1 | None = None
 
     @field_validator("events", mode="before")
     @classmethod
@@ -2079,6 +2104,15 @@ class GatewayServiceRequestSnapshotV1(_StrictGatewayModel):
         """Decode public JSON objects before strict gateway dataclass validation."""
 
         return TypeAdapter(list[SessionEvent]).validate_python(value, strict=False)
+
+    @field_validator("activity", mode="before")
+    @classmethod
+    def _decode_activity(cls, value: object) -> ServiceTurnActivityV1 | None:
+        """Decode optional live service activity dicts under strict gateway validation."""
+
+        if value is None or isinstance(value, ServiceTurnActivityV1):
+            return value
+        return ServiceTurnActivityV1.model_validate(value)
 
 
 class GatewayHeadlessControlStateV1(_StrictGatewayModel):

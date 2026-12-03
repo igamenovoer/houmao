@@ -126,7 +126,7 @@ For attached healthy headless gateways, passive-server reads live control postur
 
 Web detail reports availability, readiness, and the latest native turn while the gateway is live. Public discovery can include a browser handoff URL. Gateway loss limits observation to saved evidence.
 
-The service detail schema reports supervisor liveness, native connection state, and request correlation separately. Read `capabilities.operations` to determine what the selected adapter supports.
+The service detail schema reports supervisor liveness, native connection state, and request correlation separately. While a persistent service turn is active, control observations (`control`) also expose bounded live activity metadata (`activity_phase`, `last_activity_at_utc`, `activity_sequence`, and `active_tool_count`), and request snapshots expose `activity` (`ServiceTurnActivityV1`) with chunk counters and active tool counts. Service turns default to unbounded execution budgets while the native connection and owner heartbeats remain healthy; callers can specify positive finite `turn_timeout_seconds` or `inactivity_timeout_seconds` overrides on service prompt submissions to request active native cancellation (`interrupted`) before uncertainty. Read `capabilities.operations` to determine what the selected adapter supports.
 
 ## Work and Control
 

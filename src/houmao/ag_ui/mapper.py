@@ -38,6 +38,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayServiceRequestSnapshotV1,
     GatewayWebControlStateV1,
 )
+from houmao.agents.realm_controller.models import SessionEvent
 
 
 class AgUiEventMapper:
@@ -233,6 +234,67 @@ class AgUiEventMapper:
                     )
                 )
         return output
+
+    def map_service_progress_event(
+        self,
+        snapshot: GatewayServiceRequestSnapshotV1,
+        event: SessionEvent,
+        *,
+        sequence_index: int,
+    ) -> list[BaseEvent]:
+        """Map one correlated mid-turn service progress, tool, or reasoning event."""
+
+        scope = event.payload or {}
+        if (
+            "native_session_id" in scope
+            and scope.get("native_session_id") != snapshot.native_session_id
+        ):
+            return []
+        if (
+            snapshot.native_turn_id is not None
+            and "native_turn_id" in scope
+            and scope.get("native_turn_id") is not None
+            and scope.get("native_turn_id") != snapshot.native_turn_id
+        ):
+            return []
+        if event.kind == "reasoning":
+            if not self.m_expose_reasoning:
+                return [
+                    CustomEvent(
+                        name="houmao.reasoning_redacted",
+                        value={
+                            "source": "houmao.service",
+                            "kind": "reasoning",
+                            "redacted": True,
+                            "turnIndex": event.turn_index,
+                        },
+                    )
+                ]
+            message_id = f"{self.m_run_id}:service-reasoning:{sequence_index}"
+            return [
+                ReasoningMessageStartEvent(message_id=message_id, role="reasoning"),
+                ReasoningMessageContentEvent(message_id=message_id, delta=event.message),
+                ReasoningMessageEndEvent(message_id=message_id),
+            ]
+        if event.kind in {"tool_call", "tool_result", "progress", "status"}:
+            payload: JsonObject = {
+                "source": "houmao.service",
+                "kind": event.kind,
+                "message": event.message,
+                "turnIndex": event.turn_index,
+                "timestampUtc": event.timestamp_utc,
+            }
+            if scope:
+                payload["payload"] = cast(JsonObject, _jsonable(scope))
+            return [
+                ActivitySnapshotEvent(
+                    message_id=f"{self.m_run_id}:service-progress:{sequence_index}",
+                    activity_type="houmao.service.progress",
+                    content=json.dumps(payload, sort_keys=True),
+                    replace=True,
+                )
+            ]
+        return []
 
     def map_web_assistant_text(self, text: str) -> list[BaseEvent]:
         """Publish completed assistant text from a verified native Web request."""

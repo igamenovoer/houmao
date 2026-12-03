@@ -20,7 +20,7 @@ import time
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from houmao.execution.tmux import tmux_command as run_tmux
 
@@ -28,6 +28,10 @@ from houmao.agents.model_selection import ModelConfig
 from houmao.agents.realm_controller.backends.dispatch_control import (
     HeadlessDispatchControl,
     _dispatch_origin_birth_token,
+)
+from houmao.agents.realm_controller.backends.service_activity import (
+    ServiceTurnActivityV1,
+    validate_optional_service_timeout,
 )
 from houmao.agents.realm_controller.backends.headless_runner import (
     HeadlessProcessMetadata,
@@ -67,7 +71,8 @@ from houmao.execution.tmux import tmux_server_scope
 
 _MAX_FRAME = 16 * 1024 * 1024
 _SERVICE_STARTUP_TIMEOUT = 45.0
-_PROMPT_TIMEOUT = 360.0
+_DISPATCH_ADMISSION_TIMEOUT = 300.0
+_PROMPT_SOCKET_READ_TIMEOUT = 60.0
 ServiceOutcome = Literal["completed", "interrupted", "failed", "uncertain"]
 ServiceRequestState = Literal[
     "reserved", "submitting", "handed_off", "completed", "interrupted", "failed", "uncertain"
@@ -95,12 +100,27 @@ class ServiceOwnerConfig(BaseModel):
     service_incarnation: str
     session_id: str | None = None
     hermes_profile: HermesProfileBinding | None = None
+    turn_timeout_seconds: float | None = None
+    inactivity_timeout_seconds: float | None = None
+
+    @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
+    @classmethod
+    def _validate_timeout(cls, value: object) -> float | None:
+        """Require optional positive finite service turn budgets."""
+
+        return validate_optional_service_timeout(value, field_name="service timeout")
 
     @property
     def provider_stderr_path(self) -> Path:
         """Locate the provider's private stderr for this service incarnation."""
 
         return self.root / "provider-stderr.log"
+
+
+def _noop_report_activity(_activity: ServiceTurnActivityV1) -> None:
+    """Default no-op activity listener for callers that do not observe live progress."""
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -112,6 +132,9 @@ class ServiceOperationContext:
     authorize_native_write: Callable[[], None]
     record_handoff: Callable[[str | None], None]
     publish_event: Callable[[SessionEvent], None]
+    report_activity: Callable[[ServiceTurnActivityV1], None] = _noop_report_activity
+    turn_timeout_seconds: float | None = None
+    inactivity_timeout_seconds: float | None = None
 
     def confirm_native_handoff(self, native_turn_id: str | None = None) -> None:
         """Record evidence of this request at the provider's actual handoff boundary."""
@@ -174,6 +197,7 @@ class ServiceRequestSnapshot(BaseModel):
     handoff_at_utc: str | None = None
     completed_at_utc: str | None = None
     events: list[SessionEvent] = Field(default_factory=list)
+    activity: ServiceTurnActivityV1 | None = None
 
 
 class ManagedServiceSessionState(BaseModel):
@@ -230,6 +254,15 @@ class ServiceRequest(BaseModel):
     request_id: str | None = None
     prompt: str | None = None
     execution_model: ModelConfig | None = None
+    turn_timeout_seconds: float | None = None
+    inactivity_timeout_seconds: float | None = None
+
+    @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
+    @classmethod
+    def _validate_timeout(cls, value: object) -> float | None:
+        """Require optional positive finite service turn budgets."""
+
+        return validate_optional_service_timeout(value, field_name="service timeout")
 
 
 def service_now() -> str:
@@ -574,6 +607,8 @@ class ManagedServiceSession:
             service_incarnation=incarnation,
             session_id=session_id,
             hermes_profile=self.plan.hermes_profile,
+            turn_timeout_seconds=self.plan.metadata.get("service_turn_timeout_seconds"),
+            inactivity_timeout_seconds=self.plan.metadata.get("service_inactivity_timeout_seconds"),
         )
         path = root / "startup.json"
         write_service_record(path, config)
@@ -800,7 +835,10 @@ class ManagedServiceSession:
         request_id: str | None = None,
         prompt: str | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
         handoff: Callable[[], None] | None = None,
+        on_progress: Callable[[ServiceTurnActivityV1], None] | None = None,
     ) -> dict[str, Any]:
         """Use the private socket once. A broken response never retries native input."""
 
@@ -811,6 +849,8 @@ class ManagedServiceSession:
             request_id=request_id,
             prompt=prompt,
             execution_model=execution_model,
+            turn_timeout_seconds=turn_timeout_seconds,
+            inactivity_timeout_seconds=inactivity_timeout_seconds,
         )
         payload = request.model_dump_json().encode() + b"\n"
         if len(payload) > _MAX_FRAME:
@@ -818,7 +858,7 @@ class ManagedServiceSession:
         try:
             verify_service_socket(descriptor)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(_PROMPT_TIMEOUT if operation == "prompt" else 3.0)
+                client.settimeout(_PROMPT_SOCKET_READ_TIMEOUT if operation == "prompt" else 3.0)
                 client.connect(str(descriptor.socket_path))
                 if service_peer(client) != (descriptor.owner_pid, os.geteuid()):
                     raise ValueError("Service socket peer does not match its descriptor")
@@ -833,6 +873,19 @@ class ManagedServiceSession:
                         if result.get("handoff") is True:
                             if handoff is not None:
                                 handoff()
+                            continue
+                        if "heartbeat" in result:
+                            if not isinstance(result["heartbeat"], dict):
+                                raise ValueError("Invalid service heartbeat frame")
+                            continue
+                        if "progress" in result:
+                            progress = result["progress"]
+                            if not isinstance(progress, dict):
+                                raise ValueError("Invalid service progress frame")
+                            raw_activity = progress.get("activity")
+                            if on_progress is not None and raw_activity is not None:
+                                activity = ServiceTurnActivityV1.model_validate(raw_activity)
+                                on_progress(activity)
                             continue
                         if result.get("ok") is not True:
                             detail = result.get("detail")
@@ -883,6 +936,10 @@ class ManagedServiceSession:
                         last_request_id=request.request_id,
                         last_turn_id=request.native_turn_id,
                         last_outcome=request.state,
+                        activity_phase=None,
+                        last_activity_at_utc=None,
+                        activity_sequence=None,
+                        active_tool_count=None,
                     )
                 else:
                     unavailable.update(
@@ -927,10 +984,23 @@ class ManagedServiceSession:
         turn_artifact_dir_name: str | None = None,
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
+        on_progress: Callable[[ServiceTurnActivityV1], None] | None = None,
     ) -> list[SessionEvent]:
         """Submit once to the currently bound provider without replacing its connection."""
 
         from houmao.agents.realm_controller.owner_admission import reserve_owner_prompt
+
+        try:
+            validated_turn_timeout = validate_optional_service_timeout(
+                turn_timeout_seconds, field_name="turn_timeout_seconds"
+            )
+            validated_inactivity_timeout = validate_optional_service_timeout(
+                inactivity_timeout_seconds, field_name="inactivity_timeout_seconds"
+            )
+        except ValueError as error:
+            raise BackendExecutionError(str(error)) from None
 
         if not prompt.strip() or (
             session_selection is not None
@@ -954,7 +1024,7 @@ class ManagedServiceSession:
             control = HeadlessDispatchControl.from_callbacks(
                 allowed=claim.active,
                 confirmed=claim.handoff,
-                deadline=time.monotonic() + _PROMPT_TIMEOUT,
+                deadline=time.monotonic() + _DISPATCH_ADMISSION_TIMEOUT,
                 manifest_path=self.manifest_path,
                 generation_id=self.state.generation_id,
             )
@@ -969,7 +1039,10 @@ class ManagedServiceSession:
                 request_id=request_id,
                 prompt=prompt,
                 execution_model=execution_model,
+                turn_timeout_seconds=validated_turn_timeout,
+                inactivity_timeout_seconds=validated_inactivity_timeout,
                 handoff=control.confirm_durable_handoff,
+                on_progress=on_progress,
             )
         finally:
             self.m_prompt_request_id = None

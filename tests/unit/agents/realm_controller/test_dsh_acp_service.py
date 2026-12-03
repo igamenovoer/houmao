@@ -211,3 +211,159 @@ def test_native_arm_rechecks_revocation_and_incarnation_at_followup(
     backend["service_incarnation"] = "replacement"
     manifest.write_text(json.dumps(payload))
     assert not dsh_acp_service._verify_native_arm(args)
+
+
+def test_dsh_service_streams_live_notifications_and_honors_cancel_first_timeouts(
+    provider: DshAcpServiceProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Emit live mid-turn activity and cancel cleanly on configured timeouts before uncertainty."""
+
+    import threading
+    from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
+    from houmao.agents.realm_controller.models import SessionEvent
+
+    assert provider.m_connection is not None
+    provider.m_connection.process = Mock(pid=4321)
+    provider.m_connection.process_birth_token = "child-birth"
+    monkeypatch.setattr(provider, "_start_usage", lambda _op: None)
+    monkeypatch.setattr(provider, "_handoff", lambda _op: True)
+    monkeypatch.setattr(
+        provider,
+        "_flushed_events",
+        lambda _op, *, expected_reason: (
+            [SessionEvent(kind="assistant", message=f"settled-{expected_reason}", turn_index=1)],
+            "1",
+        ),
+    )
+
+    observed: list[ServiceTurnActivityV1] = []
+    turn_dir = tmp_path / "manifest.turn-artifacts" / "req-live"
+    pending_live: Future[dict[str, Any]] = Future()
+
+    def _start_live(method: str, params: dict[str, Any]) -> Future[dict[str, Any]]:
+        assert method == "session/prompt"
+        assert params["sessionId"] == "native"
+
+        def _emit_frames() -> None:
+            provider._on_notification(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "native",
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "thinking"},
+                        },
+                    },
+                },
+                64,
+            )
+            provider._on_notification(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "native",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tool-1",
+                            "status": "in_progress",
+                        },
+                    },
+                },
+                64,
+            )
+            # Silent tool execution longer than inactivity_timeout_seconds must not cancel.
+            time.sleep(0.18)
+            provider._on_notification(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "native",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tool-1",
+                            "status": "completed",
+                        },
+                    },
+                },
+                64,
+            )
+            provider._on_notification(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "native",
+                        "update": {"sessionUpdate": "usage_update"},
+                    },
+                },
+                32,
+            )
+            pending_live.set_result({"stopReason": "end_turn"})
+
+        threading.Thread(target=_emit_frames, daemon=True).start()
+        return pending_live
+
+    provider.m_connection.request.side_effect = _start_live
+    op_live = ServiceOperationContext(
+        request_id="req-live",
+        turn_dir=turn_dir,
+        authorize_native_write=Mock(),
+        record_handoff=Mock(),
+        publish_event=Mock(),
+        report_activity=observed.append,
+        inactivity_timeout_seconds=0.08,
+    )
+    live_result = provider.prompt("analyze", execution_model=None, operation=op_live)
+    assert live_result.outcome == "completed"
+    phases = [snap.phase for snap in observed]
+    assert "thinking" in phases
+    assert "tool_running" in phases
+    assert max(snap.active_tool_count for snap in observed) == 1
+    assert observed[-1].active_tool_count == 0
+
+    # Configured wall-clock timeout sends session/cancel and settles as interrupted.
+    pending_timeout: Future[dict[str, Any]] = Future()
+    cancel_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _notify(method: str, params: dict[str, Any]) -> None:
+        cancel_calls.append((method, params))
+        if method == "session/cancel":
+            pending_timeout.set_result({"stopReason": "cancelled"})
+
+    provider.m_connection.notify.side_effect = _notify
+    provider.m_connection.request.side_effect = lambda _m, _p: pending_timeout
+    op_timeout = ServiceOperationContext(
+        request_id="req-timeout",
+        turn_dir=tmp_path / "manifest.turn-artifacts" / "req-timeout",
+        authorize_native_write=Mock(),
+        record_handoff=Mock(),
+        publish_event=Mock(),
+        turn_timeout_seconds=0.08,
+    )
+    timeout_result = provider.prompt("slow", execution_model=None, operation=op_timeout)
+    assert timeout_result.outcome == "interrupted"
+    assert cancel_calls == [("session/cancel", {"sessionId": "native"})]
+    assert any(
+        event.payload and event.payload.get("timeout_reason") == "turn_timeout"
+        for event in timeout_result.events
+    )
+    assert provider.connection_ready is True
+
+    # Peer ignoring cancel degrades to uncertain after _CANCEL_TIMEOUT.
+    monkeypatch.setattr(dsh_acp_service, "_CANCEL_TIMEOUT", 0.1)
+    pending_stuck: Future[dict[str, Any]] = Future()
+    provider.m_connection.notify.side_effect = lambda _m, _p: None
+    provider.m_connection.request.side_effect = lambda _m, _p: pending_stuck
+    op_stuck = ServiceOperationContext(
+        request_id="req-stuck",
+        turn_dir=tmp_path / "manifest.turn-artifacts" / "req-stuck",
+        authorize_native_write=Mock(),
+        record_handoff=Mock(),
+        publish_event=Mock(),
+        turn_timeout_seconds=0.06,
+    )
+    stuck_result = provider.prompt("stuck", execution_model=None, operation=op_stuck)
+    assert stuck_result.outcome == "uncertain"
+    assert provider.connection_ready is False

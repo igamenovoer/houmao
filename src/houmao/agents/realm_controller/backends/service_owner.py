@@ -24,6 +24,11 @@ from houmao.agents.realm_controller.backends.headless_bridge import (
     _adopted_children,
     _own_detached_descendants,
 )
+from houmao.agents.realm_controller.backends.service_activity import (
+    ServiceTurnActivityV1,
+    resolve_service_turn_timeouts,
+    validate_optional_service_timeout,
+)
 from houmao.agents.realm_controller.backends.service_runtime import (
     HermesStartupPhase,
     _MAX_FRAME,
@@ -52,14 +57,28 @@ from houmao.agents.realm_controller.owner_admission import OwnerPromptClaim
 
 
 _RETAINED_EVENTS = 256
+_HEARTBEAT_INTERVAL = 15.0
 
 
 class ServiceOwner:
     """Serialize full native operations while keeping state and cancellation available."""
 
-    def __init__(self, config: ServiceOwnerConfig, provider: ServiceProvider) -> None:
+    def __init__(
+        self,
+        config: ServiceOwnerConfig,
+        provider: ServiceProvider,
+        *,
+        heartbeat_interval_seconds: float | None = None,
+    ) -> None:
         """Bind the owned provider and keep attribution independent of a socket caller."""
 
+        validated_heartbeat = (
+            validate_optional_service_timeout(
+                heartbeat_interval_seconds, field_name="heartbeat_interval_seconds"
+            )
+            if heartbeat_interval_seconds is not None
+            else None
+        )
         self.m_config: ServiceOwnerConfig = config
         self.m_provider: ServiceProvider = provider
         self.m_lock: threading.RLock = threading.RLock()
@@ -68,6 +87,7 @@ class ServiceOwner:
         self.m_last: ServiceRequestSnapshot | None = None
         self.m_cancelling: str | None = None
         self.m_unresolved: bool = False
+        self.m_heartbeat_interval_seconds: float | None = validated_heartbeat
 
     @property
     def stopping(self) -> threading.Event:
@@ -94,7 +114,12 @@ class ServiceOwner:
                 )
             snapshot = self._prompt(request, caller_pid=caller_pid, emit=emit)
             return {"request": snapshot.model_dump(mode="json")}
-        if request.prompt is not None or request.execution_model is not None:
+        if (
+            request.prompt is not None
+            or request.execution_model is not None
+            or request.turn_timeout_seconds is not None
+            or request.inactivity_timeout_seconds is not None
+        ):
             raise BackendExecutionError("Unexpected payload for service operation")
         if operation == "interrupt":
             if request.request_id is None:
@@ -244,7 +269,80 @@ class ServiceOwner:
                 events = _retain_events([*snapshot.events, event])
                 self._save_active(snapshot.model_copy(update={"events": events}), record)
 
-        operation = ServiceOperationContext(request_id, turn_dir, authorize, handoff, publish)
+        def report_activity(activity: ServiceTurnActivityV1) -> None:
+            """Persist coalesced live activity snapshots and emit progress to connected callers."""
+
+            with self.m_lock:
+                snapshot = self.m_active
+                if snapshot is None or snapshot.request_id != request_id:
+                    return
+                if (
+                    snapshot.activity is not None
+                    and activity.activity_sequence < snapshot.activity.activity_sequence
+                ):
+                    return
+                self._save_active(snapshot.model_copy(update={"activity": activity}), record)
+            emit(
+                {
+                    "progress": {
+                        "request_id": request_id,
+                        "activity": activity.model_dump(mode="json"),
+                    }
+                }
+            )
+
+        turn_timeout_seconds, inactivity_timeout_seconds = resolve_service_turn_timeouts(
+            default_turn_timeout_seconds=self.m_config.turn_timeout_seconds,
+            default_inactivity_timeout_seconds=self.m_config.inactivity_timeout_seconds,
+            request_turn_timeout_seconds=request.turn_timeout_seconds,
+            request_inactivity_timeout_seconds=request.inactivity_timeout_seconds,
+        )
+        operation = ServiceOperationContext(
+            request_id=request_id,
+            turn_dir=turn_dir,
+            authorize_native_write=authorize,
+            record_handoff=handoff,
+            publish_event=publish,
+            report_activity=report_activity,
+            turn_timeout_seconds=turn_timeout_seconds,
+            inactivity_timeout_seconds=inactivity_timeout_seconds,
+        )
+        heartbeat_stop = threading.Event()
+        heartbeat_interval = (
+            self.m_heartbeat_interval_seconds
+            if self.m_heartbeat_interval_seconds is not None
+            else _HEARTBEAT_INTERVAL
+        )
+
+        def _heartbeat_loop() -> None:
+            """Emit periodic liveness heartbeats while the prompt remains pending."""
+
+            while not heartbeat_stop.wait(heartbeat_interval):
+                with self.m_lock:
+                    active = self.m_active
+                    if active is None or active.request_id != request_id:
+                        return
+                    sequence = (
+                        active.activity.activity_sequence if active.activity is not None else 0
+                    )
+                    ready = not self.m_stopping.is_set() and self.m_provider.connection_ready
+                emit(
+                    {
+                        "heartbeat": {
+                            "request_id": request_id,
+                            "at_utc": service_now(),
+                            "activity_sequence": sequence,
+                            "connection_ready": ready,
+                        }
+                    }
+                )
+
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"service-heartbeat-{request_id[:12]}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
         try:
             result = self.m_provider.prompt(
                 request.prompt, execution_model=request.execution_model, operation=operation
@@ -255,6 +353,9 @@ class ServiceOwner:
                 result = ServicePromptResult(
                     outcome="failed" if snapshot.state == "reserved" else "uncertain"
                 )
+        finally:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=1.0)
 
         with self.m_lock:
             snapshot = self._require_active(request_id)
@@ -330,6 +431,7 @@ class ServiceOwner:
             if active is None and self.m_unresolved:
                 active = last
             ready = not self.m_stopping.is_set() and self.m_provider.connection_ready
+            live_activity = active.activity if active is not None else None
             observation = ManagedControlObservationV1(
                 source="service_native",
                 freshness="current",
@@ -344,6 +446,16 @@ class ServiceOwner:
                 last_request_id=last.request_id if last is not None else None,
                 last_turn_id=last.native_turn_id if last is not None else None,
                 last_outcome=_outcome(last),
+                activity_phase=live_activity.phase if live_activity is not None else None,
+                last_activity_at_utc=(
+                    live_activity.last_activity_at_utc if live_activity is not None else None
+                ),
+                activity_sequence=(
+                    live_activity.activity_sequence if live_activity is not None else None
+                ),
+                active_tool_count=(
+                    live_activity.active_tool_count if live_activity is not None else None
+                ),
             )
             if persist:
                 write_service_record(self.m_config.root / "last-observation.json", observation)

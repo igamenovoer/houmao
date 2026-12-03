@@ -41,7 +41,10 @@ from houmao.agents.realm_controller.backends.service_runtime import (
 )
 from houmao.agents.realm_controller.backends.tmux_runtime import TmuxCommandError
 from houmao.agents.realm_controller.errors import BackendExecutionError
-from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
+from houmao.agents.realm_controller.managed_control import (
+    ManagedControlObservationV1,
+    ServiceTurnActivityV1,
+)
 from houmao.agents.realm_controller.models import LaunchPlan, RoleInjectionPlan, SessionEvent
 from houmao.agents.realm_controller.owner_admission import OwnerPromptClaim
 
@@ -457,3 +460,242 @@ def test_service_descriptor_rejects_replaced_socket(tmp_path: Path) -> None:
             path.chmod(0o600)
             with pytest.raises(ValueError, match="Stale or unsafe"):
                 verify_service_socket(descriptor)
+
+
+def test_service_owner_streams_progress_heartbeats_and_resolves_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persist live activity, emit progress and heartbeats, and resolve layered timeouts."""
+
+    owner, peer, manifest = _owner(tmp_path, monkeypatch)
+    configured = owner.m_config.model_copy(
+        update={"turn_timeout_seconds": 900.0, "inactivity_timeout_seconds": 120.0}
+    )
+    observed_timeouts: list[tuple[float | None, float | None]] = []
+
+    class _StreamingPeer(_Peer):
+        def prompt(
+            self, prompt: str, *, execution_model: Any, operation: ServiceOperationContext
+        ) -> ServicePromptResult:
+            del prompt, execution_model
+            observed_timeouts.append(
+                (operation.turn_timeout_seconds, operation.inactivity_timeout_seconds)
+            )
+            operation.authorize_native_write()
+            operation.confirm_native_handoff("turn-stream")
+            operation.report_activity(
+                ServiceTurnActivityV1(
+                    phase="thinking",
+                    last_activity_at_utc="2026-12-03T00:00:01.000000+00:00",
+                    activity_sequence=1,
+                    active_tool_count=0,
+                    thought_chunks_seen=4,
+                    message_chunks_seen=0,
+                )
+            )
+            operation.report_activity(
+                ServiceTurnActivityV1(
+                    phase="tool_running",
+                    last_activity_at_utc="2026-12-03T00:00:02.000000+00:00",
+                    activity_sequence=2,
+                    active_tool_count=1,
+                    thought_chunks_seen=4,
+                    message_chunks_seen=0,
+                )
+            )
+            self.m_after_write.set()
+            assert self.m_finish.wait(5.0)
+            return ServicePromptResult(outcome="completed", native_turn_id="turn-stream")
+
+    streaming_peer = _StreamingPeer()
+    streaming_owner = ServiceOwner(configured, streaming_peer, heartbeat_interval_seconds=0.04)
+    _grant(manifest, "req-stream")
+    emitted: list[dict[str, Any]] = []
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            streaming_owner.handle,
+            ServiceRequest(
+                operation="prompt",
+                generation_id="generation",
+                service_incarnation="incarnation",
+                request_id="req-stream",
+                prompt="optimize kernel",
+                inactivity_timeout_seconds=45.0,
+            ),
+            caller_pid=os.getpid(),
+            emit=emitted.append,
+        )
+        assert streaming_peer.m_after_write.wait(5.0)
+        mid_obs = streaming_owner.observe()
+        assert mid_obs.activity_phase == "tool_running"
+        assert mid_obs.activity_sequence == 2
+        assert mid_obs.active_tool_count == 1
+        assert mid_obs.last_activity_at_utc == "2026-12-03T00:00:02.000000+00:00"
+        time.sleep(0.14)
+        streaming_peer.m_finish.set()
+        settled = future.result(timeout=5.0)["request"]
+
+    assert observed_timeouts == [(900.0, 45.0)]
+    assert settled["state"] == "completed"
+    assert settled["activity"]["phase"] == "tool_running"
+    assert settled["activity"]["activity_sequence"] == 2
+    progress_frames = [frame["progress"] for frame in emitted if "progress" in frame]
+    heartbeat_frames = [frame["heartbeat"] for frame in emitted if "heartbeat" in frame]
+    assert [frame["activity"]["phase"] for frame in progress_frames] == ["thinking", "tool_running"]
+    assert len(heartbeat_frames) >= 2
+    assert heartbeat_frames[-1]["activity_sequence"] == 2
+
+    idle_obs = streaming_owner.observe()
+    assert idle_obs.active_request_id is None
+    assert idle_obs.activity_phase is None
+    assert idle_obs.activity_sequence is None
+
+    with pytest.raises(BackendExecutionError, match="Unexpected payload"):
+        streaming_owner.handle(
+            ServiceRequest(
+                operation="observe",
+                generation_id="generation",
+                service_incarnation="incarnation",
+                turn_timeout_seconds=30.0,
+            ),
+            caller_pid=os.getpid(),
+            emit=lambda _: None,
+        )
+
+
+def test_service_exchange_survives_past_socket_watchdog_via_heartbeats_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a healthy long turn alive past the per-frame socket watchdog via heartbeats."""
+
+    owner_base, _, manifest = _owner(tmp_path, monkeypatch)
+
+    class _SlowPeer(_Peer):
+        def prompt(
+            self, prompt: str, *, execution_model: Any, operation: ServiceOperationContext
+        ) -> ServicePromptResult:
+            del prompt, execution_model
+            operation.authorize_native_write()
+            operation.confirm_native_handoff("turn-slow")
+            operation.report_activity(
+                ServiceTurnActivityV1(
+                    phase="thinking",
+                    last_activity_at_utc="2026-12-03T00:00:01.000000+00:00",
+                    activity_sequence=1,
+                    active_tool_count=0,
+                    thought_chunks_seen=3,
+                    message_chunks_seen=0,
+                )
+            )
+            # Sleep > 2.5x the monkeypatched socket read watchdog while heartbeats flow.
+            time.sleep(0.55)
+            return ServicePromptResult(outcome="completed", native_turn_id="turn-slow")
+
+    owner = ServiceOwner(owner_base.m_config, _SlowPeer(), heartbeat_interval_seconds=0.05)
+    monkeypatch.setattr(service_runtime, "_PROMPT_SOCKET_READ_TIMEOUT", 0.2)
+    _grant(manifest, "req-long")
+    sock_dir = Path(f"/tmp/houmao-test-hb-{os.getpid()}-{time.monotonic_ns()}")
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "owner.sock"
+    birth = _dispatch_origin_birth_token(os.getpid())
+    assert birth is not None
+    server = service_owner._ServiceServer(sock_path, owner)
+    sock_path.chmod(0o600)
+    entry = sock_path.stat()
+    descriptor = ServiceDescriptor(
+        agent_id="agent",
+        manifest_path=manifest,
+        runtime_session_id="runtime",
+        generation_id="generation",
+        service_incarnation="incarnation",
+        native_session_id="native-session",
+        owner_pid=os.getpid(),
+        owner_birth_token=birth,
+        native_pid=os.getpid(),
+        native_birth_token=birth,
+        socket_path=sock_path,
+        socket_device=entry.st_dev,
+        socket_inode=entry.st_ino,
+    )
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    server_thread.start()
+    session = ManagedServiceSession()
+    progress_seen: list[ServiceTurnActivityV1] = []
+    handoffs: list[bool] = []
+    try:
+        response = session._exchange(
+            descriptor,
+            "prompt",
+            request_id="req-long",
+            prompt="run long turn",
+            handoff=lambda: handoffs.append(True),
+            on_progress=progress_seen.append,
+        )
+        assert response["request"]["state"] == "completed"
+        assert handoffs == [True]
+        assert len(progress_seen) == 1
+        assert progress_seen[0].phase == "thinking"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2.0)
+        sock_path.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
+def test_service_exchange_detects_silent_dead_owner_within_socket_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail promptly when an owner stops sending frames rather than hanging indefinitely."""
+
+    monkeypatch.setattr(service_runtime, "_PROMPT_SOCKET_READ_TIMEOUT", 0.15)
+    sock_dir = Path(f"/tmp/houmao-test-dead-{os.getpid()}-{time.monotonic_ns()}")
+    sock_dir.mkdir(mode=0o700)
+    sock_path = sock_dir / "owner.sock"
+    birth = _dispatch_origin_birth_token(os.getpid())
+    assert birth is not None
+    release = threading.Event()
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(sock_path))
+        sock_path.chmod(0o600)
+        listener.listen(1)
+        entry = sock_path.stat()
+        descriptor = ServiceDescriptor(
+            agent_id="agent",
+            manifest_path=tmp_path / "manifest.json",
+            runtime_session_id="runtime",
+            generation_id="generation",
+            service_incarnation="incarnation",
+            native_session_id="native-session",
+            owner_pid=os.getpid(),
+            owner_birth_token=birth,
+            native_pid=os.getpid(),
+            native_birth_token=birth,
+            socket_path=sock_path,
+            socket_device=entry.st_dev,
+            socket_inode=entry.st_ino,
+        )
+
+        def _stall_server() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                release.wait(2.0)
+
+        thread = threading.Thread(target=_stall_server, daemon=True)
+        thread.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(BackendExecutionError, match="Service connection was lost"):
+                ManagedServiceSession()._exchange(
+                    descriptor, "prompt", request_id="req-dead", prompt="hello"
+                )
+            elapsed = time.monotonic() - started
+            assert elapsed < 1.0
+        finally:
+            release.set()
+            thread.join(timeout=2.0)
+            sock_path.unlink(missing_ok=True)
+            sock_dir.rmdir()

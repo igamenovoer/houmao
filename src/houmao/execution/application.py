@@ -207,6 +207,8 @@ def _control(
                         dispatch=arguments.dispatch,
                         admission_policy=arguments.admission_policy,
                         chat_session=arguments.chat_session,
+                        turn_timeout_seconds=arguments.turn_timeout_seconds,
+                        inactivity_timeout_seconds=arguments.inactivity_timeout_seconds,
                     )
                 )
             except managed.HermesManagerPromptRefused as exc:
