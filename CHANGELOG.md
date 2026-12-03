@@ -4,6 +4,23 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.2.2] - 2026-12-03
+
+### Fixed
+
+- **Service turn liveness and configurable timeouts.** Persistent service turns across Kimi ACP, DSH ACP, Hermes ACP, and Codex app-server no longer fail at a hardcoded 300-second settlement cutoff or 360-second owner-socket read limit. Both `turn_timeout_seconds` and `inactivity_timeout_seconds` now default to unbounded while the service stays healthy, and callers can configure either budget at launch or per prompt through manager CLI and gateway HTTP APIs. Active service owners emit periodic liveness heartbeats and stream bounded live activity (`activity_phase`, `active_tool_count`, `activity_sequence`, and `last_activity_at_utc`). Active tool executions and permission waits pause inactivity accounting, and configured timeouts send native cancellation (`session/cancel` or `turn/interrupt`) first so turns settle cleanly as `interrupted` before falling back to `uncertain`. [Session Lifecycle](https://igamenovoer.github.io/houmao/reference/run-phase/session-lifecycle/) · [Agent Turns CLI](https://igamenovoer.github.io/houmao/reference/cli/agents-turn/)
+- **AG-UI live service streaming and default observation window.** `AgUiRunService` now defaults `observation_timeout_seconds` to unbounded for service targets, emits `ACTIVITY_SNAPSHOT` updates and correlated incremental progress events during `handed_off`, and preserves the underlying service turn when an SSE client disconnects. [AG-UI Gateway Reference](https://igamenovoer.github.io/houmao/reference/gateway/ag-ui/)
+- **Release-tag documentation redeployment.** The `docs` GitHub Actions workflow now supports manual `workflow_dispatch` runs targeting a published release tag so maintainers can redeploy versioned documentation without pointing links at a branch. [Release Publishing](https://igamenovoer.github.io/houmao/reference/release-publishing/)
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.2.2'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.2
+```
+
+[Compare v3.2.1 and v3.2.2](https://github.com/igamenovoer/houmao/compare/v3.2.1...v3.2.2)
+
 ## [3.2.1] - 2026-11-30
 
 ### Fixed
