@@ -1435,7 +1435,12 @@ def test_manager_fixture_failure_preserves_birth_and_primary_diagnostic(
     reference = failure.value.diagnostic_reference()
     assert reference["manager_exit_code"] == (2 if failed_phase == "launch" else 1)
     assert reference["diagnostic_path"] == metadata["diagnostic_path"]
-    readable = Path(reference["diagnostic_path"]).read_text()
+    diagnostic_file = Path(reference["diagnostic_path"])
+    if failed_phase == "initial-prompt":
+        assert diagnostic_file.parent == case.root / "test-owner/fixture-owner/diagnostics"
+        assert diagnostic_file.parent.stat().st_mode & 0o777 == 0o700
+        assert diagnostic_file.stat().st_mode & 0o777 == 0o600
+    readable = diagnostic_file.read_text()
     assert "private original prompt" not in readable and "fixture-key" not in readable
     assert "Gateway failed" in readable if failed_phase == "launch" else "Failed input" in readable
 
@@ -1500,10 +1505,192 @@ def test_manager_failure_json_links_unique_redacted_private_diagnostics(
         assert fields["error"].endswith("agents/single/prompt")
         assert all(value not in captured.err for value in (prompt, env_key, flag_key))
         path = Path(fields["diagnostic_path"])
-        assert path.parent == tmp_path and path.stat().st_mode & 0o077 == 0
+        assert path.parent == tmp_path / "diagnostics"
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600
         assert path.read_text() == "Manager refused [REDACTED], [REDACTED], [REDACTED]\n"
         paths.append(path)
     assert len(set(paths)) == 2 and all(path.exists() for path in paths)
+
+
+def test_run_dir_preserves_non_root_traverse_across_writes_and_diagnostics(
+    fixture_auth: ModuleType,
+    fixture_prepare: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared ancestor run_dir retains 0o711 while diagnostics/ stays 0o700 and files stay 0o600."""
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    run_dir.chmod(0o711)
+
+    fixture_auth.write_json(run_dir / "run.json", {"status": "launched"})
+    fixture_auth.write_json(run_dir / "report.json", {"status": "launched"})
+    assert run_dir.stat().st_mode & 0o777 == 0o711
+    assert (run_dir / "run.json").stat().st_mode & 0o777 == 0o600
+    assert (run_dir / "report.json").stat().st_mode & 0o777 == 0o600
+
+    diagnostic = fixture_prepare._save_manager_diagnostic(run_dir, "manager error\n")
+    assert diagnostic is not None
+    assert diagnostic.parent == run_dir / "diagnostics"
+    assert run_dir.stat().st_mode & 0o777 == 0o711
+    assert diagnostic.parent.stat().st_mode & 0o777 == 0o700
+    assert diagnostic.stat().st_mode & 0o777 == 0o600
+
+    diagnostic.parent.chmod(0o711)
+    second = fixture_prepare._save_manager_diagnostic(run_dir, "second error\n")
+    assert second is not None and second != diagnostic
+    assert run_dir.stat().st_mode & 0o777 == 0o711
+    assert (run_dir / "diagnostics").stat().st_mode & 0o777 == 0o700
+
+    loose_dir = tmp_path / "loose"
+    loose_dir.mkdir()
+    loose_dir.chmod(0o755)
+    fixture_auth.private_directory(loose_dir, preserve_traverse=True)
+    assert loose_dir.stat().st_mode & 0o777 == 0o711
+
+    strict_dir = tmp_path / "strict"
+    strict_dir.mkdir(mode=0o700)
+    strict_dir.chmod(0o700)
+    fixture_auth.private_directory(strict_dir, preserve_traverse=True)
+    assert strict_dir.stat().st_mode & 0o777 == 0o700
+
+    created_dir = tmp_path / "created"
+    fixture_auth.private_directory(created_dir, preserve_traverse=True)
+    assert created_dir.stat().st_mode & 0o777 == 0o700
+
+    fixture_auth.private_directory(loose_dir)
+    assert loose_dir.stat().st_mode & 0o777 == 0o700
+
+    symlink_dir = tmp_path / "link-dir"
+    symlink_dir.symlink_to(strict_dir, target_is_directory=True)
+    with pytest.raises(fixture_auth.FixtureError, match="not a symlink"):
+        fixture_auth.private_directory(symlink_dir, preserve_traverse=True)
+    assert fixture_prepare._save_manager_diagnostic(symlink_dir, "blocked\n") is None
+    assert not (strict_dir / "diagnostics").exists()
+
+    broken_link = tmp_path / "broken-link"
+    broken_link.symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+    with pytest.raises(fixture_auth.FixtureError, match="not a symlink"):
+        fixture_auth.private_directory(broken_link, preserve_traverse=True)
+
+    foreign_uid = os.getuid() + 1
+    monkeypatch.setattr(fixture_auth.os, "getuid", lambda: foreign_uid)
+    with pytest.raises(fixture_auth.FixtureError, match="user-owned"):
+        fixture_auth.private_directory(strict_dir, preserve_traverse=True)
+    assert fixture_prepare._save_manager_diagnostic(strict_dir, "blocked\n") is None
+    assert not (strict_dir / "diagnostics").exists()
+
+
+def test_auth_store_directories_remain_strictly_private(
+    fixture_auth: ModuleType,
+    fixture_config: ModuleType,
+    tmp_path: Path,
+) -> None:
+    """Credential store directories stay strictly 0o700 while existing 0o711 run roots persist."""
+
+    auth_root = tmp_path / "auth-store"
+    auth_root.mkdir(mode=0o700)
+    auth_root.chmod(0o711)
+    resolved_auth = fixture_auth.external_root("auth", override=auth_root, create=True)
+    assert resolved_auth == auth_root.resolve()
+    assert auth_root.stat().st_mode & 0o777 == 0o700
+
+    auth_root.chmod(0o711)
+    (auth_root / "codex").mkdir(mode=0o700)
+    (auth_root / "codex").chmod(0o711)
+    _, source = _native_home(tmp_path / "sources", "codex")
+    bundle = fixture_auth.import_auth(
+        fixture_auth.candidate_from_source("codex", source),
+        name="strict",
+        auth_root=auth_root,
+    )
+    for directory in (auth_root, auth_root / "codex", bundle, bundle / "files", bundle / "env"):
+        assert directory.stat().st_mode & 0o777 == 0o700
+    assert (bundle / "files/auth.json").stat().st_mode & 0o777 == 0o600
+    assert (bundle / "import.json").stat().st_mode & 0o777 == 0o600
+
+    run_root = tmp_path / "shared-runs"
+    run_root.mkdir(mode=0o700)
+    run_root.chmod(0o711)
+    config = fixture_config.resolve_config(
+        case="cloud-api", client="codex", process_env=_env("cloud-api")
+    )
+    run_dir = fixture_auth.allocate_run(config, run_root=run_root)
+    assert run_root.stat().st_mode & 0o777 == 0o711
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_path"),
+    [
+        (
+            ["agents", "self", "email", "list", "--help"],
+            ["houmao-mgr", "agents", "self", "email", "list"],
+        ),
+        (
+            ["project", "agents", "launch", "--help"],
+            ["houmao-mgr", "project", "agents", "launch"],
+        ),
+        (["agents", "--help"], ["houmao-mgr", "agents"]),
+    ],
+)
+def test_manager_root_call_returns_structured_help_for_explicit_help(
+    fixture_prepare: ModuleType,
+    tmp_path: Path,
+    args: list[str],
+    expected_path: list[str],
+) -> None:
+    """Explicit Click help invocations return structured help without failing JSON decode."""
+
+    run_dir = tmp_path / "help-run"
+    run_dir.mkdir(mode=0o700)
+    run_dir.chmod(0o711)
+    env = {
+        "HOUMAO_GLOBAL_RUNTIME_DIR": str(run_dir / "runtime"),
+        "HOUMAO_GLOBAL_REGISTRY_DIR": str(run_dir / "registry"),
+    }
+
+    result = fixture_prepare.manager_root_call(args, env=env)
+    assert result["command_path"] == expected_path
+    assert isinstance(result["help"], str) and "Usage:" in result["help"]
+    assert not (run_dir / "diagnostics").exists()
+    assert run_dir.stat().st_mode & 0o777 == 0o711
+
+
+def test_manager_root_call_preserves_strict_json_for_non_help_commands(
+    fixture_prepare: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-help commands exiting zero still require structured JSON object output."""
+
+    from houmao.srv_ctrl.commands import main as manager_cli
+
+    def emit_plain_text(_args: list[str]) -> int:
+        """Emit plain text instead of structured JSON."""
+
+        print("plain text output")
+        return 0
+
+    monkeypatch.setattr(manager_cli, "main", emit_plain_text)
+    with pytest.raises(
+        fixture_prepare.FixtureError,
+        match="Managed project command did not return structured output",
+    ):
+        fixture_prepare.manager_root_call(["project", "init"], env={})
+
+    def emit_empty(_args: list[str]) -> int:
+        """Return success with empty output."""
+
+        return 0
+
+    monkeypatch.setattr(manager_cli, "main", emit_empty)
+    with pytest.raises(
+        fixture_prepare.FixtureError,
+        match="Managed project command returned an empty result",
+    ):
+        fixture_prepare.manager_root_call(["project", "init"], env={})
 
 
 def test_passive_headless_creation_and_turn_use_maintained_http_contract(

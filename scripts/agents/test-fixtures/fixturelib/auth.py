@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import tomllib
 from typing import Iterator, Literal
@@ -72,7 +73,7 @@ def external_root(
     if resolved in {Path("/"), Path("/tmp"), home.resolve()}:
         raise FixtureError("Select a purpose-specific external directory")
     if create:
-        private_directory(resolved)
+        private_directory(resolved, preserve_traverse=kind == "run")
     return resolved
 
 
@@ -93,19 +94,26 @@ def validate_external_path(
     return resolved
 
 
-def private_directory(path: Path) -> None:
-    """Create a user-owned private directory without changing unrelated parents."""
+def private_directory(path: Path, *, preserve_traverse: bool = False) -> None:
+    """Create or harden a user-owned private directory without changing unrelated parents."""
 
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink() or path.stat().st_uid != os.getuid():
+    try:
+        info = path.lstat()
+        existed = True
+    except FileNotFoundError:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        info = path.lstat()
+        existed = False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise FixtureError("Private directory must be user-owned and not a symlink")
-    path.chmod(0o700)
+    mode = 0o700 | (stat.S_IMODE(info.st_mode) & 0o011) if preserve_traverse and existed else 0o700
+    path.chmod(mode)
 
 
-def private_write(path: Path, data: bytes) -> None:
+def private_write(path: Path, data: bytes, *, preserve_parent_traverse: bool = True) -> None:
     """Atomically replace one private file without exposing a partial write."""
 
-    private_directory(path.parent)
+    private_directory(path.parent, preserve_traverse=preserve_parent_traverse)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -118,10 +126,14 @@ def private_write(path: Path, data: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def write_json(path: Path, payload: object) -> None:
+def write_json(path: Path, payload: object, *, preserve_parent_traverse: bool = True) -> None:
     """Write private lifecycle data with stable JSON formatting."""
 
-    private_write(path, (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode())
+    private_write(
+        path,
+        (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode(),
+        preserve_parent_traverse=preserve_parent_traverse,
+    )
 
 
 def allocate_run(
@@ -369,14 +381,21 @@ def import_auth(
         stage = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=destination.parent))
         backup: Path | None = None
         try:
+            private_directory(stage)
+            private_directory(stage / "files")
             for relative, source in candidate.files.items():
-                private_write(stage / "files" / relative, source.read_bytes())
+                private_write(
+                    stage / "files" / relative,
+                    source.read_bytes(),
+                    preserve_parent_traverse=False,
+                )
             if candidate.client == "claude" and ".claude.json" not in candidate.files:
-                private_write(stage / "files/.claude.json", b"{}\n")
-            private_write(stage / "env/vars.env", b"")
+                private_write(stage / "files/.claude.json", b"{}\n", preserve_parent_traverse=False)
+            private_write(stage / "env/vars.env", b"", preserve_parent_traverse=False)
             write_json(
                 stage / "import.json",
                 {"client": candidate.client, "kind": candidate.kind, "schema_version": 1},
+                preserve_parent_traverse=False,
             )
             if destination.exists():
                 backup = destination.with_name(f".{name}.previous-{uuid.uuid4().hex}")

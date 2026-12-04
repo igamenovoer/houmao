@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -146,11 +147,21 @@ def manager_call(project: Path, args: list[str], *, env: Mapping[str, str]) -> d
 def manager_root_call(args: list[str], *, env: Mapping[str, str]) -> dict[str, Any]:
     """Invoke current commands without exposing secret-bearing arguments to a process."""
 
-    from houmao.srv_ctrl.commands.main import main
+    from houmao.srv_ctrl.commands.invocation import discover_invocation
+    from houmao.srv_ctrl.commands.main import cli, main
 
+    command_args = ["--print-json", *args]
     output, errors = io.StringIO(), io.StringIO()
-    with command_environment(env), redirect_stdout(output), redirect_stderr(errors):
-        code = main(["--print-json", *args])
+    with command_environment(env):
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = main(command_args)
+        if code == 0:
+            invocation = discover_invocation(cli, command_args)
+            if invocation.explicit_help:
+                return {
+                    "help": output.getvalue(),
+                    "command_path": [ctx.info_name for ctx in invocation.contexts if ctx.info_name],
+                }
     payload: dict[str, Any] = {}
     decoder = json.JSONDecoder()
     remaining = output.getvalue().strip()
@@ -276,12 +287,26 @@ def _manager_failure(
 
 
 def _save_manager_diagnostic(root: Path, diagnostic: str) -> Path | None:
-    """Allocate a new private diagnostic without replacing another failure's evidence."""
+    """Allocate a new private diagnostic under diagnostics/ without tightening root."""
 
     path = None
     try:
-        private_directory(root)
-        descriptor, name = tempfile.mkstemp(prefix="manager-error-", suffix=".txt", dir=root)
+        try:
+            root_info = root.lstat()
+        except FileNotFoundError:
+            private_directory(root)
+        else:
+            if (
+                stat.S_ISLNK(root_info.st_mode)
+                or not stat.S_ISDIR(root_info.st_mode)
+                or root_info.st_uid != os.getuid()
+            ):
+                raise FixtureError("Private directory must be user-owned and not a symlink")
+        diagnostics_dir = root / "diagnostics"
+        private_directory(diagnostics_dir)
+        descriptor, name = tempfile.mkstemp(
+            prefix="manager-error-", suffix=".txt", dir=diagnostics_dir
+        )
         path = Path(name)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(diagnostic)

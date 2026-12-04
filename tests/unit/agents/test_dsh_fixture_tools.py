@@ -211,6 +211,75 @@ def test_dsh_refuses_missing_capacities_before_allocating_state(
         config_tools.resolve_config(case="self-hosted", client="dsh", process_env=env)
 
 
+@pytest.mark.parametrize(
+    ("case", "context_window"),
+    [
+        ("cloud-api", 131072),
+        ("cloud-api", 128000),
+        ("self-hosted", 131072),
+    ],
+)
+def test_dsh_fixture_resolves_and_projects_56k_output_budget(
+    fixture_tools: tuple[ModuleType, ModuleType, ModuleType],
+    tmp_path: Path,
+    case: str,
+    context_window: int,
+) -> None:
+    """Explicit 57344 max_output_tokens projects cleanly without adding hidden defaults."""
+
+    config_tools, prepare, _ = fixture_tools
+    env = _inputs(case)
+    prefix = "HOUMAO_TEST_CLOUD" if case == "cloud-api" else "HOUMAO_TEST_SELF_HOSTED"
+    env[prefix + "_CONTEXT_WINDOW"] = str(context_window)
+    env[prefix + "_MAX_OUTPUT_TOKENS"] = "57344"
+
+    config = config_tools.resolve_config(
+        case=case,
+        client="dsh",
+        mode="web",
+        surface="manager",
+        process_env=env,
+    )
+    assert config.model_options.context_window == context_window
+    assert config.model_options.max_output_tokens == 57344
+
+    run = prepare.prepare_run(config, run_root=tmp_path / "runs", executable=sys.executable)
+    root = Path(run["run_dir"])
+    materialized = yaml.safe_load((root / "home/houmao-tool-params.yaml").read_text())
+    assert materialized["models"][0]["context_window"] == context_window
+    assert materialized["models"][0]["max_output_tokens"] == 57344
+    project_setup = yaml.safe_load(
+        (
+            Path(run["project_dir"]) / ".houmao/agents/tools/dsh/setups/fixture/tool-params.yaml"
+        ).read_text()
+    )
+    assert project_setup["models"][0]["max_output_tokens"] == 57344
+
+    patch = json.loads((root / "home/houmao-profile.patch.json").read_text())
+    rows = {row["id"]: row for row in patch if "id" in row}
+    if case == "cloud-api":
+        provider = rows["llm-deepseek"]["config"]
+        assert provider["defaultContextWindow"] == context_window
+        assert provider["maxTokens"] == 57344
+    else:
+        route = materialized["provider"]["route"]
+        provider = rows["llm-pi-ai"]["config"]["providers"][route]
+        assert provider["defaultContextWindow"] == context_window
+        assert provider["defaultMaxTokens"] == 57344
+    assert provider["models"][0]["contextWindow"] == context_window
+    assert provider["models"][0]["maxTokens"] == 57344
+
+    env.pop(prefix + "_MAX_OUTPUT_TOKENS")
+    with pytest.raises(config_tools.FixtureError, match="DSH requires explicit"):
+        config_tools.resolve_config(
+            case=case,
+            client="dsh",
+            mode="web",
+            surface="manager",
+            process_env=env,
+        )
+
+
 def test_dsh_cli_resolves_without_saved_native_login(tmp_path: Path) -> None:
     """The real CLI accepts DSH API inputs while rejecting native-login selection."""
 

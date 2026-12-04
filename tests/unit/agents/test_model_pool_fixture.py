@@ -241,8 +241,94 @@ def test_template_loads_all_lanes_without_credentials(
     pool = pool_module.load_model_pool(path)
 
     assert pool.models["local_dsh"].case == "self-hosted"
+    assert pool.models["local_dsh"].context_window == 131072
+    assert pool.models["local_dsh"].max_output_tokens == 57344
     assert pool.models["cloud_dsh"].case == "cloud-api"
+    assert pool.models["cloud_dsh"].context_window == 131072
+    assert pool.models["cloud_dsh"].max_output_tokens == 57344
     assert pool.models["native_codex"].auth_method == "native-login"
+
+
+def test_template_dsh_56k_entries_project_and_missing_max_output_tokens_fails(
+    pool_cli: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pool-backed DSH entries project 57344 cleanly and fail when max_output_tokens is omitted."""
+
+    example = (_REPO / "tests/fixtures/agent-launch/model-pool.example.toml").read_text(
+        encoding="utf-8"
+    )
+    deepseek_env = tmp_path / "deepseek.env"
+    deepseek_env.touch(mode=0o600)
+    deepseek_env.write_text("DEEPSEEK_API_KEY=synthetic-cloud-dsh-key\n", encoding="utf-8")
+    pool_path = _write_pool(
+        tmp_path / "model-pool.toml",
+        example.replace("/path/to/private/deepseek.env", str(deepseek_env)).replace(
+            "/path/to/bin/dsh", sys.executable
+        ),
+    )
+
+    for key in ("local_dsh", "cloud_dsh"):
+        assert (
+            pool_cli.main(
+                [
+                    "prepare",
+                    "--pool-key",
+                    key,
+                    "--model-pool",
+                    str(pool_path),
+                    "--mode",
+                    "web",
+                    "--surface",
+                    "manager",
+                    "--tmux-server",
+                    "new",
+                    "--executable",
+                    sys.executable,
+                    "--run-root",
+                    str(tmp_path / "runs"),
+                ]
+            )
+            == 0
+        )
+        report = json.loads(capsys.readouterr().out)
+        root = Path(report["run_dir"])
+        setup = yaml.safe_load((root / "home/houmao-tool-params.yaml").read_text())
+        assert setup["models"][0]["context_window"] == 131072
+        assert setup["models"][0]["max_output_tokens"] == 57344
+        patch = json.loads((root / "home/houmao-profile.patch.json").read_text())
+        rows = {row["id"]: row for row in patch if "id" in row}
+        if key == "cloud_dsh":
+            assert rows["llm-deepseek"]["config"]["maxTokens"] == 57344
+            assert rows["llm-deepseek"]["config"]["models"][0]["maxTokens"] == 57344
+        else:
+            route = setup["provider"]["route"]
+            provider = rows["llm-pi-ai"]["config"]["providers"][route]
+            assert provider["defaultMaxTokens"] == 57344
+            assert provider["models"][0]["maxTokens"] == 57344
+
+    omitted_pool = _write_pool(
+        tmp_path / "missing-output.toml",
+        _POOL_TOML.replace("max_output_tokens = 512\n", ""),
+    )
+    assert (
+        pool_cli.main(
+            [
+                "check",
+                "--pool-key",
+                "local",
+                "--model-pool",
+                str(omitted_pool),
+                "--mode",
+                "web",
+                "--surface",
+                "manager",
+            ]
+        )
+        == 2
+    )
+    assert "DSH requires explicit" in json.loads(capsys.readouterr().err)["error"]
 
 
 @pytest.fixture

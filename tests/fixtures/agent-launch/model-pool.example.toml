@@ -8,8 +8,8 @@ case = "self-hosted"
 model = "example-local-model"
 base_url = "https://self-hosted.example.invalid/v1"
 executable = "/path/to/bin/dsh"
-context_window = 32768
-max_output_tokens = 4096
+context_window = 131072
+max_output_tokens = 57344
 dsh_protocol = "openai-completions"
 dsh_reasoning = { off = "none", low = "low", medium = "medium", xhigh = "xhigh" }
 dsh_compat = { supports_developer_role = false }
@@ -23,8 +23,8 @@ case = "cloud-api"
 model = "example-cloud-model"
 base_url = "https://cloud.example.invalid/anthropic"
 env_file = "/path/to/private/deepseek.env"
-context_window = 32768
-max_output_tokens = 4096
+context_window = 131072
+max_output_tokens = 57344
 dsh_reasoning = false
 supported_modes = ["web"]
 # The separate env file supplies DEEPSEEK_API_KEY for the tracked cloud descriptor.
