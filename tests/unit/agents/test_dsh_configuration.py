@@ -685,3 +685,52 @@ def test_malformed_provider_endpoint_fails_without_public_values(
         )
     assert endpoint not in str(failure.value)
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    ("adapter", "protocol", "route"),
+    [
+        ("deepseek", "messages", "deepseek-official"),
+        ("pi-ai", "openai-completions", "houmao-self-hosted"),
+    ],
+)
+def test_56k_output_budget_projects_into_native_profile_patch(
+    tmp_path: Path, adapter: str, protocol: str, route: str
+) -> None:
+    """Explicit 57344 (56 * 1024) output limits project cleanly without implicit fallbacks."""
+
+    document = copy.deepcopy(_setup())
+    document["provider"].update(adapter=adapter, protocol=protocol, route=route)
+    document["models"] = [
+        {
+            "id": "deepseek-reasoner",
+            "context_window": 131072,
+            "max_output_tokens": 57344,
+            "reasoning_efforts": {"off": None, "high": "high", "max": "max"},
+        }
+    ]
+    setup = DshEffectiveToolParams.from_mapping(document)
+    prepared = prepare_dsh_home(
+        tmp_path / adapter,
+        setup,
+        _environment(),
+        "",
+        selected_model="deepseek-reasoner",
+        reasoning_level="high",
+    )
+    assert prepared.metadata["context_window"] == 131072
+    assert prepared.metadata["max_output_tokens"] == 57344
+    patch = {entry["id"]: entry for entry in json.loads(prepared.patch_path.read_text())}
+    if adapter == "deepseek":
+        assert patch["llm-deepseek"]["config"]["maxTokens"] == 57344
+        assert patch["llm-deepseek"]["config"]["defaultContextWindow"] == 131072
+    else:
+        provider = patch["llm-pi-ai"]["config"]["providers"][route]
+        assert provider["defaultMaxTokens"] == 57344
+        assert provider["defaultContextWindow"] == 131072
+        assert provider["models"][0]["maxTokens"] == 57344
+
+    exceeded = copy.deepcopy(document)
+    exceeded["models"][0]["max_output_tokens"] = 131073
+    with pytest.raises(DshConfigurationError, match="max_output_tokens"):
+        DshEffectiveToolParams.from_mapping(exceeded)

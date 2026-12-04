@@ -287,6 +287,7 @@ from houmao.agents.realm_controller.managed_control import (
     ManagedControlCapabilitiesV1,
     ManagedControlObservationV1,
     managed_control_capabilities,
+    validate_optional_service_timeout,
 )
 from .loaders import RolePackage, load_brain_manifest, load_role_package
 from .mail_commands import MailPromptRequest
@@ -987,26 +988,54 @@ class RuntimeSessionController:
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
         deadline_epoch_ms: int | None = None,
-        timeout_seconds: float | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
         refresh_registry: bool = True,
     ) -> list[SessionEvent]:
         """Submit explicitly scoped Web control while preserving native identity authority."""
 
         if not isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
             raise SessionManifestError("Web prompt control requires a native Web backend")
+        if (
+            isinstance(self.backend_session, KimiWebSession)
+            and inactivity_timeout_seconds is not None
+        ):
+            raise SessionManifestError(
+                "Inactivity timeout overrides are not supported for Kimi Web."
+            )
+        try:
+            validated_turn_timeout = validate_optional_service_timeout(
+                turn_timeout_seconds, field_name="turn_timeout_seconds"
+            )
+            validated_inactivity_timeout = validate_optional_service_timeout(
+                inactivity_timeout_seconds, field_name="inactivity_timeout_seconds"
+            )
+        except ValueError as exc:
+            raise SessionManifestError(str(exc)) from exc
         self._reset_operation_warnings()
-        # Let each backend own its normal completion wait unless the caller sets a limit.
-        wait_options = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
-        events = self.backend_session.send_web_prompt(
-            prompt,
-            admission_policy=admission_policy,
-            operator=operator,
-            turn_artifact_dir_name=turn_artifact_dir_name,
-            session_selection=session_selection,
-            execution_model=execution_model,
-            deadline_epoch_ms=deadline_epoch_ms,
-            **wait_options,
-        )
+        if isinstance(self.backend_session, DshWebSession):
+            events = self.backend_session.send_web_prompt(
+                prompt,
+                admission_policy=admission_policy,
+                operator=operator,
+                turn_artifact_dir_name=turn_artifact_dir_name,
+                session_selection=session_selection,
+                execution_model=execution_model,
+                deadline_epoch_ms=deadline_epoch_ms,
+                turn_timeout_seconds=validated_turn_timeout,
+                inactivity_timeout_seconds=validated_inactivity_timeout,
+            )
+        else:
+            events = self.backend_session.send_web_prompt(
+                prompt,
+                admission_policy=admission_policy,
+                operator=operator,
+                turn_artifact_dir_name=turn_artifact_dir_name,
+                session_selection=session_selection,
+                execution_model=execution_model,
+                deadline_epoch_ms=deadline_epoch_ms,
+                turn_timeout_seconds=validated_turn_timeout,
+            )
         self.persist_manifest(refresh_registry=refresh_registry)
         return events
 
@@ -1027,9 +1056,11 @@ class RuntimeSessionController:
         self._reset_operation_warnings()
         if (
             turn_timeout_seconds is not None or inactivity_timeout_seconds is not None
-        ) and not isinstance(self.backend_session, ManagedServiceSession):
+        ) and not isinstance(
+            self.backend_session, (ManagedServiceSession, DshWebSession, KimiWebSession)
+        ):
             raise SessionManifestError(
-                "Service turn timeout overrides are supported only for service-mode agents."
+                "Turn timeout overrides are supported only for service and Web agents."
             )
         if self.launch_plan.tool == "hermes" and execution_model is not None:
             raise SessionManifestError("Hermes requests use the launch-selected model.")
@@ -1043,6 +1074,8 @@ class RuntimeSessionController:
                 session_selection=session_selection,
                 turn_artifact_dir_name=turn_artifact_dir_name,
                 execution_model=execution_model,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
                 refresh_registry=refresh_registry,
                 operator=self.backend_session.m_dispatch_control is None,
             )

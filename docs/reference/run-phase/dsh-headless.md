@@ -45,7 +45,7 @@ Use a provider endpoint that implements the selected protocol, including the bas
 Houmao maps positive integer reasoning levels to declared slots in DSH's canonical order of `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Requests above the declared range use the highest configured slot. Level `0` selects `'off'` when declared, and models with `reasoning_efforts: false` also accept level `0`. Quote `'off'` as a YAML key or string value. On pi-ai, `'off': null` omits the upstream effort field and `'off': none` sends the string `none`. DeepSeek accepts `'off'`, `low`, `high`, and `max`, with matching wire names and an optional null value for `'off'`.
 
 
-The following example uses synthetic model metadata. For a live account, supply the values qualified for the actual model.
+The following example uses synthetic model metadata. For a live account, supply the values qualified for the actual model. Houmao does not substitute hidden model-specific output limits; every model entry must declare an explicit positive `max_output_tokens` within its `context_window`. For long DeepSeek reasoning deployments with a 128k context window and a 56k (`57344`, `56 * 1024`) output budget, set `context_window: 131072` and `max_output_tokens: 57344`.
 
 ```yaml
 provider:
@@ -56,9 +56,13 @@ provider:
   api_key_env: DEEPSEEK_API_KEY
 models:
   - id: controlled
-    context_window: 8192
-    max_output_tokens: 128
-    reasoning_efforts: false
+    context_window: 131072
+    max_output_tokens: 57344
+    reasoning_efforts:
+      'off': 'off'
+      low: low
+      high: high
+      max: max
 skill_roots: []
 mcp_servers: []
 ```

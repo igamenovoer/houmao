@@ -8,6 +8,7 @@ import stat
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,12 +16,17 @@ import pytest
 
 import houmao.agents.realm_controller.backends.dsh_web as backend_module
 import houmao.agents.realm_controller.backends.dsh_web_file_mount as skill_mount_module
-from houmao.agents.realm_controller.backends.dsh_web import DshWebSession, DshWebSessionState
+from houmao.agents.realm_controller.backends.dsh_web import (
+    DshWebSession,
+    DshWebSessionState,
+    recover_dsh_web_prompt_result,
+)
 from houmao.agents.realm_controller.backends.dsh_web_client import DshWebError
 from houmao.agents.realm_controller.backends.dsh_web_file_mount import DshWebFileMount
 from houmao.agents.realm_controller.backends.dispatch_control import HeadlessDispatchControl
-from houmao.agents.realm_controller.errors import BackendExecutionError
+from houmao.agents.realm_controller.errors import BackendExecutionError, SessionManifestError
 from houmao.agents.realm_controller.models import LaunchPlan, RoleInjectionPlan
+from houmao.agents.realm_controller.runtime import RuntimeSessionController
 from houmao.gateway._access_storage import GatewayAccessError
 
 
@@ -706,3 +712,766 @@ def test_captured_service_identity_is_checked_before_native_authentication(
         session.refresh_common_plugins(5, expected_identity={"native_session_id": "old"})
     assert stale.value.code == "stale_identity"
     connect.assert_not_called()
+
+
+def _dsh_web_identity(**overrides: str) -> dict[str, Any]:
+    """Build a valid DSH Web execution identity mapping for backend tests."""
+
+    return {
+        "protocol_version": 1,
+        "agent_id": "agent-1",
+        "runtime_session_id": "runtime-1",
+        "generation": "gen-1",
+        "host_incarnation": "host-1",
+        "native_session_id": "native-1",
+        "agent_incarnation": "incarnation-1",
+        **overrides,
+    }
+
+
+def _make_prompt_session(tmp_path: Path) -> tuple[DshWebSession, dict[str, Any]]:
+    """Create a minimal bound DshWebSession ready for unit-tested prompt execution."""
+
+    identity = _dsh_web_identity()
+    session = DshWebSession()
+    session.m_manifest_path = tmp_path / "manifest.json"
+    session.m_state = DshWebSessionState(
+        origin="http://127.0.0.1:4321",
+        web_identity=identity,
+        bootstrap_path=str(tmp_path / "bootstrap.json"),
+        cookie_path=str(tmp_path / "cookie.json"),
+        control_path=str(tmp_path / "control.json"),
+        supervisor_pid=401,
+        supervisor_birth_token="proc:401",
+        tmux_session_name="owned-web",
+        evidence_path=str(tmp_path / "evidence.jsonl"),
+        working_directory=str(tmp_path),
+        native_pid=402,
+        native_birth_token="proc:402",
+    )
+    session.m_usage_service = Mock()
+    return session, identity
+
+
+def test_long_dsh_web_turn_survives_past_300s_with_unbounded_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default turn_timeout_seconds=None lets turns past 300s settle cleanly as completed."""
+
+    session, identity = _make_prompt_session(tmp_path)
+    now = [0.0]
+    polls = [0]
+
+    def fake_sleep(interval: float) -> None:
+        now[0] += max(interval, 150.0)
+
+    def receipt(_identity: dict[str, Any], operation: str) -> dict[str, Any]:
+        polls[0] += 1
+        if polls[0] < 4:
+            return {
+                "operation_id": operation,
+                "message_id": "msg-1",
+                "identity": identity,
+                "status": "claimed",
+                "turns": [1],
+                "claims": [{"turn": 1, "native_sequence": 1}],
+                "activity": {
+                    "phase": "thinking",
+                    "last_activity_at_utc": "2026-12-04T00:00:00Z",
+                    "activity_sequence": polls[0],
+                    "active_tool_count": 0,
+                    "thought_chunks_seen": polls[0],
+                    "message_chunks_seen": 0,
+                },
+            }
+        return {
+            "operation_id": operation,
+            "message_id": "msg-1",
+            "identity": identity,
+            "status": "terminal",
+            "turns": [1],
+            "claims": [{"turn": 1, "native_sequence": 1}],
+            "result": "completed",
+            "end_sequence": 5,
+            "activity": None,
+        }
+
+    client = Mock()
+    client.conversation.side_effect = [
+        {"current_cursor": 0},
+        {
+            "cursor": 5,
+            "has_more": False,
+            "entries": [
+                {
+                    "type": "assistant/message",
+                    "turn": 1,
+                    "native_sequence": 4,
+                    "content": [{"type": "text", "text": "completed after 450s"}],
+                }
+            ],
+        },
+    ]
+    client.prompt.return_value = {
+        "operation_id": "long-turn",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client.receipt.side_effect = receipt
+    session.m_client = client
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(backend_module.time, "sleep", fake_sleep)
+
+    events = session.send_web_prompt("solve slowly", turn_artifact_dir_name="long-turn")
+    assert now[0] >= 450.0
+    assert events[-1].kind == "done"
+    assert events[-1].payload is not None and events[-1].payload["outcome"] == "completed"
+    client.interrupt.assert_not_called()
+    turn_dir = tmp_path / "manifest.turn-artifacts" / "long-turn"
+    result_data = json.loads((turn_dir / "web-result.json").read_text())
+    assert result_data["outcome"] == "completed"
+    assert "activity" not in result_data["receipt"]
+
+
+@pytest.mark.parametrize("native_result", ["aborted", "interrupted"])
+def test_explicit_turn_timeout_cancels_first_and_settles_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_result: str
+) -> None:
+    """An expired turn_timeout_seconds cancels the captured turn and settles interrupted."""
+
+    session, identity = _make_prompt_session(tmp_path)
+    now = [0.0]
+    cancelled = [False]
+
+    def fake_sleep(interval: float) -> None:
+        now[0] += interval
+
+    def fake_interrupt(
+        _identity: dict[str, Any], *, turn_start_seq: int | None, operation_id: str | None = None
+    ) -> dict[str, Any]:
+        assert turn_start_seq == 12
+        assert operation_id == "timed-turn"
+        cancelled[0] = True
+        return {"interrupted": True, "removed": False}
+
+    def receipt(_identity: dict[str, Any], operation: str) -> dict[str, Any]:
+        if cancelled[0]:
+            return {
+                "operation_id": operation,
+                "message_id": "msg-1",
+                "identity": identity,
+                "status": "terminal",
+                "turns": [2],
+                "claims": [{"turn": 2, "native_sequence": 13}],
+                "result": native_result,
+                "end_sequence": 20,
+                "activity": None,
+            }
+        return {
+            "operation_id": operation,
+            "message_id": "msg-1",
+            "identity": identity,
+            "status": "claimed",
+            "turns": [2],
+            "claims": [{"turn": 2, "native_sequence": 13}],
+            "activity": {
+                "phase": "thinking",
+                "last_activity_at_utc": "2026-12-04T00:00:00Z",
+                "activity_sequence": 2,
+                "active_tool_count": 0,
+                "thought_chunks_seen": 1,
+                "message_chunks_seen": 0,
+            },
+        }
+
+    client = Mock()
+    client.conversation.side_effect = [
+        {"current_cursor": 10},
+        {"cursor": 20, "has_more": False, "entries": []},
+    ]
+    client.prompt.return_value = {
+        "operation_id": "timed-turn",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client.state.return_value = {"active_turn": {"turn": 2, "start_sequence": 12}}
+    client.receipt.side_effect = receipt
+    client.interrupt.side_effect = fake_interrupt
+    session.m_client = client
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(backend_module.time, "sleep", fake_sleep)
+
+    events = session.send_web_prompt(
+        "bounded task", turn_artifact_dir_name="timed-turn", turn_timeout_seconds=0.3
+    )
+    client.interrupt.assert_called_once_with(identity, turn_start_seq=12, operation_id="timed-turn")
+    assert events[-1].kind == "done"
+    assert events[-1].payload is not None and events[-1].payload["outcome"] == "interrupted"
+    timeout_events = [
+        e
+        for e in events
+        if e.kind == "status" and (e.payload or {}).get("timeout_reason") == "turn_timeout"
+    ]
+    assert len(timeout_events) == 1
+    assert timeout_events[0].payload is not None
+    assert timeout_events[0].payload["timeout_seconds"] == 0.3
+    result_file = tmp_path / "manifest.turn-artifacts" / "timed-turn" / "web-result.json"
+    assert json.loads(result_file.read_text())["outcome"] == "interrupted"
+
+
+def test_inactivity_timeout_pauses_during_tools_and_permissions_then_cancels_on_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active tools and pending interactions pause inactivity; silence past budget cancels first."""
+
+    session, identity = _make_prompt_session(tmp_path)
+    now = [0.0]
+    step = [0]
+    cancelled = [False]
+
+    def fake_sleep(interval: float) -> None:
+        now[0] += interval
+
+    def fake_interrupt(
+        _identity: dict[str, Any], *, turn_start_seq: int | None, operation_id: str | None = None
+    ) -> dict[str, Any]:
+        assert turn_start_seq == 5
+        assert operation_id == "inactivity-turn"
+        cancelled[0] = True
+        return {"interrupted": True, "removed": False}
+
+    # Timeline (inactivity_timeout_seconds = 1.0):
+    # polls 1..8: tool_running (active_tool_count=1) across > 2.0s -> must NOT cancel
+    # polls 9..16: awaiting_permission (active_tool_count=0) across > 2.0s -> must NOT cancel
+    # poll 17: thinking (unpaused) resets anchor at now
+    # polls 18+: stalled thinking with unchanged activity_sequence -> cancels after 1.0s
+    def receipt(_identity: dict[str, Any], operation: str) -> dict[str, Any]:
+        step[0] += 1
+        if cancelled[0]:
+            return {
+                "operation_id": operation,
+                "message_id": "msg-1",
+                "identity": identity,
+                "status": "terminal",
+                "turns": [1],
+                "claims": [{"turn": 1, "native_sequence": 6}],
+                "result": "aborted",
+                "end_sequence": 10,
+                "activity": None,
+            }
+        if step[0] <= 8:
+            now[0] += 0.3
+            act = {
+                "phase": "tool_running",
+                "last_activity_at_utc": "2026-12-04T00:00:00Z",
+                "activity_sequence": 2,
+                "active_tool_count": 1,
+                "thought_chunks_seen": 1,
+                "message_chunks_seen": 0,
+            }
+        elif step[0] <= 16:
+            now[0] += 0.3
+            act = {
+                "phase": "awaiting_permission",
+                "last_activity_at_utc": "2026-12-04T00:00:01Z",
+                "activity_sequence": 3,
+                "active_tool_count": 0,
+                "thought_chunks_seen": 1,
+                "message_chunks_seen": 0,
+            }
+        else:
+            act = {
+                "phase": "thinking",
+                "last_activity_at_utc": "2026-12-04T00:00:02Z",
+                "activity_sequence": 4,
+                "active_tool_count": 0,
+                "thought_chunks_seen": 1,
+                "message_chunks_seen": 0,
+            }
+        return {
+            "operation_id": operation,
+            "message_id": "msg-1",
+            "identity": identity,
+            "status": "claimed",
+            "turns": [1],
+            "claims": [{"turn": 1, "native_sequence": 6}],
+            "activity": act,
+        }
+
+    client = Mock()
+    client.conversation.side_effect = [
+        {"current_cursor": 4},
+        {"cursor": 10, "has_more": False, "entries": []},
+    ]
+    client.prompt.return_value = {
+        "operation_id": "inactivity-turn",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client.state.return_value = {"active_turn": {"turn": 1, "start_sequence": 5}}
+    client.receipt.side_effect = receipt
+    client.interrupt.side_effect = fake_interrupt
+    session.m_client = client
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(backend_module.time, "sleep", fake_sleep)
+
+    events = session.send_web_prompt(
+        "tool then stall",
+        turn_artifact_dir_name="inactivity-turn",
+        inactivity_timeout_seconds=1.0,
+    )
+    assert step[0] > 17
+    client.interrupt.assert_called_once()
+    timeout_events = [
+        e
+        for e in events
+        if e.kind == "status" and (e.payload or {}).get("timeout_reason") == "inactivity_timeout"
+    ]
+    assert len(timeout_events) == 1
+    assert events[-1].payload is not None and events[-1].payload["outcome"] == "interrupted"
+
+
+def test_unsettled_timeout_cancellation_degrades_to_uncertain_after_settlement_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When native cancel never settles within 20s, degrade to outcome_uncertain without replay."""
+
+    session, identity = _make_prompt_session(tmp_path)
+    now = [0.0]
+
+    def fake_sleep(interval: float) -> None:
+        now[0] += max(interval, 5.0)
+
+    client = Mock()
+    client.conversation.return_value = {"current_cursor": 0}
+    client.prompt.return_value = {
+        "operation_id": "stuck-cancel",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client.state.return_value = {"active_turn": {"turn": 1, "start_sequence": 1}}
+    client.receipt.return_value = {
+        "operation_id": "stuck-cancel",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "claimed",
+        "turns": [1],
+        "claims": [{"turn": 1, "native_sequence": 2}],
+        "activity": {
+            "phase": "cancelling",
+            "last_activity_at_utc": "2026-12-04T00:00:00Z",
+            "activity_sequence": 2,
+            "active_tool_count": 0,
+            "thought_chunks_seen": 0,
+            "message_chunks_seen": 0,
+        },
+    }
+    client.interrupt.return_value = {"interrupted": True, "removed": False}
+    session.m_client = client
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(backend_module.time, "sleep", fake_sleep)
+
+    with pytest.raises(DshWebError) as exc_info:
+        session.send_web_prompt(
+            "stuck", turn_artifact_dir_name="stuck-cancel", turn_timeout_seconds=0.5
+        )
+    assert exc_info.value.code == "outcome_uncertain"
+    assert now[0] >= 20.5
+    client.prompt.assert_called_once()
+    client.interrupt.assert_called_once()
+    turn_dir = tmp_path / "manifest.turn-artifacts" / "stuck-cancel"
+    assert not (turn_dir / "web-result.json").exists()
+    assert json.loads((turn_dir / "web-error.json").read_text())["outcome"] == "uncertain"
+
+
+@pytest.mark.parametrize("bad_value", [0, -5, float("nan"), float("inf"), True])
+def test_invalid_dsh_web_timeouts_fail_before_dispatch(tmp_path: Path, bad_value: Any) -> None:
+    """Invalid turn or inactivity timeouts fail validation before creating attempts or calling RPC."""
+
+    session, _identity = _make_prompt_session(tmp_path)
+    session.m_client = Mock()
+    with pytest.raises(DshWebError) as first:
+        session.send_web_prompt(
+            "hello", turn_artifact_dir_name="bad-turn", turn_timeout_seconds=bad_value
+        )
+    assert first.value.code == "invalid_request"
+    with pytest.raises(DshWebError) as second:
+        session.send_web_prompt(
+            "hello", turn_artifact_dir_name="bad-inact", inactivity_timeout_seconds=bad_value
+        )
+    assert second.value.code == "invalid_request"
+    session.m_client.prompt.assert_not_called()
+    assert not (tmp_path / "manifest.turn-artifacts").exists()
+
+
+def test_adaptive_polling_and_change_gated_receipt_writes_and_host_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unchanged receipts step sleep from 0.1s to 0.25s, avoid disk rewrites, and detect host exit."""
+
+    session, identity = _make_prompt_session(tmp_path)
+    sleeps: list[float] = []
+    receipt_writes: list[dict[str, Any]] = []
+    real_write = backend_module.write_usage_json
+
+    def tracking_write(path: Path, payload: dict[str, Any]) -> None:
+        if path.name == "web-receipt.json":
+            receipt_writes.append(dict(payload))
+        real_write(path, payload)
+
+    polls = [0]
+
+    def receipt(_identity: dict[str, Any], operation: str) -> dict[str, Any]:
+        polls[0] += 1
+        if polls[0] <= 5:
+            return {
+                "operation_id": operation,
+                "message_id": "msg-1",
+                "identity": identity,
+                "status": "claimed",
+                "turns": [1],
+                "claims": [{"turn": 1, "native_sequence": 1}],
+                "activity": {
+                    "phase": "thinking",
+                    "last_activity_at_utc": "2026-12-04T00:00:00Z",
+                    "activity_sequence": 2,
+                    "active_tool_count": 0,
+                    "thought_chunks_seen": 1,
+                    "message_chunks_seen": 0,
+                },
+            }
+        if polls[0] == 6:
+            return {
+                "operation_id": operation,
+                "message_id": "msg-1",
+                "identity": identity,
+                "status": "claimed",
+                "turns": [1],
+                "claims": [{"turn": 1, "native_sequence": 1}],
+                "activity": {
+                    "phase": "responding",
+                    "last_activity_at_utc": "2026-12-04T00:00:01Z",
+                    "activity_sequence": 3,
+                    "active_tool_count": 0,
+                    "thought_chunks_seen": 1,
+                    "message_chunks_seen": 1,
+                },
+            }
+        return {
+            "operation_id": operation,
+            "message_id": "msg-1",
+            "identity": identity,
+            "status": "terminal",
+            "turns": [1],
+            "claims": [{"turn": 1, "native_sequence": 1}],
+            "result": "completed",
+            "end_sequence": 4,
+            "activity": None,
+        }
+
+    client = Mock()
+    client.conversation.side_effect = [
+        {"current_cursor": 0},
+        {"cursor": 4, "has_more": False, "entries": []},
+    ]
+    client.prompt.return_value = {
+        "operation_id": "poll-opt",
+        "message_id": "msg-1",
+        "identity": identity,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client.receipt.side_effect = receipt
+    session.m_client = client
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module, "write_usage_json", tracking_write)
+    monkeypatch.setattr(backend_module.time, "sleep", lambda interval: sleeps.append(interval))
+
+    session.send_web_prompt("steady work", turn_artifact_dir_name="poll-opt")
+    # 3 material transitions: initial prepared -> claimed -> terminal (not 8 writes!)
+    assert [row["status"] for row in receipt_writes] == ["prepared", "claimed", "terminal"]
+    assert all("activity" not in row for row in receipt_writes)
+    # Adaptive cadence: poll1 material change (0.1), poll2..5 unchanged (0.1, 0.15, 0.2, 0.25), poll6 activity change (0.1)
+    assert sleeps == [0.1, 0.1, 0.15, 0.2, 0.25, 0.1]
+
+    # Now verify owner_process_has_exited stops polling immediately with clear diagnostic.
+    session2, identity2 = _make_prompt_session(tmp_path / "dead")
+    (tmp_path / "dead").mkdir()
+    client2 = Mock()
+    client2.conversation.return_value = {"current_cursor": 0}
+    client2.prompt.return_value = {
+        "operation_id": "dead-host",
+        "message_id": "msg-2",
+        "identity": identity2,
+        "status": "prepared",
+        "turns": [],
+        "claims": [],
+    }
+    client2.receipt.return_value = {
+        "operation_id": "dead-host",
+        "message_id": "msg-2",
+        "identity": identity2,
+        "status": "claimed",
+        "turns": [1],
+        "claims": [{"turn": 1, "native_sequence": 1}],
+        "activity": None,
+    }
+    session2.m_client = client2
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: True)
+    with pytest.raises(DshWebError, match="host exited") as dead_exc:
+        session2.send_web_prompt("hello", turn_artifact_dir_name="dead-host")
+    assert dead_exc.value.code == "outcome_uncertain"
+
+
+def test_native_dispatch_setup_restores_missing_ancestor_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root native-dispatch preparation reuses native_identity traversal helpers."""
+
+    run_dir = tmp_path / "run"
+    runtime_dir = run_dir / "runtime"
+    home_dir = runtime_dir / "homes" / "dsh"
+    home_dir.mkdir(parents=True)
+    run_dir.chmod(0o700)
+    runtime_dir.chmod(0o700)
+
+    session, identity = _make_prompt_session(runtime_dir)
+    session.m_plan = LaunchPlan(
+        backend="dsh_web",
+        tool="dsh",
+        executable="dsh",
+        args=[],
+        working_directory=tmp_path,
+        home_path=home_dir,
+        home_env_var="DSH_HOME",
+        env={"NATIVE_PROCESS_UID": "2001", "NATIVE_PROCESS_GID": "2001"},
+        env_var_names=[],
+        role_injection=RoleInjectionPlan(
+            method="native_home_system_prompt", role_name="r", prompt=""
+        ),
+    )
+    control = HeadlessDispatchControl.from_callbacks(
+        allowed=lambda: True, confirmed=lambda: None, deadline=time.monotonic() + 30
+    )
+    session.configure_request_dispatch(control)
+    client = Mock()
+    client.conversation.return_value = {"current_cursor": 0}
+    client.prompt.side_effect = DshWebError("not_ready", "Refused before turn")
+    session.m_client = client
+    monkeypatch.setattr(backend_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(backend_module.os, "chown", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        control, "prepare_bridge_permission", lambda *_args, **_kwargs: runtime_dir / "perm.json"
+    )
+
+    with pytest.raises(DshWebError, match="not_ready"):
+        session.send_web_prompt("hello", turn_artifact_dir_name="dispatch-check")
+    assert stat.S_IMODE(run_dir.stat().st_mode) == 0o711
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == 0o711
+
+
+def test_recover_dsh_web_prompt_result_from_live_host_and_persisted_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery materializes web-result.json from live or persisted proof and rejects mismatches."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    bootstrap = tmp_path / "bootstrap.json"
+    origin = "http://127.0.0.1:4321"
+    bootstrap.write_text(json.dumps({"version": 1, "origin": origin, "launch_token": "tok"}))
+    bootstrap.chmod(0o600)
+    identity = _dsh_web_identity()
+    manifest_path = tmp_path / "manifest.json"
+    manifest_payload = {
+        "backend": "dsh_web",
+        "registry_generation_id": identity["generation"],
+        "working_directory": str(tmp_path),
+        "launch_plan": {"home_selector": {"home_path": str(home)}},
+        "backend_state": {
+            "origin": origin,
+            "web_identity": identity,
+            "bootstrap_path": str(bootstrap),
+            "cookie_path": str(tmp_path / "cookie.json"),
+            "control_path": str(tmp_path / "control.json"),
+            "supervisor_pid": 401,
+            "supervisor_birth_token": "proc:401",
+            "tmux_session_name": "owned",
+            "evidence_path": str(tmp_path / "evidence.jsonl"),
+            "working_directory": str(tmp_path),
+            "native_pid": 402,
+            "native_birth_token": "proc:402",
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest_payload))
+
+    # Case 1: Live host provides terminal receipt.
+    live_dir = tmp_path / "manifest.turn-artifacts" / "req-live"
+    live_dir.mkdir(parents=True)
+    (live_dir / "web-attempt.json").write_text(
+        json.dumps({"version": 1, "operation_id": "req-live", "identity": identity})
+    )
+    live_receipt = {
+        "operation_id": "req-live",
+        "message_id": "msg-live",
+        "identity": identity,
+        "status": "terminal",
+        "turns": [3],
+        "claims": [{"turn": 3, "native_sequence": 9}],
+        "result": "completed",
+        "end_sequence": 12,
+        "activity": None,
+    }
+    peer = Mock(receipt=Mock(return_value=live_receipt))
+    usage_mock = Mock()
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: False)
+    monkeypatch.setattr(backend_module, "_dispatch_origin_birth_token", lambda _: "proc:401")
+    monkeypatch.setattr(backend_module, "owns_ipv4_web_listener", lambda *_: True)
+    monkeypatch.setattr(backend_module.DshWebClient, "from_connection", Mock(return_value=peer))
+    monkeypatch.setattr(backend_module.UsageService, "from_manifest", Mock(return_value=usage_mock))
+
+    recover_dsh_web_prompt_result(manifest_path, identity["generation"], "req-live")
+    recovered = json.loads((live_dir / "web-result.json").read_text())
+    assert recovered["outcome"] == "completed"
+    assert recovered["receipt"]["turns"] == [3]
+    assert "activity" not in recovered["receipt"]
+    peer.prompt.assert_not_called()
+    usage_mock.settle_dsh_web_turn.assert_called_once()
+    usage_mock.reconcile_dsh_web.assert_called_once()
+
+    # Case 2: Host exited, persisted houmao-web-receipts.json has terminal interrupted receipt.
+    disk_dir = tmp_path / "manifest.turn-artifacts" / "req-disk"
+    disk_dir.mkdir(parents=True)
+    (disk_dir / "web-attempt.json").write_text(
+        json.dumps({"version": 1, "operation_id": "req-disk", "identity": identity})
+    )
+    (home / "houmao-web-receipts.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "receipts": [
+                    {
+                        "operation_id": "req-disk",
+                        "message_id": "msg-disk",
+                        "identity": identity,
+                        "status": "terminal",
+                        "turns": [4],
+                        "claims": [{"turn": 4, "native_sequence": 14}],
+                        "result": "interrupted",
+                        "end_sequence": 19,
+                    },
+                    {
+                        "operation_id": "req-incomplete",
+                        "message_id": "msg-inc",
+                        "identity": identity,
+                        "status": "terminal",
+                        "turns": [],
+                        "claims": [],
+                        "result": "completed",
+                    },
+                ],
+                "history": [],
+                "sequence": 1,
+            }
+        )
+    )
+    monkeypatch.setattr(backend_module, "owner_process_has_exited", lambda *_: True)
+    recover_dsh_web_prompt_result(manifest_path, identity["generation"], "req-disk")
+    disk_recovered = json.loads((disk_dir / "web-result.json").read_text())
+    assert disk_recovered["outcome"] == "interrupted"
+    assert disk_recovered["receipt"]["turns"] == [4]
+
+    # Case 3: Completed receipt with empty turns or wrong generation must be rejected.
+    bad_dir = tmp_path / "manifest.turn-artifacts" / "req-incomplete"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "web-attempt.json").write_text(
+        json.dumps({"version": 1, "operation_id": "req-incomplete", "identity": identity})
+    )
+    recover_dsh_web_prompt_result(manifest_path, identity["generation"], "req-incomplete")
+    assert not (bad_dir / "web-result.json").exists()
+    recover_dsh_web_prompt_result(manifest_path, "wrong-gen", "req-disk")
+
+
+def test_runtime_controller_forwards_dsh_web_timeouts_and_rejects_tui_headless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RuntimeSessionController forwards DSH Web timeouts and rejects unsupported modes/values."""
+
+    session, _identity = _make_prompt_session(tmp_path)
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session,
+        "send_web_prompt",
+        lambda prompt, **kwargs: recorded.append({"prompt": prompt, **kwargs}) or [],
+    )
+    plan = LaunchPlan(
+        backend="dsh_web",
+        tool="dsh",
+        executable="dsh",
+        args=[],
+        working_directory=tmp_path,
+        home_path=tmp_path / "home",
+        home_env_var="DSH_HOME",
+        env={},
+        env_var_names=[],
+        role_injection=RoleInjectionPlan(
+            method="native_home_system_prompt", role_name="r", prompt=""
+        ),
+    )
+    controller = RuntimeSessionController(
+        launch_plan=plan,
+        role_name="r",
+        brain_manifest_path=tmp_path / "brain.yaml",
+        manifest_path=tmp_path / "manifest.json",
+        backend_session=session,
+    )
+    monkeypatch.setattr(controller, "persist_manifest", lambda **_: None)
+    controller.send_prompt(
+        "long prompt", turn_timeout_seconds=120.0, inactivity_timeout_seconds=30.0
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["turn_timeout_seconds"] == 120.0
+    assert recorded[0]["inactivity_timeout_seconds"] == 30.0
+
+    with pytest.raises(SessionManifestError, match="turn_timeout_seconds"):
+        controller.send_web_prompt("bad", turn_timeout_seconds=0)
+
+    headless_controller = RuntimeSessionController(
+        launch_plan=LaunchPlan(
+            backend="dsh_headless",
+            tool="dsh",
+            executable="dsh",
+            args=[],
+            working_directory=tmp_path,
+            home_path=tmp_path / "home",
+            home_env_var="DSH_HOME",
+            env={},
+            env_var_names=[],
+            role_injection=RoleInjectionPlan(
+                method="native_home_system_prompt", role_name="r", prompt=""
+            ),
+        ),
+        role_name="r",
+        brain_manifest_path=tmp_path / "brain.yaml",
+        manifest_path=tmp_path / "manifest2.json",
+        backend_session=Mock(),
+    )
+    with pytest.raises(SessionManifestError, match="supported only for service and Web"):
+        headless_controller.send_prompt("hello", turn_timeout_seconds=60.0)

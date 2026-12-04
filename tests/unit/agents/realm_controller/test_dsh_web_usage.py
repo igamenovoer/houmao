@@ -345,3 +345,104 @@ def test_uncertain_transport_loss_stays_pending_and_definitive_refusal_has_no_ch
     record = service.get_usage().records[0]
     assert record.turn_id == "refused" and record.outcome == "failed"
     assert record.token_usage.total_tokens.value is None
+
+
+def test_56k_single_step_assistant_journal_row_ingests_cleanly_without_content(
+    tmp_path: Path,
+) -> None:
+    """Ingest a ~56k-token (~250 KB) single-step DSH row cleanly within the 4 MiB row limit."""
+
+    from houmao.agents.realm_controller.usage_adapters.dsh import DSH_MAX_JOURNAL_ROW_BYTES
+
+    service = _service(tmp_path)
+    service.begin_dsh_web_turn(operation_id="long-56k", turn_index=1)
+    large_reasoning = "R" * 160_000 + " PRIVATE_REASONING_BODY"
+    large_answer = "A" * 90_000 + " PRIVATE_ANSWER_BODY"
+    path = tmp_path / "home" / "sessions" / "workspace" / "native-1" / "session.v4.jsonl"
+    message_row = _row(
+        3,
+        "assistant/message",
+        {
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "id": "msg-56k",
+                "role": "assistant",
+                "source": {
+                    "kind": "model",
+                    "provider": "deepseek-official",
+                    "model": "deepseek-reasoner",
+                },
+                "content": [
+                    {"type": "reasoning", "text": large_reasoning},
+                    {"type": "text", "text": large_answer},
+                ],
+            },
+            "usage": {
+                "inputTokens": 12000,
+                "outputTokens": 57344,
+                "reasoningTokens": 32768,
+                "totalTokens": 69344,
+            },
+            "interrupted": False,
+        },
+    )
+    encoded_row = (json.dumps(message_row) + "\n").encode("utf-8")
+    assert 250_000 <= len(encoded_row) < DSH_MAX_JOURNAL_ROW_BYTES
+    rows = [
+        _header(),
+        _row(0, "turn/start", {"turn": 1}),
+        _row(
+            1,
+            "user/message",
+            {
+                "id": "input-56k",
+                "source": {"kind": "user"},
+                "role": "user",
+                "content": [{"type": "text", "text": "PRIVATE PROMPT"}],
+            },
+        ),
+        _row(2, "step/start", {"turn": 1, "step": 1}),
+        message_row,
+        _row(4, "step/end", {"turn": 1, "step": 1}),
+        _row(5, "turn/end", {"turn": 1, "reason": {"kind": "completed"}}),
+    ]
+    _write(path, rows)
+    fields = {
+        "identity": _identity(),
+        "observed_at_utc": "2026-11-16T00:00:00Z",
+        "turn": 1,
+    }
+    _write(
+        tmp_path / "evidence.jsonl",
+        [
+            {**fields, "sequence": 0, "event": "turn/start", "native_sequence": 0},
+            {
+                **fields,
+                "sequence": 1,
+                "event": "inbox/claimed",
+                "native_sequence": 1,
+                "message_id": "input-56k",
+                "operation_id": "long-56k",
+            },
+            {**fields, "sequence": 2, "event": "turn/end", "native_sequence": 5},
+        ],
+    )
+    service.settle_dsh_web_turn(
+        operation_id="long-56k", receipt={"turns": [1]}, outcome="completed"
+    )
+    service.reconcile_dsh_web()
+    records = service.get_usage().records
+    assert len(records) == 1
+    record = records[0]
+    assert record.turn_id == "long-56k"
+    assert record.outcome == "completed"
+    assert record.token_usage.input_tokens.value == 12000
+    assert record.token_usage.output_tokens.value == 57344
+    assert record.token_usage.reasoning_output_tokens.value == 32768
+    assert record.token_usage.total_tokens.value == 69344
+    dumped_observations = json.dumps(
+        [item.model_dump() for item in service.store.list_observations()]
+    )
+    assert "PRIVATE_REASONING_BODY" not in dumped_observations
+    assert "PRIVATE_ANSWER_BODY" not in dumped_observations

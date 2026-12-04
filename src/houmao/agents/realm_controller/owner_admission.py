@@ -902,6 +902,17 @@ def _read_native_terminal(
                 result = exact_web_prompt_result(
                     attempt.turn_dir, attempt.request_id, attempt.generation_id
                 )
+            elif result is None and manifest.backend == "dsh_web":
+                from houmao.agents.realm_controller.backends.dsh_web import (
+                    recover_dsh_web_prompt_result,
+                )
+
+                recover_dsh_web_prompt_result(
+                    attempt.manifest_path, attempt.generation_id, attempt.request_id
+                )
+                result = exact_web_prompt_result(
+                    attempt.turn_dir, attempt.request_id, attempt.generation_id
+                )
             expected = GatewayWebExecutionIdentityV1.model_validate(
                 manifest.backend_state.get("web_identity")
             )

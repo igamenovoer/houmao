@@ -23,7 +23,7 @@ from houmao.agents.realm_controller.backends.kimi_web import (
     recover_kimi_web_prompt_result,
 )
 from houmao.agents.realm_controller.backends.kimi_web_client import KimiWebClient
-from houmao.agents.realm_controller.errors import BackendExecutionError
+from houmao.agents.realm_controller.errors import BackendExecutionError, SessionManifestError
 from houmao.agents.realm_controller.gateway_models import GatewayAttachBackendMetadataWebV1
 from houmao.agents.realm_controller.models import (
     LaunchPlan,
@@ -564,14 +564,12 @@ def test_reports_native_queue_receipt_before_settlement(
     assert terminal["outcome"] == "completed"
 
 
-@pytest.mark.parametrize("completion_timeout", [None, 300.0])
 def test_controller_waits_for_a_long_kimi_turn(
     web: tuple[KimiWebSession, _Native],
     web_startup_plan: LaunchPlan,
     monkeypatch: pytest.MonkeyPatch,
-    completion_timeout: float | None,
 ) -> None:
-    """Let a six-minute native turn complete unless the caller requested an earlier return."""
+    """Let a six-minute native turn complete by default when turn_timeout_seconds is unset."""
 
     adapter, native = web
     controller = RuntimeSessionController(
@@ -599,20 +597,157 @@ def test_controller_waits_for_a_long_kimi_turn(
 
     clock = SimpleNamespace(monotonic=lambda: now, sleep=finish_turn)
     monkeypatch.setattr(f"{module}.time", clock)
-    if completion_timeout is None:
-        events = controller.send_prompt("optimize", turn_artifact_dir_name="long")
-        assert events[-1].payload and events[-1].payload["outcome"] == "completed"
-    else:
-        with pytest.raises(DshWebError, match="outcome_uncertain"):
-            controller.send_web_prompt(
-                "optimize", turn_artifact_dir_name="long", timeout_seconds=completion_timeout
-            )
-        adapter.recover_web_prompt_result("long")
+    events = controller.send_prompt("optimize", turn_artifact_dir_name="long")
+    assert events[-1].payload and events[-1].payload["outcome"] == "completed"
     result = adapter.manifest_path.parent / "manifest.turn-artifacts/long/web-result.json"
     assert json.loads(result.read_bytes())["assistant_text"] == "exact managed text"
     assert [call for call in native.m_calls if call[0] == "POST"] == [
         ("POST", "/sessions/session_selected/prompts")
     ]
+
+
+def test_kimi_web_explicit_turn_timeout_cancels_first_and_settles_interrupted(
+    web: tuple[KimiWebSession, _Native],
+    web_startup_plan: LaunchPlan,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit turn_timeout_seconds aborts the exact active prompt and settles interrupted."""
+
+    adapter, native = web
+    controller = RuntimeSessionController(
+        launch_plan=web_startup_plan,
+        role_name="r",
+        brain_manifest_path=adapter.manifest_path.parent / "brain.yaml",
+        manifest_path=adapter.manifest_path,
+        backend_session=adapter,
+    )
+    monkeypatch.setattr(controller, "persist_manifest", lambda **_: None)
+    module = "houmao.agents.realm_controller.backends.kimi_web"
+    monkeypatch.setattr(f"{module}.owner_process_has_exited", lambda *_: False)
+    now = [0.0]
+    active_prompt_id: list[str] = []
+
+    def start_only(prompt_id: str, turn: int, _text: str) -> None:
+        if prompt_id == "browser_prompt":
+            _Native.write_turn(native, prompt_id, turn, "unrelated")
+            return
+        native.m_busy = True
+        active_prompt_id.append(prompt_id)
+        native.append({"type": "turn.prompt", "promptId": prompt_id, "turnId": turn})
+
+    original_request = native.request
+
+    def request_with_abort_settlement(
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        reply = original_request(method, path, body, before_send=before_send)
+        if method == "POST" and path.endswith(":abort") and reply.get("aborted") is True:
+            native.m_busy = False
+            native.append(
+                {"type": "turn.ended", "turnId": 1, "reason": "cancelled"},
+                {"type": "prompt.aborted", "promptId": active_prompt_id[0], "reason": "cancelled"},
+            )
+        return reply
+
+    monkeypatch.setattr(native, "write_turn", start_only)
+    monkeypatch.setattr(native, "request", request_with_abort_settlement)
+    monkeypatch.setattr(
+        f"{module}.time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda interval: now.__setitem__(0, now[0] + interval),
+        ),
+    )
+
+    events = controller.send_web_prompt(
+        "bounded kimi", turn_artifact_dir_name="timed-kimi", turn_timeout_seconds=0.3
+    )
+    assert events[-1].kind == "done"
+    assert events[-1].payload is not None and events[-1].payload["outcome"] == "interrupted"
+    timeout_events = [
+        e
+        for e in events
+        if e.kind == "status" and (e.payload or {}).get("timeout_reason") == "turn_timeout"
+    ]
+    assert len(timeout_events) == 1
+    assert timeout_events[0].payload is not None
+    assert timeout_events[0].payload["timeout_seconds"] == 0.3
+    posts = [path for method, path in native.m_calls if method == "POST"]
+    assert posts == [
+        "/sessions/session_selected/prompts",
+        f"/sessions/session_selected/prompts/{active_prompt_id[0]}:abort",
+    ]
+    result = adapter.manifest_path.parent / "manifest.turn-artifacts/timed-kimi/web-result.json"
+    assert json.loads(result.read_text())["outcome"] == "interrupted"
+
+
+def test_kimi_web_unsettled_timeout_cancel_degrades_to_uncertain_without_replay(
+    web: tuple[KimiWebSession, _Native],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Kimi accepts abort but never closes within 20s, degrade to outcome_uncertain."""
+
+    adapter, native = web
+    module = "houmao.agents.realm_controller.backends.kimi_web"
+    monkeypatch.setattr(f"{module}.owner_process_has_exited", lambda *_: False)
+    now = [0.0]
+
+    def start_only(prompt_id: str, turn: int, _text: str) -> None:
+        if prompt_id == "browser_prompt":
+            _Native.write_turn(native, prompt_id, turn, "unrelated")
+            return
+        native.m_busy = True
+        native.append({"type": "turn.prompt", "promptId": prompt_id, "turnId": turn})
+
+    monkeypatch.setattr(native, "write_turn", start_only)
+    monkeypatch.setattr(
+        f"{module}.time",
+        SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda interval: now.__setitem__(0, now[0] + max(interval, 5.0)),
+        ),
+    )
+
+    with pytest.raises(DshWebError, match="outcome_uncertain"):
+        adapter.send_web_prompt(
+            "stuck kimi", turn_artifact_dir_name="stuck-kimi", turn_timeout_seconds=0.2
+        )
+    assert now[0] >= 20.2
+    posts = [path for method, path in native.m_calls if method == "POST"]
+    assert len(posts) == 2
+    assert posts[0] == "/sessions/session_selected/prompts"
+    assert posts[1].endswith(":abort")
+
+
+def test_kimi_web_rejects_inactivity_timeout_and_invalid_turn_timeout_before_dispatch(
+    web: tuple[KimiWebSession, _Native],
+    web_startup_plan: LaunchPlan,
+) -> None:
+    """Inactivity timeout overrides and invalid turn timeouts fail explicitly before dispatch."""
+
+    adapter, native = web
+    controller = RuntimeSessionController(
+        launch_plan=web_startup_plan,
+        role_name="r",
+        brain_manifest_path=adapter.manifest_path.parent / "brain.yaml",
+        manifest_path=adapter.manifest_path,
+        backend_session=adapter,
+    )
+    with pytest.raises(SessionManifestError, match="not supported for Kimi Web"):
+        controller.send_prompt("hello", inactivity_timeout_seconds=30.0)
+    with pytest.raises(SessionManifestError, match="not supported for Kimi Web"):
+        controller.send_web_prompt("hello", inactivity_timeout_seconds=30.0)
+    for bad in (0, -5, float("nan"), True):
+        with pytest.raises(SessionManifestError, match="turn_timeout_seconds"):
+            controller.send_web_prompt("hello", turn_timeout_seconds=bad)  # type: ignore[arg-type]
+        with pytest.raises(DshWebError) as exc_info:
+            adapter.send_web_prompt("hello", turn_timeout_seconds=bad)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_request"
+    assert native.m_calls == []
 
 
 def test_wait_ends_if_bound_kimi_host_exits_without_a_result(

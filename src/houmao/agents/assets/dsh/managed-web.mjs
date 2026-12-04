@@ -12,6 +12,7 @@ export const name = 'houmao-managed-web';
 export const inject = ['agents', 'sessions', 'agentPresets', 'llm', 'systemPrompt', 'sessionPersistence', 'sessionQuery', 'connection', 'webServer', 'typertGateway', 'attachments', 'permissionPresets', 'workspaceRegistry'];
 const VERSION = 1;
 const IDENTITY_KEYS = ['agent_id', 'runtime_session_id', 'generation', 'host_incarnation', 'native_session_id', 'agent_incarnation'];
+const MAX_TRACKED_TOOL_IDS = 128;
 
 /** Validate private authority before registering any routes. */
 function controlFrom(path) {
@@ -142,6 +143,7 @@ export function apply(ctx, config) {
   let browserEntryScript;
   let abandoned = new Set();
   let lastTurn = null;
+  let turnActivity = null;
   const claimedInputs = new Map();
   const observedTurnStarts = new Set();
   if (control.roleFile) {
@@ -199,6 +201,75 @@ export function apply(ctx, config) {
     if (!Array.isArray(nextTurn) || !Array.isArray(nextStep) || typeof agent.inbox.hasPending !== 'boolean' || agent.inbox.hasPending !== (nextTurn.length + nextStep.length > 0)) fail('unknown_state', 'Native pending-input state unavailable');
     return {nextTurn, nextStep, hasPending: nextTurn.length + nextStep.length > 0};
   };
+  const initTurnActivity = (turn, phase = 'starting') => {
+    turnActivity = {
+      turn: Number.isSafeInteger(turn) ? turn : null,
+      phase,
+      last_activity_at_utc: new Date().toISOString(),
+      activity_sequence: 1,
+      activeToolIds: new Set(),
+      thought_chunks_seen: 0,
+      message_chunks_seen: 0,
+      pendingInteractionSeen: false,
+    };
+  };
+  const touchTurnActivity = () => {
+    if (turnActivity === null) return;
+    turnActivity.activity_sequence += 1;
+    turnActivity.last_activity_at_utc = new Date().toISOString();
+  };
+  const recordToolStarted = rawId => {
+    if (turnActivity === null) return;
+    const normalized = typeof rawId === 'string' && rawId.trim()
+      ? rawId.trim()
+      : `tool-${turnActivity.activity_sequence + 1}`;
+    if (!turnActivity.activeToolIds.has(normalized)) {
+      while (turnActivity.activeToolIds.size >= MAX_TRACKED_TOOL_IDS) {
+        const oldest = turnActivity.activeToolIds.values().next().value;
+        if (oldest === undefined) break;
+        turnActivity.activeToolIds.delete(oldest);
+      }
+      turnActivity.activeToolIds.add(normalized);
+    }
+    if (turnActivity.phase !== 'cancelling') turnActivity.phase = 'tool_running';
+    touchTurnActivity();
+  };
+  const recordToolFinished = rawId => {
+    if (turnActivity === null) return;
+    if (typeof rawId === 'string' && rawId.trim()) {
+      turnActivity.activeToolIds.delete(rawId.trim());
+    } else if (turnActivity.activeToolIds.size > 0) {
+      const oldest = turnActivity.activeToolIds.values().next().value;
+      if (oldest !== undefined) turnActivity.activeToolIds.delete(oldest);
+    }
+    if (turnActivity.activeToolIds.size === 0 && turnActivity.phase === 'tool_running') {
+      turnActivity.phase = 'thinking';
+    }
+    touchTurnActivity();
+  };
+  const projectActivity = (agent, waits) => {
+    if (!live() || agent !== root || turnActivity === null) return null;
+    const waiting = waits.length > 0;
+    if (waiting !== turnActivity.pendingInteractionSeen) {
+      turnActivity.pendingInteractionSeen = waiting;
+      touchTurnActivity();
+    }
+    const phase = turnActivity.phase === 'cancelling'
+      ? 'cancelling'
+      : waiting
+        ? 'awaiting_permission'
+        : turnActivity.activeToolIds.size > 0
+          ? 'tool_running'
+          : turnActivity.phase;
+    return {
+      phase,
+      last_activity_at_utc: turnActivity.last_activity_at_utc,
+      activity_sequence: turnActivity.activity_sequence,
+      active_tool_count: turnActivity.activeToolIds.size,
+      thought_chunks_seen: turnActivity.thought_chunks_seen,
+      message_chunks_seen: turnActivity.message_chunks_seen,
+    };
+  };
   const snapshot = (agent, trueIdle = false) => {
     const available = live() && agent === root;
     const boundary = available ? ctx.agents.turnBoundaryOf(agent.session) : null;
@@ -210,7 +281,9 @@ export function apply(ctx, config) {
     })) : [];
     const unblocked = available && waits.length === 0 && !creating;
     const selected = available ? agent.model.current() : undefined;
-    return {protocol_version: VERSION, identity: identity(agent), sequence: sequence - 1, observed_at_utc: new Date().toISOString(), cursor: available ? agent.session.seq - 1 : -1, available, active_turn: boundary?.openTurnStartSeq === null || !boundary ? null : {turn: boundary.lastTurn, start_sequence: boundary.openTurnStartSeq}, last_turn: lastTurn, pending_inbox: inbox, interaction_waits: waits, admission: {ready_only: unblocked && trueIdle && inbox.length === 0, if_no_pending: unblocked && inbox.length === 0, always: available && !creating, reason: !available ? 'unavailable' : creating ? 'lifecycle' : waits.length ? 'interaction_wait' : inbox.length ? 'pending_input' : !trueIdle ? 'active_work' : null}, model: selected ? {provider: selected.provider, model: selected.model, reasoning_effort: selected.reasoningEffort ?? null} : null};
+    const hasActiveTurn = boundary !== null && boundary.openTurnStartSeq !== null;
+    const activity = available && hasActiveTurn ? projectActivity(agent, waits) : null;
+    return {protocol_version: VERSION, identity: identity(agent), sequence: sequence - 1, observed_at_utc: new Date().toISOString(), cursor: available ? agent.session.seq - 1 : -1, available, active_turn: !hasActiveTurn ? null : {turn: boundary.lastTurn, start_sequence: boundary.openTurnStartSeq}, last_turn: lastTurn, pending_inbox: inbox, interaction_waits: waits, activity, admission: {ready_only: unblocked && trueIdle && inbox.length === 0, if_no_pending: unblocked && inbox.length === 0, always: available && !creating, reason: !available ? 'unavailable' : creating ? 'lifecycle' : waits.length ? 'interaction_wait' : inbox.length ? 'pending_input' : !trueIdle ? 'active_work' : null}, model: selected ? {provider: selected.provider, model: selected.model, reasoning_effort: selected.reasoningEffort ?? null} : null};
   };
   const checkDeadline = (request, signal, peer) => {
     authenticate(request, signal, peer);
@@ -219,6 +292,7 @@ export function apply(ctx, config) {
   const checkDispatchPermission = request => {
     if (request.dispatch_permission_path === undefined) return;
     let allowed = false;
+    let permissionError = false;
     try {
       const path = request.dispatch_permission_path;
       if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Invalid permission path');
@@ -237,7 +311,10 @@ export function apply(ctx, config) {
       const bound = manifest.backend_state?.web_identity;
       if (manifest.registry_generation_id !== control.generation || !bound || IDENTITY_KEYS.some(key => bound[key] !== request.identity[key])) throw new Error('Execution binding changed');
       allowed = true;
-    } catch {}
+    } catch (error) {
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') permissionError = true;
+    }
+    if (permissionError) fail('forbidden', 'Managed dispatch permission is unreadable by the native user');
     if (!allowed) fail('cancelled', 'Managed dispatch permission is no longer active');
   };
   const resolveWorkspace = async () => {
@@ -360,6 +437,7 @@ export function apply(ctx, config) {
     }
     root = agent;
     lastTurn = null;
+    turnActivity = null;
     for (let seq = agent.session.seq - 1; seq >= 0; seq--) {
       const event = agent.session.eventAt(seq);
       if (event?.type === 'turn/end') { lastTurn = {turn: event.data.turn, result: event.data.reason.kind, end_sequence: event.seq}; break; }
@@ -385,11 +463,112 @@ export function apply(ctx, config) {
     if (receipt) { receipt.status = 'claimed'; receipt.turns = [...new Set([...receipt.turns, turn])]; receipt.claims.push({turn, native_sequence: agent.session.seq - 1}); }
     record('inbox/claimed', agent, {message_id: message.id, operation_id: receipt?.operation_id ?? null, turn, native_sequence: agent.session.seq - 1});
   });
+  ctx.on('agent/assistant-stream', ({agent, frame}) => {
+    if (!live() || agent !== root || !frame || typeof frame !== 'object') return;
+    const boundary = ctx.agents.turnBoundaryOf(agent.session);
+    const activeTurn = Number.isSafeInteger(frame.turn)
+      ? frame.turn
+      : boundary !== null && boundary.openTurnStartSeq !== null
+        ? boundary.lastTurn
+        : null;
+    if (frame.type === 'start') {
+      if (turnActivity === null || (activeTurn !== null && turnActivity.turn !== null && turnActivity.turn !== activeTurn)) {
+        initTurnActivity(activeTurn, 'thinking');
+      } else {
+        if (turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0) {
+          turnActivity.phase = 'thinking';
+        }
+        touchTurnActivity();
+      }
+      return;
+    }
+    if (turnActivity === null) {
+      if (boundary === null || boundary.openTurnStartSeq === null) return;
+      initTurnActivity(activeTurn, 'thinking');
+    }
+    if (frame.type === 'chunk') {
+      const chunk = frame.chunk;
+      const kind = typeof chunk?.type === 'string'
+        ? chunk.type
+        : typeof frame.kind === 'string'
+          ? frame.kind
+          : '';
+      const isThought = kind === 'reasoning-delta' || kind === 'reasoning' || kind === 'thought' || kind === 'thought-delta';
+      const isMessage = kind === 'text-delta' || kind === 'text' || kind === 'message' || kind === 'message-delta';
+      const isBlockStart = kind === 'block-start';
+      if (isThought || (isBlockStart && chunk?.blockType === 'reasoning')) {
+        if (isThought) turnActivity.thought_chunks_seen += 1;
+        if (turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0) {
+          turnActivity.phase = 'thinking';
+        }
+      } else if (isMessage || (isBlockStart && chunk?.blockType === 'text')) {
+        if (isMessage) turnActivity.message_chunks_seen += 1;
+        if (turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0) {
+          turnActivity.phase = 'responding';
+        }
+      } else if (kind === 'tool-call-delta' || (isBlockStart && chunk?.blockType === 'tool-call')) {
+        if (turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0 && turnActivity.phase === 'starting') {
+          turnActivity.phase = 'responding';
+        }
+      }
+      touchTurnActivity();
+      return;
+    }
+    if (frame.type === 'end') touchTurnActivity();
+  });
   ctx.on('session/event', (session, event) => {
-    if (root?.session !== session || !['turn/start', 'turn/end'].includes(event.type)) return;
-    if (event.type === 'turn/start') observedTurnStarts.add(event.data.turn);
+    if (root?.session !== session || !event || typeof event !== 'object') return;
+    if (event.type === 'step/start') {
+      const turn = event.data?.turn;
+      if (turnActivity === null || (Number.isSafeInteger(turn) && turnActivity.turn !== null && turnActivity.turn !== turn)) {
+        initTurnActivity(turn, 'thinking');
+      } else {
+        if (turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0) {
+          turnActivity.phase = 'thinking';
+        }
+        touchTurnActivity();
+      }
+      return;
+    }
+    if (event.type === 'tool/call') {
+      if (turnActivity === null) initTurnActivity(event.data?.turn, 'tool_running');
+      recordToolStarted(event.data?.callId ?? event.data?.call_id ?? event.data?.id);
+      return;
+    }
+    if (event.type === 'tool/result') {
+      if (turnActivity === null) initTurnActivity(event.data?.turn, 'thinking');
+      recordToolFinished(event.data?.callId ?? event.data?.call_id ?? event.data?.message?.source?.callId);
+      return;
+    }
+    if (event.type === 'assistant/message') {
+      if (turnActivity === null) initTurnActivity(event.data?.turn, 'responding');
+      else {
+        const blocks = event.data?.message?.content;
+        const hasText = Array.isArray(blocks) && blocks.some(block => block?.type === 'text');
+        if (hasText && turnActivity.phase !== 'cancelling' && turnActivity.activeToolIds.size === 0) {
+          turnActivity.phase = 'responding';
+        }
+        touchTurnActivity();
+      }
+      return;
+    }
+    if (event.type === 'step/end') {
+      if (turnActivity === null) initTurnActivity(event.data?.turn, 'thinking');
+      else {
+        turnActivity.activeToolIds.clear();
+        if (turnActivity.phase === 'tool_running') turnActivity.phase = 'thinking';
+        touchTurnActivity();
+      }
+      return;
+    }
+    if (!['turn/start', 'turn/end'].includes(event.type)) return;
+    if (event.type === 'turn/start') {
+      observedTurnStarts.add(event.data.turn);
+      initTurnActivity(event.data.turn, 'starting');
+    }
     if (event.type === 'turn/end') {
       lastTurn = {turn: event.data.turn, result: event.data.reason.kind, end_sequence: event.seq};
+      turnActivity = null;
       const inputs = claimedInputs.get(event.data.turn);
       for (const receipt of receipts.values()) if (receipt.identity.native_session_id === root.id && receipt.turns.includes(event.data.turn)) { receipt.status = 'terminal'; receipt.result = event.data.reason.kind; receipt.end_sequence = event.seq; receipt.mixed_input = inputs && [...inputs.values()].some(input => input.operation_id !== receipt.operation_id && input.input_kind !== 'other') ? true : inputs?.has(receipt.message_id) && observedTurnStarts.has(event.data.turn) ? false : 'unknown'; receipt.input_claims = inputs ? [...inputs.entries()].map(([message_id, input]) => ({message_id, ...input})) : []; }
       claimedInputs.delete(event.data.turn);
@@ -397,7 +576,7 @@ export function apply(ctx, config) {
     }
     record(event.type, root, {turn: event.data.turn, native_sequence: event.seq, ...(event.type === 'turn/end' ? {result: event.data.reason.kind} : {})});
   });
-  ctx.on('agent/disposed', ({agent}) => { if (agent === root) record('disposed', agent); });
+  ctx.on('agent/disposed', ({agent}) => { if (agent === root) { turnActivity = null; record('disposed', agent); } });
 
   const operations = {
     describe: async () => ({protocol_version: VERSION, identity: identity(root), capabilities: ['state', 'history', 'conversation', 'prompt', 'receipt', 'interrupt', 'start', 'reset', 'stop', 'set_model', 'common_state', 'refresh', ...(skillMount.describe(root) ? ['skill_mount'] : []), ...(mcpMount.describe(root) ? ['mcp_mount'] : [])], build: nativeVersion}),
@@ -531,7 +710,21 @@ export function apply(ctx, config) {
       try { return await agent.runMaintenance(() => { acquired = true; return Promise.resolve(admit()); }); }
       catch (error) { if (error.managed || acquired) throw error; fail('not_ready', 'Native agent has active work'); }
     },
-    receipt: async request => { requireIdentity(request.identity); return receipts.get(request.operation_id) ?? null; },
+    receipt: async request => {
+      const agent = requireIdentity(request.identity);
+      const found = receipts.get(request.operation_id);
+      if (!found) return null;
+      const boundary = ctx.agents.turnBoundaryOf(agent.session);
+      const hasActiveTurn = boundary !== null && boundary.openTurnStartSeq !== null;
+      const activity = hasActiveTurn
+        && found.status !== 'terminal'
+        && found.status !== 'abandoned'
+        && turnActivity !== null
+        && (turnActivity.turn === null || found.turns.includes(turnActivity.turn))
+        ? projectActivity(agent, pendingInteractions(agent))
+        : null;
+      return {...found, activity};
+    },
     set_model: async (request, signal, peer) => {
       const agent = requireIdentity(request.identity);
       if (typeof request.provider !== 'string' || !request.provider || typeof request.model !== 'string' || !request.model || (request.reasoning_effort !== undefined && request.reasoning_effort !== null && typeof request.reasoning_effort !== 'string')) fail('invalid_request', 'Explicit provider/model selection required');
@@ -586,6 +779,12 @@ export function apply(ctx, config) {
         if (!receipt.turns.includes(boundary.lastTurn)) fail('stale_turn', 'Operation is not associated with the current turn');
       }
       if (boundary.openTurnStartSeq === null || boundary.openTurnStartSeq !== request.turn_start_seq) fail('stale_turn', 'Native active turn changed');
+      if (turnActivity !== null) {
+        turnActivity.phase = 'cancelling';
+        touchTurnActivity();
+      } else {
+        initTurnActivity(boundary.lastTurn, 'cancelling');
+      }
       agent.cancel({kind: 'user'}, {keepInbox: true});
       return {interrupted: true, removed: false};
     },

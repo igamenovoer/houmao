@@ -36,6 +36,11 @@ from houmao.agents.realm_controller.backends.kimi_web_client import (
     native_prompt_id,
     observed_at,
 )
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    service_timeout_event,
+    validate_optional_service_timeout,
+)
 from houmao.agents.realm_controller.backends.service_runtime import write_service_record
 from houmao.agents.realm_controller.backends.tmux_runtime import (
     create_tmux_session,
@@ -820,6 +825,7 @@ class KimiWebSession:
         turn_artifact_dir_name: str | None = None,
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> list[SessionEvent]:
         """Send one ordinary prompt through the exact native session's HTTP route."""
 
@@ -828,6 +834,7 @@ class KimiWebSession:
             turn_artifact_dir_name=turn_artifact_dir_name,
             session_selection=session_selection,
             execution_model=execution_model,
+            turn_timeout_seconds=turn_timeout_seconds,
         )
 
     def send_web_prompt(
@@ -840,15 +847,19 @@ class KimiWebSession:
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
         deadline_epoch_ms: int | None = None,
-        timeout_seconds: float | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> list[SessionEvent]:
         """Check readiness, send one native request, and wait for its exact journal closure."""
 
         del operator
         if not prompt.strip():
             raise DshWebError("invalid_request", "Kimi Web requires nonempty input")
-        if timeout_seconds is not None and not timeout_seconds > 0:
-            raise DshWebError("invalid_request", "An explicit Kimi Web timeout must be positive")
+        try:
+            turn_timeout = validate_optional_service_timeout(
+                turn_timeout_seconds, field_name="turn_timeout_seconds"
+            )
+        except ValueError as exc:
+            raise DshWebError("invalid_request", str(exc)) from exc
         if admission_policy != "ready_only":
             raise DshWebError(
                 "invalid_policy", "Kimi Web supports only ordinary ready_only delivery"
@@ -953,8 +964,11 @@ class KimiWebSession:
                 payload={"phase": "native_admission", "native_prompt_id": prompt_id, **receipt},
             )
         ]
-        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-        while deadline is None or time.monotonic() < deadline:
+        began = time.monotonic()
+        turn_deadline = began + turn_timeout if turn_timeout is not None else None
+        cancel_deadline: float | None = None
+        timeout_budget: float | None = None
+        while True:
             self._require_current()
             terminal = self._settle(operation, attempt, observe_queued_handoff=status == "queued")
             if terminal is not None:
@@ -966,6 +980,20 @@ class KimiWebSession:
                             message=terminal["assistant_text"],
                             turn_index=self.state.turn_index,
                             payload={"text": terminal["assistant_text"], "operation_id": operation},
+                        )
+                    )
+                if terminal["outcome"] == "interrupted" and timeout_budget is not None:
+                    events.append(
+                        service_timeout_event(
+                            reason="turn_timeout",
+                            timeout_seconds=timeout_budget,
+                            turn_index=self.state.turn_index,
+                            extra_payload={
+                                "operation_id": operation,
+                                "native_session_id": identity["native_session_id"],
+                                "native_turn_ids": terminal["receipt"]["turns"],
+                                "native_input_id": prompt_id,
+                            },
                         )
                     )
                 events.append(
@@ -989,10 +1017,49 @@ class KimiWebSession:
                     "outcome_uncertain",
                     "Kimi Web host exited before terminal evidence was available",
                 )
-            time.sleep(0.1)
-        raise DshWebError(
-            "outcome_uncertain", "Kimi Web terminal evidence is pending for the exact request"
-        )
+            now = time.monotonic()
+            if cancel_deadline is not None:
+                if now >= cancel_deadline:
+                    raise DshWebError(
+                        "outcome_uncertain",
+                        "Kimi Web timeout cancellation did not settle for the exact request",
+                    )
+                sleep_for = min(0.1, max(0.0, cancel_deadline - now))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                continue
+            if turn_deadline is not None and now >= turn_deadline:
+                timeout_budget = turn_timeout
+                active: Any = None
+                try:
+                    active = self.observe_web_state().get("active_turn")
+                except (OSError, ValueError, RuntimeError):
+                    active = None
+                aborted = False
+                if isinstance(active, Mapping) and type(active.get("start_sequence")) is int:
+                    interrupted = self.interrupt_web_turn(
+                        identity,
+                        turn_start_seq=active["start_sequence"],
+                        operation_id=operation,
+                    )
+                    aborted = interrupted.status == "ok"
+                if aborted:
+                    cancel_deadline = time.monotonic() + DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
+                    continue
+                if (
+                    self._settle(operation, attempt, observe_queued_handoff=status == "queued")
+                    is not None
+                ):
+                    continue
+                raise DshWebError(
+                    "outcome_uncertain",
+                    "Kimi Web terminal evidence is pending for the exact request",
+                )
+            sleep_for = 0.1
+            if turn_deadline is not None:
+                sleep_for = min(sleep_for, max(0.0, turn_deadline - now))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
 
     def _check_ready(self, client: KimiWebClient) -> None:
         """Require exact idle activity and an empty native queue before sending."""

@@ -375,3 +375,116 @@ def test_web_terminal_projection_requires_exact_operation_and_native_turn(tmp_pa
     evidence["receipt"]["turns"] = []
     path.write_text(json.dumps(evidence))
     assert exact_web_prompt_result(tmp_path, "request", "generation") is None
+
+
+def test_uncertain_dsh_web_attempt_reconciles_from_native_receipt_and_reopens_admission(
+    manifest_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An uncertain DSH Web attempt settles automatically once native receipts prove completion."""
+
+    home = manifest_path.parent / "dsh-home"
+    home.mkdir()
+    identity = {
+        "protocol_version": 1,
+        "agent_id": "agent",
+        "runtime_session_id": "runtime",
+        "generation": "generation",
+        "host_incarnation": "host",
+        "agent_incarnation": "body",
+        "native_session_id": "session",
+    }
+    manifest_payload = {
+        "backend": "dsh_web",
+        "registry_generation_id": "generation",
+        "working_directory": str(manifest_path.parent),
+        "launch_plan": {"home_selector": {"home_path": str(home)}},
+        "backend_state": {
+            "origin": "http://127.0.0.1:4321",
+            "web_identity": identity,
+            "bootstrap_path": str(manifest_path.parent / "bootstrap.json"),
+            "cookie_path": str(manifest_path.parent / "cookie.json"),
+            "control_path": str(manifest_path.parent / "control.json"),
+            "supervisor_pid": 999999,
+            "supervisor_birth_token": "proc:dead",
+            "tmux_session_name": "owned",
+            "evidence_path": str(manifest_path.parent / "evidence.jsonl"),
+            "working_directory": str(manifest_path.parent),
+            "native_pid": 999998,
+            "native_birth_token": "proc:dead",
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest_payload))
+    monkeypatch.setattr(
+        owner_admission,
+        "_owner_manifest",
+        lambda _path, _gen: SimpleNamespace(
+            mode="web", backend="dsh_web", backend_state=manifest_payload["backend_state"]
+        ),
+    )
+
+    claim = reserve_owner_prompt(manifest_path, "generation", origin="gateway_web")
+    claim.handoff()
+    claim.turn_dir.mkdir(parents=True)
+    (claim.turn_dir / "web-attempt.json").write_text(
+        json.dumps({"version": 1, "operation_id": claim.request_id, "identity": identity})
+    )
+    claim.finish("uncertain", evidence="observer_disconnected")
+
+    # While native receipt store still reports claimed, admission remains blocked as uncertain.
+    receipts_file = home / "houmao-web-receipts.json"
+    receipts_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "receipts": [
+                    {
+                        "operation_id": claim.request_id,
+                        "message_id": "msg-1",
+                        "identity": identity,
+                        "status": "claimed",
+                        "turns": [1],
+                        "claims": [{"turn": 1, "native_sequence": 2}],
+                    }
+                ],
+                "history": [],
+                "sequence": 1,
+            }
+        )
+    )
+    still_uncertain = observe_owner_prompt(manifest_path, "generation")
+    assert still_uncertain is not None and still_uncertain.state == "uncertain"
+    with pytest.raises(OwnerAdmissionError) as blocked:
+        reserve_owner_prompt(manifest_path, "generation", origin="gateway_web")
+    assert blocked.value.code == "uncertain"
+
+    # Once the native receipt settles as terminal, reconciliation writes web-result.json and opens admission.
+    receipts_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "receipts": [
+                    {
+                        "operation_id": claim.request_id,
+                        "message_id": "msg-1",
+                        "identity": identity,
+                        "status": "terminal",
+                        "turns": [1],
+                        "claims": [{"turn": 1, "native_sequence": 2}],
+                        "result": "completed",
+                        "end_sequence": 8,
+                    }
+                ],
+                "history": [],
+                "sequence": 2,
+            }
+        )
+    )
+    assert observe_owner_prompt(manifest_path, "generation") is None
+    assert (claim.turn_dir / "web-result.json").is_file()
+    with pytest.raises(OwnerAdmissionError) as duplicate:
+        reserve_owner_prompt(
+            manifest_path, "generation", request_id=claim.request_id, origin="gateway_web"
+        )
+    assert duplicate.value.code == "duplicate_request"
+    reopened = reserve_owner_prompt(manifest_path, "generation", origin="gateway_web")
+    reopened.finish("completed", evidence="web_native")

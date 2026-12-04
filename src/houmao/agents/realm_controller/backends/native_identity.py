@@ -17,6 +17,54 @@ class NativeProcessIdentity:
     gid: int
 
 
+def ensure_native_ancestor_traversal(paths: Sequence[Path]) -> None:
+    """Ensure every ancestor of the selected paths grants traverse-only (0o011) access.
+
+    Parameters
+    ----------
+    paths:
+        Absolute native home or dispatch-fence paths whose ancestors must remain
+        traversable by the non-root native child without exposing directory listings
+        or write access.
+    """
+
+    visited: set[Path] = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_absolute():
+            raise ValueError("Native traversal paths must be absolute")
+        parent = path.parent
+        while parent != parent.parent:
+            if parent not in visited:
+                visited.add(parent)
+                mode = stat.S_IMODE(parent.stat().st_mode)
+                if (mode & 0o011) != 0o011:
+                    os.chmod(parent, mode | 0o011)
+            parent = parent.parent
+
+
+def ancestors_allow_native_traversal(paths: Sequence[Path]) -> bool:
+    """Return whether every ancestor of the selected paths grants 0o011 traversal."""
+
+    visited: set[Path] = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_absolute():
+            return False
+        parent = path.parent
+        while parent != parent.parent:
+            if parent not in visited:
+                visited.add(parent)
+                try:
+                    info = parent.stat()
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(info.st_mode) or (stat.S_IMODE(info.st_mode) & 0o011) != 0o011:
+                    return False
+            parent = parent.parent
+    return True
+
+
 def prepare_native_identity(
     environment: Mapping[str, str], homes: Sequence[Path]
 ) -> NativeProcessIdentity | None:
@@ -65,9 +113,5 @@ def prepare_native_identity(
         for current, directories, filenames in os.walk(home, followlinks=False):
             for name in (*directories, *filenames):
                 os.chown(Path(current) / name, uid, gid, follow_symlinks=False)
-        parent = home.parent
-        while parent != parent.parent:
-            mode = stat.S_IMODE(parent.stat().st_mode)
-            os.chmod(parent, mode | 0o011)
-            parent = parent.parent
+    ensure_native_ancestor_traversal(selected)
     return NativeProcessIdentity(uid=uid, gid=gid)

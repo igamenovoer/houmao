@@ -50,6 +50,16 @@ from houmao.agents.realm_controller.backends.dsh_web_file_mount import (
     validate_skill_tree,
 )
 from houmao.agents.realm_controller.backends.dsh_web_supervisor import _signal_owned
+from houmao.agents.realm_controller.backends.native_identity import (
+    ancestors_allow_native_traversal,
+    ensure_native_ancestor_traversal,
+)
+from houmao.agents.realm_controller.backends.service_activity import (
+    DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceTimeoutReason,
+    service_timeout_event,
+    validate_optional_service_timeout,
+)
 from houmao.agents.realm_controller.backends.tmux_runtime import (
     create_tmux_session,
     detached_tool_environment,
@@ -63,6 +73,11 @@ from houmao.agents.realm_controller.backends.tmux_runtime import (
 )
 from houmao.agents.realm_controller.backends.web_entry import NativeWebEntry, owns_ipv4_web_listener
 from houmao.agents.realm_controller.errors import BackendExecutionError, SessionManifestError
+from houmao.agents.realm_controller.gateway_models import GatewayWebExecutionIdentityV1
+from houmao.agents.realm_controller.owner_admission import owner_process_has_exited
+from houmao.agents.realm_controller.runtime_launch_environment import (
+    read_runtime_launch_environment,
+)
 from houmao.agents.realm_controller.startup_rollback import current_runtime_startup
 from houmao.agents.realm_controller.gateway_access_runtime import gateway_access_for_manifest
 from houmao.agents.realm_controller.models import (
@@ -84,6 +99,54 @@ from houmao.gateway.file_edits.storage import MountStorage
 
 _STARTUP_TIMEOUT_SECONDS = 45.0
 _SUPERVISOR_STOP_TIMEOUT_SECONDS = 25.0
+_RECEIPT_POLL_MIN_INTERVAL_SECONDS = 0.1
+_RECEIPT_POLL_MAX_INTERVAL_SECONDS = 0.25
+_RECEIPT_POLL_STEP_SECONDS = 0.05
+_DISPATCH_FENCE_DEFAULT_SECONDS = 30.0
+_RECOVERY_PEER_TIMEOUT_SECONDS = 3.0
+_INTERRUPTED_RESULTS = frozenset({"aborted", "cancelled", "interrupted", "abandoned"})
+
+
+def _persisted_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy durable receipt metadata without ephemeral mid-turn activity snapshots."""
+
+    return {key: value for key, value in receipt.items() if key != "activity"}
+
+
+def _receipt_material_key(receipt: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Return a hashable key for durable receipt fields to gate disk rewrites."""
+
+    raw_turns = receipt.get("turns")
+    turns = tuple(raw_turns) if isinstance(raw_turns, list) else ()
+    raw_claims = receipt.get("claims")
+    claims = (
+        tuple(
+            (claim.get("turn"), claim.get("native_sequence"))
+            for claim in raw_claims
+            if isinstance(claim, Mapping)
+        )
+        if isinstance(raw_claims, list)
+        else ()
+    )
+    return (
+        receipt.get("status"),
+        receipt.get("message_id"),
+        turns,
+        claims,
+        receipt.get("result"),
+        receipt.get("end_sequence"),
+    )
+
+
+def _dsh_web_outcome(receipt: Mapping[str, Any]) -> Literal["completed", "interrupted", "failed"]:
+    """Map a DSH native terminal receipt result into a managed turn outcome."""
+
+    result = str(receipt.get("result", "abandoned"))
+    if result == "completed":
+        return "completed"
+    if result in _INTERRUPTED_RESULTS:
+        return "interrupted"
+    return "failed"
 
 
 def _startup_failure_detail(root: Path, secret_values: tuple[str, ...]) -> str:
@@ -1009,17 +1072,24 @@ class DshWebSession:
         finally:
             client.close()
 
-    def _read_web_launch_token(self, state: DshWebSessionState) -> str:
+    def _read_web_launch_token(
+        self, state: DshWebSessionState, *, native_uid: int | None = None
+    ) -> str:
         """Read only the private regular bootstrap for the persisted Web owner."""
 
         try:
             expected_uid = os.geteuid()
-            if self.m_plan is not None and expected_uid == 0:
-                selected_uid = self.m_plan.env.get("NATIVE_PROCESS_UID")
-                if selected_uid is not None:
-                    expected_uid = int(selected_uid)
+            if expected_uid == 0:
+                if native_uid is not None:
+                    expected_uid = native_uid
                     if expected_uid <= 0:
                         raise ValueError
+                elif self.m_plan is not None:
+                    selected_uid = self.m_plan.env.get("NATIVE_PROCESS_UID")
+                    if selected_uid is not None:
+                        expected_uid = int(selected_uid)
+                        if expected_uid <= 0:
+                            raise ValueError
             path = Path(state.bootstrap_path)
             if path.resolve(strict=True) != path:
                 raise ValueError
@@ -1144,6 +1214,20 @@ class DshWebSession:
             for name in ("generation", "host_incarnation", "agent_incarnation", "native_session_id")
         )
 
+    def _native_host_has_exited(self) -> bool:
+        """Return whether the bound native DSH Web Host process has demonstrably exited."""
+
+        state = self.m_state
+        if (
+            state is None
+            or type(state.native_pid) is not int
+            or state.native_pid <= 0
+            or not isinstance(state.native_birth_token, str)
+            or not state.native_birth_token
+        ):
+            return False
+        return owner_process_has_exited(state.native_pid, state.native_birth_token)
+
     def send_prompt(
         self,
         prompt: str,
@@ -1151,6 +1235,8 @@ class DshWebSession:
         turn_artifact_dir_name: str | None = None,
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> list[SessionEvent]:
         """Submit ready-only semantic input without terminal or cold-session fallback."""
 
@@ -1160,6 +1246,8 @@ class DshWebSession:
             session_selection=session_selection,
             execution_model=execution_model,
             operator=self.m_dispatch_control is None,
+            turn_timeout_seconds=turn_timeout_seconds,
+            inactivity_timeout_seconds=inactivity_timeout_seconds,
         )
 
     def send_web_prompt(
@@ -1172,12 +1260,22 @@ class DshWebSession:
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
         deadline_epoch_ms: int | None = None,
-        timeout_seconds: float = 300,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> list[SessionEvent]:
         """Admit once, then observe only the native turn proven to have claimed this input."""
 
-        if not prompt.strip() or timeout_seconds <= 0:
-            raise BackendExecutionError("DSH Web requires nonempty input and a positive timeout")
+        if not prompt.strip():
+            raise DshWebError("invalid_request", "DSH Web requires nonempty input")
+        try:
+            turn_timeout = validate_optional_service_timeout(
+                turn_timeout_seconds, field_name="turn_timeout_seconds"
+            )
+            inactivity_timeout = validate_optional_service_timeout(
+                inactivity_timeout_seconds, field_name="inactivity_timeout_seconds"
+            )
+        except ValueError as exc:
+            raise DshWebError("invalid_request", str(exc)) from exc
         if admission_policy not in {"ready_only", "if_no_pending", "always"}:
             raise BackendExecutionError("Unsupported DSH Web admission policy")
         if not operator and admission_policy != "ready_only":
@@ -1231,12 +1329,15 @@ class DshWebSession:
         observed = client.conversation(identity, limit=1000)
         cursor = int(observed["current_cursor"])
         self._begin_managed_accounting(operation)
-        deadline = time.monotonic() + timeout_seconds
         if deadline_epoch_ms is None:
             remaining = (
                 max(0.0, control.m_deadline - time.monotonic())
                 if control
-                else min(timeout_seconds, 30)
+                else (
+                    _DISPATCH_FENCE_DEFAULT_SECONDS
+                    if turn_timeout is None
+                    else min(turn_timeout, _DISPATCH_FENCE_DEFAULT_SECONDS)
+                )
             )
             deadline_epoch_ms = int((time.time() + remaining) * 1000)
         events: list[SessionEvent] = []
@@ -1253,6 +1354,8 @@ class DshWebSession:
                     fence_root.mkdir(mode=0o750, exist_ok=True)
                     os.chown(fence_root, 0, native_gid)
                     fence_root.chmod(0o750)
+                    if not ancestors_allow_native_traversal((fence_root,)):
+                        ensure_native_ancestor_traversal((fence_root,))
                     fence_dir = fence_root / operation
                     fence_dir.mkdir(mode=0o750)
                     os.chown(fence_dir, 0, native_gid)
@@ -1283,44 +1386,218 @@ class DshWebSession:
             )
             if receipt.get("identity") != identity or receipt.get("operation_id") != operation:
                 raise DshWebError("identity_mismatch", "Native admission receipt is mismatched")
-            write_usage_json(turn_dir / "web-receipt.json", receipt)
+            persisted_receipt = _persisted_receipt(receipt)
+            last_material_key = _receipt_material_key(receipt)
+            write_usage_json(turn_dir / "web-receipt.json", persisted_receipt)
             if control is not None:
                 control.confirm_handoff()
+            began = time.monotonic()
+            turn_deadline = began + turn_timeout if turn_timeout is not None else None
+            inactivity_anchor = began
+            last_activity_seq: int | None = None
+            was_paused = False
+            cancel_deadline: float | None = None
+            timeout_reason: ServiceTimeoutReason | None = None
+            timeout_budget: float | None = None
+            poll_interval = _RECEIPT_POLL_MIN_INTERVAL_SECONDS
+            unchanged_polls = 0
             while True:
-                current = client.receipt(identity, operation)
+                try:
+                    current = client.receipt(identity, operation)
+                except DshWebError:
+                    if self._native_host_has_exited():
+                        raise DshWebError(
+                            "outcome_uncertain",
+                            "DSH Web host exited before terminal evidence was available",
+                        ) from None
+                    raise
                 if current is None:
+                    if self._native_host_has_exited():
+                        raise DshWebError(
+                            "outcome_uncertain",
+                            "DSH Web host exited before terminal evidence was available",
+                        )
                     raise DshWebError(
                         "outcome_uncertain", "Native admission receipt is unavailable"
                     )
                 receipt = current
-                self._note_managed_claims(operation, receipt)
-                write_usage_json(turn_dir / "web-receipt.json", receipt)
+                material_key = _receipt_material_key(receipt)
+                material_changed = material_key != last_material_key
+                if material_changed:
+                    last_material_key = material_key
+                    persisted_receipt = _persisted_receipt(receipt)
+                    self._note_managed_claims(operation, persisted_receipt)
+                    write_usage_json(turn_dir / "web-receipt.json", persisted_receipt)
                 if receipt.get("status") in {"terminal", "abandoned"}:
                     break
-                if time.monotonic() >= deadline:
-                    raise BackendExecutionError(
-                        "DSH Web controller wait expired; inspect the exact operation receipt"
+                if self._native_host_has_exited():
+                    raise DshWebError(
+                        "outcome_uncertain",
+                        "DSH Web host exited before terminal evidence was available",
                     )
-                time.sleep(0.05)
+                now = time.monotonic()
+                if material_changed:
+                    inactivity_anchor = now
+                activity_changed = False
+                inactivity_paused = False
+                activity = receipt.get("activity")
+                if isinstance(activity, Mapping):
+                    raw_seq = activity.get("activity_sequence")
+                    raw_tools = activity.get("active_tool_count", 0)
+                    raw_phase = activity.get("phase")
+                    seq = raw_seq if type(raw_seq) is int and raw_seq >= 1 else None
+                    tools = raw_tools if type(raw_tools) is int and raw_tools >= 0 else 0
+                    phase = raw_phase if isinstance(raw_phase, str) else None
+                    if seq is not None and seq != last_activity_seq:
+                        last_activity_seq = seq
+                        inactivity_anchor = now
+                        activity_changed = True
+                    inactivity_paused = tools > 0 or phase in {"awaiting_permission", "cancelling"}
+                    if was_paused and not inactivity_paused:
+                        inactivity_anchor = now
+                        activity_changed = True
+                    was_paused = inactivity_paused
+                else:
+                    if was_paused:
+                        inactivity_anchor = now
+                        activity_changed = True
+                    was_paused = False
+
+                if cancel_deadline is not None:
+                    if now >= cancel_deadline:
+                        raise DshWebError(
+                            "outcome_uncertain",
+                            "DSH Web timeout cancellation did not settle before the settlement bound",
+                        )
+                    sleep_for = min(
+                        _RECEIPT_POLL_MIN_INTERVAL_SECONDS, max(0.0, cancel_deadline - now)
+                    )
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    continue
+
+                triggered: tuple[ServiceTimeoutReason, float] | None = None
+                if turn_deadline is not None and now >= turn_deadline:
+                    triggered = ("turn_timeout", cast(float, turn_timeout))
+                elif (
+                    inactivity_timeout is not None
+                    and not inactivity_paused
+                    and (now - inactivity_anchor) >= inactivity_timeout
+                ):
+                    triggered = ("inactivity_timeout", inactivity_timeout)
+
+                if triggered is not None:
+                    timeout_reason, timeout_budget = triggered
+                    turn_start_seq: int | None = None
+                    try:
+                        live_state = client.state(identity)
+                    except DshWebError as exc:
+                        if self._native_host_has_exited():
+                            raise DshWebError(
+                                "outcome_uncertain",
+                                "DSH Web host exited before timeout cancellation could run",
+                            ) from None
+                        raise DshWebError(
+                            "outcome_uncertain",
+                            f"DSH Web {timeout_reason} state inspection failed ({exc.code})",
+                        ) from None
+                    active_turn = (
+                        live_state.get("active_turn") if isinstance(live_state, Mapping) else None
+                    )
+                    if (
+                        isinstance(active_turn, Mapping)
+                        and type(active_turn.get("start_sequence")) is int
+                    ):
+                        turn_start_seq = active_turn["start_sequence"]
+                    try:
+                        client.interrupt(
+                            identity,
+                            turn_start_seq=turn_start_seq,
+                            operation_id=operation,
+                        )
+                    except DshWebError as exc:
+                        refreshed: dict[str, Any] | None = None
+                        try:
+                            refreshed = client.receipt(identity, operation)
+                        except DshWebError:
+                            refreshed = None
+                        if refreshed is not None and refreshed.get("status") in {
+                            "terminal",
+                            "abandoned",
+                        }:
+                            receipt = refreshed
+                            persisted_receipt = _persisted_receipt(receipt)
+                            if _receipt_material_key(receipt) != last_material_key:
+                                self._note_managed_claims(operation, persisted_receipt)
+                                write_usage_json(turn_dir / "web-receipt.json", persisted_receipt)
+                            break
+                        if self._native_host_has_exited():
+                            raise DshWebError(
+                                "outcome_uncertain",
+                                "DSH Web host exited during timeout cancellation",
+                            ) from None
+                        raise DshWebError(
+                            "outcome_uncertain",
+                            f"DSH Web {timeout_reason} cancellation failed ({exc.code})",
+                        ) from None
+                    cancel_deadline = time.monotonic() + DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS
+                    poll_interval = _RECEIPT_POLL_MIN_INTERVAL_SECONDS
+                    unchanged_polls = 0
+                    continue
+
+                if material_changed or activity_changed:
+                    unchanged_polls = 0
+                    poll_interval = _RECEIPT_POLL_MIN_INTERVAL_SECONDS
+                else:
+                    unchanged_polls += 1
+                    if unchanged_polls > 1:
+                        poll_interval = min(
+                            _RECEIPT_POLL_MAX_INTERVAL_SECONDS,
+                            round(poll_interval + _RECEIPT_POLL_STEP_SECONDS, 6),
+                        )
+
+                next_deadlines: list[float] = []
+                if turn_deadline is not None:
+                    next_deadlines.append(turn_deadline)
+                if inactivity_timeout is not None and not inactivity_paused:
+                    next_deadlines.append(inactivity_anchor + inactivity_timeout)
+                sleep_for = poll_interval
+                if next_deadlines:
+                    sleep_for = min(sleep_for, max(0.0, min(next_deadlines) - now))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+
+            persisted_receipt = _persisted_receipt(receipt)
             while True:
                 page = client.conversation(identity, after_native_sequence=cursor, limit=1000)
                 entries = page.get("entries", [])
-                own_turns = set(receipt.get("turns", []))
+                own_turns = set(persisted_receipt.get("turns", []))
                 for entry in entries:
                     events.extend(self._semantic_events(entry, own_turns))
                 cursor = int(page["cursor"])
                 if not page.get("has_more"):
                     break
-            result = str(receipt.get("result", "abandoned"))
-            outcome = (
-                "completed"
-                if result == "completed"
-                else "interrupted"
-                if result in {"aborted", "cancelled", "abandoned"}
-                else "failed"
-            )
+            result = str(persisted_receipt.get("result", "abandoned"))
+            outcome = _dsh_web_outcome(persisted_receipt)
             self.state.turn_index += 1
-            self._settle_managed_accounting(operation, receipt, outcome)
+            self._settle_managed_accounting(operation, persisted_receipt, outcome)
+            if (
+                outcome == "interrupted"
+                and timeout_reason is not None
+                and timeout_budget is not None
+            ):
+                events.append(
+                    service_timeout_event(
+                        reason=timeout_reason,
+                        timeout_seconds=timeout_budget,
+                        turn_index=self.state.turn_index,
+                        extra_payload={
+                            "operation_id": operation,
+                            "native_session_id": identity.get("native_session_id"),
+                            "native_turn_ids": persisted_receipt.get("turns", []),
+                        },
+                    )
+                )
             events.append(
                 SessionEvent(
                     kind="done",
@@ -1329,11 +1606,11 @@ class DshWebSession:
                     payload={
                         "outcome": outcome,
                         "operation_id": operation,
-                        "native_input_id": receipt.get("message_id"),
-                        "native_turn_ids": receipt.get("turns", []),
+                        "native_input_id": persisted_receipt.get("message_id"),
+                        "native_turn_ids": persisted_receipt.get("turns", []),
                         "identity": identity,
                         "native_result": result,
-                        "mixed_input": receipt.get("mixed_input", "unknown"),
+                        "mixed_input": persisted_receipt.get("mixed_input", "unknown"),
                     },
                 )
             )
@@ -1343,7 +1620,7 @@ class DshWebSession:
                     "operation_id": operation,
                     "outcome": outcome,
                     "identity": identity,
-                    "receipt": receipt,
+                    "receipt": persisted_receipt,
                 },
             )
             return events
@@ -1509,8 +1786,11 @@ class DshWebSession:
         """Collect settled journal evidence independently of Web API event copies."""
 
         if self.m_usage_service is not None:
+            turns = receipt.get("turns")
             self.m_usage_service.settle_dsh_web_turn(
-                operation_id=operation, receipt=dict(receipt), outcome=outcome
+                operation_id=operation,
+                receipt=dict(receipt) if turns else None,
+                outcome=outcome,
             )
             self.m_usage_service.reconcile_dsh_web()
 
@@ -1677,3 +1957,188 @@ class DshWebSession:
             if time.monotonic() >= deadline:
                 raise BackendExecutionError("DSH Web orphan process cleanup did not settle")
             time.sleep(0.05)
+
+
+def _find_persisted_dsh_receipt(
+    receipt_store_path: Path,
+    *,
+    request_id: str,
+    expected_identity: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Load one exact receipt from DSH's persisted receipt store without mutation."""
+
+    if not receipt_store_path.is_file():
+        return None
+    stored = json.loads(receipt_store_path.read_text(encoding="utf-8"))
+    if not isinstance(stored, dict) or stored.get("version") != 1:
+        return None
+    raw_receipts = stored.get("receipts", [])
+    if isinstance(raw_receipts, dict):
+        candidates = list(raw_receipts.values())
+    elif isinstance(raw_receipts, list):
+        candidates = raw_receipts
+    else:
+        return None
+    for candidate in candidates:
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("operation_id") == request_id
+            and candidate.get("identity") == expected_identity
+        ):
+            return candidate
+    return None
+
+
+def _valid_terminal_dsh_receipt(
+    receipt: Any,
+    *,
+    request_id: str,
+    expected_identity: Mapping[str, Any],
+) -> tuple[dict[str, Any], Literal["completed", "interrupted", "failed"]] | None:
+    """Validate terminal receipt invariants matching exact_web_prompt_result."""
+
+    if not isinstance(receipt, Mapping):
+        return None
+    if (
+        receipt.get("operation_id") != request_id
+        or receipt.get("identity") != expected_identity
+        or receipt.get("status") not in {"terminal", "abandoned"}
+    ):
+        return None
+    turns = receipt.get("turns")
+    if not isinstance(turns, list) or not all(type(turn) is int and turn >= 0 for turn in turns):
+        return None
+    outcome = _dsh_web_outcome(receipt)
+    if outcome == "completed" and not turns:
+        return None
+    return _persisted_receipt(receipt), outcome
+
+
+def recover_dsh_web_prompt_result(manifest_path: Path, generation_id: str, request_id: str) -> None:
+    """Recover one exact DSH Web terminal result from live or persisted receipts without replay."""
+
+    try:
+        if not request_id or request_id in {".", ".."} or Path(request_id).name != request_id:
+            return
+        resolved_manifest = manifest_path.resolve()
+        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("backend") != "dsh_web"
+            or manifest.get("registry_generation_id") != generation_id
+        ):
+            return
+        state = DshWebSessionState.from_payload(manifest["backend_state"])
+        expected_identity = dict(state.web_identity)
+        if expected_identity.get("generation") != generation_id:
+            return
+        GatewayWebExecutionIdentityV1.model_validate(expected_identity)
+        working_directory = manifest.get("working_directory")
+        if (
+            not isinstance(working_directory, str)
+            or Path(state.working_directory).resolve() != Path(working_directory).resolve()
+        ):
+            return
+        home_raw = manifest.get("launch_plan", {}).get("home_selector", {}).get("home_path")
+        if not isinstance(home_raw, str) or not home_raw:
+            return
+        home_path = Path(home_raw).resolve()
+        turn_dir = (
+            resolved_manifest.parent / f"{resolved_manifest.stem}.turn-artifacts" / request_id
+        )
+        result_path = turn_dir / "web-result.json"
+        if result_path.is_file():
+            return
+        attempt_path = turn_dir / "web-attempt.json"
+        if not attempt_path.is_file():
+            return
+        attempt = json.loads(attempt_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(attempt, dict)
+            or attempt.get("operation_id") != request_id
+            or attempt.get("identity") != expected_identity
+        ):
+            return
+
+        receipt: dict[str, Any] | None = None
+        outcome: Literal["completed", "interrupted", "failed"] | None = None
+
+        native_live = (
+            state.native_pid is not None
+            and state.native_birth_token is not None
+            and not owner_process_has_exited(state.native_pid, state.native_birth_token)
+            and _dispatch_origin_birth_token(state.supervisor_pid) == state.supervisor_birth_token
+        )
+        if native_live:
+            native_uid: int | None = None
+            if os.geteuid() == 0:
+                env_file = manifest.get("runtime", {}).get("launch_environment_file")
+                if isinstance(env_file, str) and env_file:
+                    try:
+                        env_data = read_runtime_launch_environment(
+                            resolved_manifest.parent / env_file
+                        ).environment
+                        selected_uid = env_data.get("NATIVE_PROCESS_UID")
+                        if selected_uid is not None:
+                            parsed_uid = int(selected_uid)
+                            if parsed_uid > 0:
+                                native_uid = parsed_uid
+                    except (OSError, ValueError):
+                        pass
+            adapter = DshWebSession()
+            adapter.m_manifest_path = resolved_manifest
+            adapter.m_state = state
+            try:
+                token = adapter._read_web_launch_token(state, native_uid=native_uid)
+                with adapter._temporary_web_peer(
+                    state, token, timeout_seconds=_RECOVERY_PEER_TIMEOUT_SECONDS
+                ) as client:
+                    live_receipt = client.receipt(expected_identity, request_id)
+                validated = _valid_terminal_dsh_receipt(
+                    live_receipt,
+                    request_id=request_id,
+                    expected_identity=expected_identity,
+                )
+                if validated is not None:
+                    receipt, outcome = validated
+            except (OSError, ValueError, RuntimeError, BackendExecutionError):
+                pass
+
+        if receipt is None or outcome is None:
+            disk_receipt = _find_persisted_dsh_receipt(
+                home_path / "houmao-web-receipts.json",
+                request_id=request_id,
+                expected_identity=expected_identity,
+            )
+            validated = _valid_terminal_dsh_receipt(
+                disk_receipt,
+                request_id=request_id,
+                expected_identity=expected_identity,
+            )
+            if validated is None:
+                return
+            receipt, outcome = validated
+
+        write_usage_json(turn_dir / "web-receipt.json", receipt)
+        write_usage_json(
+            result_path,
+            {
+                "operation_id": request_id,
+                "outcome": outcome,
+                "identity": expected_identity,
+                "receipt": receipt,
+            },
+        )
+        try:
+            usage = UsageService.from_manifest(resolved_manifest)
+            turns = receipt.get("turns")
+            usage.settle_dsh_web_turn(
+                operation_id=request_id,
+                receipt=receipt if turns else None,
+                outcome=outcome,
+            )
+            usage.reconcile_dsh_web()
+        except (OSError, ValueError, RuntimeError):
+            pass
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, BackendExecutionError):
+        return
