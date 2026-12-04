@@ -53,14 +53,16 @@ class NoArguments(BaseModel):
 
 
 class InterruptArguments(NoArguments):
-    """Select the immediate or queued control path."""
+    """Select the immediate or queued control path and reminder-pausing policy."""
 
     dispatch: Literal["immediate", "queued"] = "immediate"
+    pause_reminders: bool = True
 
 
-class PromptArguments(InterruptArguments):
-    """Provider prompt and optional model or service timeout overrides."""
+class PromptArguments(NoArguments):
+    """Provider prompt and optional model or turn timeout overrides."""
 
+    dispatch: Literal["immediate", "queued"] = "immediate"
     prompt: str = Field(min_length=1)
     admission_policy: GatewayPromptAdmissionPolicy | None = None
     chat_session: GatewayChatSessionSelectorV1 | None = None
@@ -72,9 +74,9 @@ class PromptArguments(InterruptArguments):
     @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
     @classmethod
     def _validate_service_timeouts(cls, value: object) -> float | None:
-        """Validate optional positive finite service turn budgets."""
+        """Validate optional positive finite turn budgets."""
 
-        return validate_optional_service_timeout(value, field_name="service timeout")
+        return validate_optional_service_timeout(value, field_name="turn timeout")
 
 
 class RefreshArguments(NoArguments):

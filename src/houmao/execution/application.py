@@ -214,7 +214,13 @@ def _control(
             except managed.HermesManagerPromptRefused as exc:
                 raise OwnerAdmissionError(exc.code, exc.message) from None
     if isinstance(arguments, InterruptArguments):
-        return _json_result(managed.interrupt_managed_agent(target, dispatch=arguments.dispatch))
+        return _json_result(
+            managed.interrupt_managed_agent(
+                target,
+                dispatch=arguments.dispatch,
+                pause_reminders=arguments.pause_reminders,
+            )
+        )
     if operation == "stop":
         return _json_result(managed.stop_managed_agent(target))
     if isinstance(arguments, RelaunchArguments):

@@ -337,3 +337,26 @@ def test_control_interrupt_cli_forwards_pause_reminders_option(
         ("immediate", False),
         ("immediate", True),
     ]
+
+    # Verify executor argument schema and forwarding support pause_reminders without leaking to prompt.
+    from pydantic import ValidationError
+    from houmao.execution.arguments import InterruptArguments, PromptArguments
+
+    assert InterruptArguments().pause_reminders is True
+    assert InterruptArguments(pause_reminders=False).pause_reminders is False
+    with pytest.raises(ValidationError):
+        PromptArguments(prompt="hi", pause_reminders=False)  # type: ignore[call-arg]
+
+    exec_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        managed_agents,
+        "_executor_payload",
+        lambda _target, op, payload: exec_calls.append((op, dict(payload))) or payload,
+    )
+    exec_target = managed_agents.ManagedAgentTarget(
+        mode="executor",
+        agent_ref="owner",
+        identity=SimpleNamespace(tracked_agent_id="owner"),
+    )
+    managed_agents.interrupt_managed_agent(exec_target, pause_reminders=False)
+    assert exec_calls == [("interrupt", {"dispatch": "immediate", "pause_reminders": False})]

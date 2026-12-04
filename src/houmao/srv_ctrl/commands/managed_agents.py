@@ -2904,12 +2904,11 @@ def interrupt_managed_agent(
     """Interrupt through the live gateway or immediately on a same-host bare agent."""
 
     if target.mode == "executor":
-        if not pause_reminders:
-            raise click.ClickException(
-                "`--no-pause-reminders` is unsupported through the finite execution transport; "
-                "interrupt directly via the owner gateway instead."
-            )
-        return _executor_payload(target, "interrupt", {"dispatch": dispatch})
+        return _executor_payload(
+            target,
+            "interrupt",
+            {"dispatch": dispatch, "pause_reminders": pause_reminders},
+        )
     if (
         _target_uses_pair_api(target)
         or _read_running_agent_manifest(

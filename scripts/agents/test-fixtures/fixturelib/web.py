@@ -133,7 +133,7 @@ def prompt_raw_web(run: dict[str, Any], prompt: str, timeout: float) -> None:
                 prompt,
                 admission_policy="ready_only",
                 operator=False,
-                timeout_seconds=timeout,
+                turn_timeout_seconds=timeout,
             )
         )
         write_json(

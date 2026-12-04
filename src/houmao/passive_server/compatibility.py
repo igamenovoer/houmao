@@ -393,6 +393,7 @@ def managed_web_state_from_native(
         result = results.get(state.last_turn.result, "unknown")
     available = state.availability == "available"
     fresh = available and web_state_is_fresh(state)
+    activity = state.activity if available else None
     active_turn_id = (
         f"native-turn:{state.identity.native_session_id}:{state.active_turn.turn}"
         if state.active_turn is not None
@@ -437,6 +438,10 @@ def managed_web_state_from_native(
             active_turn_id=active_turn_id,
             last_turn_id=last_turn_id,
             last_outcome=outcome,
+            activity_phase=activity.phase if activity is not None else None,
+            last_activity_at_utc=activity.last_activity_at_utc if activity is not None else None,
+            activity_sequence=activity.activity_sequence if activity is not None else None,
+            active_tool_count=activity.active_tool_count if activity is not None else None,
         ),
         diagnostics=[
             HoumaoErrorDetail(kind="web_unavailable", message=message)

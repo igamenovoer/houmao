@@ -989,7 +989,7 @@ def test_web_prompt_timeout_forwarding_and_kimi_web_inactivity_rejection(
     assert dispatched[-1]["turn_timeout_seconds"] == 450.0
     assert dispatched[-1]["inactivity_timeout_seconds"] == 90.0
 
-    # Verify adapter forwarding into controller.send_web_prompt omits None kwargs and forwards set ones.
+    # Verify adapter forwarding into controller.send_web_prompt passes None defaults and set overrides directly.
     adapter.m_manifest_path = tmp_path / "manifest.json"
     send_calls: list[dict[str, object]] = []
     fake_backend = Mock()
@@ -1011,8 +1011,8 @@ def test_web_prompt_timeout_forwarding_and_kimi_web_inactivity_rejection(
         admission_policy="ready_only",
         operator=True,
     )
-    assert "turn_timeout_seconds" not in send_calls[-1]
-    assert "inactivity_timeout_seconds" not in send_calls[-1]
+    assert send_calls[-1]["turn_timeout_seconds"] is None
+    assert send_calls[-1]["inactivity_timeout_seconds"] is None
 
     adapter.submit_web_prompt(
         prompt="bounded web",

@@ -116,6 +116,8 @@ def test_gateway_usage_collection_follows_gateway_lifecycle(
     runtime = SimpleNamespace(
         m_lock=lock,
         m_reminder_condition=threading.Condition(lock),
+        m_notifier_condition=threading.Condition(lock),
+        _notify_idle_schedulers_locked=Mock(),
         m_paths=SimpleNamespace(),
         m_host="127.0.0.1",
         m_port=19891,

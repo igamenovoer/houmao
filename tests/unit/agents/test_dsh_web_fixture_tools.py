@@ -174,7 +174,7 @@ def test_raw_web_followup_reconstructs_without_start_and_keeps_auth_private(
             "action": "prompt",
             "admission_policy": "ready_only",
             "operator": False,
-            "timeout_seconds": 17,
+            "turn_timeout_seconds": 17,
         }
     ]
     assert len([row for row in calls if row["action"] == "close"]) == 4

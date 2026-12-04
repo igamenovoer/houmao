@@ -231,3 +231,57 @@ def test_interrupt_control_request_defaults_pause_reminders_true_and_supports_op
 
     with pytest.raises(ValidationError):
         GatewayInterruptControlRequestV1.model_validate({"pause_reminders": "false"})
+
+
+def test_managed_web_state_from_native_projects_live_activity_onto_control() -> None:
+    """Direct manager/passive Web state projection surfaces flat live activity fields."""
+
+    from houmao.passive_server.compatibility import managed_web_state_from_native
+    from houmao.server.models import HoumaoManagedAgentIdentity
+
+    identity = HoumaoManagedAgentIdentity(
+        tracked_agent_id="owner-web",
+        transport="web",
+        agent_id="owner-web",
+        agent_name="owner-web",
+        tool="dsh",
+        mode="web",
+        backend="dsh_web",
+        runtime_session_id="runtime-1",
+    )
+    active_state = GatewayWebControlStateV1(
+        origin=_metadata().origin,
+        browser_url=_metadata().browser_url,
+        identity=_metadata().identity,
+        availability="available",
+        host_process_alive=True,
+        control_available=True,
+        observed_at_utc="2026-12-04T02:00:02Z",
+        sequence=4,
+        cursor=10,
+        active_turn={"turn": 2, "start_sequence": 9},
+        activity=ServiceTurnActivityV1(
+            phase="tool_running",
+            last_activity_at_utc="2026-12-04T02:00:02Z",
+            activity_sequence=12,
+            active_tool_count=2,
+            thought_chunks_seen=5,
+            message_chunks_seen=1,
+        ),
+    )
+    projected = managed_web_state_from_native(identity=identity, state=active_state)
+    assert projected.control is not None
+    assert projected.control.activity_phase == "tool_running"
+    assert projected.control.last_activity_at_utc == "2026-12-04T02:00:02Z"
+    assert projected.control.activity_sequence == 12
+    assert projected.control.active_tool_count == 2
+
+    unavailable_state = active_state.model_copy(update={"availability": "unavailable"})
+    projected_unavailable = managed_web_state_from_native(
+        identity=identity, state=unavailable_state
+    )
+    assert projected_unavailable.control is not None
+    assert projected_unavailable.control.activity_phase is None
+    assert projected_unavailable.control.last_activity_at_utc is None
+    assert projected_unavailable.control.activity_sequence is None
+    assert projected_unavailable.control.active_tool_count is None

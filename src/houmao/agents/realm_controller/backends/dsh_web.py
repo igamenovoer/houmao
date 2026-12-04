@@ -1347,7 +1347,9 @@ class DshWebSession:
         try:
             dispatch_permission = None
             if control is not None:
-                native_gid_text = self.plan.env.get("NATIVE_PROCESS_GID")
+                native_gid_text = (
+                    self.m_plan.env.get("NATIVE_PROCESS_GID") if self.m_plan is not None else None
+                )
                 if os.geteuid() == 0 and native_gid_text is not None:
                     native_gid = int(native_gid_text)
                     fence_root = self.plan.home_path.parent.parent / "native-dispatch"

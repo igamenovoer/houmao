@@ -1378,11 +1378,6 @@ class _NativeWebGatewayAdapter:
         controller = resume_runtime_session(
             session_manifest_path=self.m_manifest_path, existing_only=True
         )
-        timeout_kwargs: dict[str, Any] = {}
-        if turn_timeout_seconds is not None:
-            timeout_kwargs["turn_timeout_seconds"] = turn_timeout_seconds
-        if inactivity_timeout_seconds is not None:
-            timeout_kwargs["inactivity_timeout_seconds"] = inactivity_timeout_seconds
         try:
             events = controller.send_web_prompt(
                 prompt=prompt,
@@ -1391,8 +1386,9 @@ class _NativeWebGatewayAdapter:
                 turn_artifact_dir_name=turn_id,
                 session_selection=session_selection,
                 execution_model=execution_model,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
                 refresh_registry=False,
-                **timeout_kwargs,
             )
             self._require_successful_terminal_result(events)
         finally:
@@ -1525,11 +1521,6 @@ class _NativeWebGatewayAdapter:
         backend = cast(_WebBackend, controller.backend_session)
         self.m_attempts[id(control)] = backend
         backend.configure_request_dispatch(control)
-        timeout_kwargs: dict[str, Any] = {}
-        if turn_timeout_seconds is not None:
-            timeout_kwargs["turn_timeout_seconds"] = turn_timeout_seconds
-        if inactivity_timeout_seconds is not None:
-            timeout_kwargs["inactivity_timeout_seconds"] = inactivity_timeout_seconds
         try:
             events = controller.send_web_prompt(
                 prompt=prompt,
@@ -1537,8 +1528,9 @@ class _NativeWebGatewayAdapter:
                 operator=operator,
                 turn_artifact_dir_name=turn_id,
                 session_selection=session_selection,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
                 refresh_registry=False,
-                **timeout_kwargs,
             )
             self._require_successful_terminal_result(events)
         finally:

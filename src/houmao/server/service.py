@@ -422,10 +422,16 @@ class LocalCompatibilityTransportBridge:
 class _ManagedHeadlessDispatchControl(HeadlessDispatchControl):
     """Use the caller's selected fence without renewing or reactivating it."""
 
-    def prepare_bridge_permission(self, turn_dir: Path) -> Path:
+    def prepare_bridge_permission(
+        self,
+        turn_dir: Path,
+        *,
+        reader_gid: int | None = None,
+        manifest_path: Path | None = None,
+    ) -> Path:
         """Pass the selected source through to the bridge without overwriting it."""
 
-        del turn_dir
+        del turn_dir, reader_gid, manifest_path
         self.require_allowed()
         if self.m_permission_path is None:
             raise BackendExecutionError("Immediate dispatch permission is unavailable")
