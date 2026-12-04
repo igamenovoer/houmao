@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
 import subprocess
 from types import SimpleNamespace
 import threading
+import time
 from unittest.mock import Mock
 
 from fastapi import HTTPException
@@ -23,7 +25,11 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayAttachBackendMetadataServiceV1,
     GatewayAttachContractV1,
     GatewayControlInputRequestV1,
+    GatewayInterruptControlRequestV1,
     GatewayPromptControlRequestV1,
+    GatewayReminderCreateBatchV1,
+    GatewayReminderDefinitionV1,
+    GatewayReminderPutV1,
     GatewayRequestCreateV1,
     GatewayWebActiveTurnV1,
     GatewayStatusV1,
@@ -33,9 +39,14 @@ from houmao.agents.realm_controller.gateway_models import (
 from houmao.agents.realm_controller import runtime as runtime_module
 from houmao.agents.realm_controller.gateway_service import (
     GatewayServiceRuntime,
+    _GatewayTargetState,
     _LocalHeadlessGatewayAdapter,
     _ManagedServiceGatewayAdapter,
     _NativeWebGatewayAdapter,
+)
+from houmao.agents.realm_controller.managed_control import (
+    ManagedControlCapabilitiesV1,
+    ServiceTurnActivityV1,
 )
 from houmao.agents.realm_controller.native_surface import WebNativeSurfaceV1
 from houmao.agents.realm_controller.web_observation import WebObservation
@@ -213,6 +224,16 @@ def _runtime(
     runtime.m_attach_contract = adapter.m_attach_contract
     runtime.m_lock = threading.Lock()
     runtime.m_reminder_condition = threading.Condition(runtime.m_lock)
+    runtime.m_notifier_condition = threading.Condition(runtime.m_lock)
+    runtime.m_notifier_pending_channels = {}
+    runtime.m_notifier_cycle_active = False
+    runtime.m_notifier_next_poll_at = {}
+    runtime.m_notifier_idle_retry_after = {}
+    runtime.m_reminders = {}
+    runtime.m_active_reminder_id = None
+    runtime.m_log_lock = threading.Lock()
+    runtime.m_rate_limited_logs = {}
+    runtime.m_diagnostic_logger = SimpleNamespace(emit=lambda **_: None)
     runtime.m_stop_event = threading.Event()
     runtime.m_worker_thread = threading.current_thread()
     runtime.m_host = "127.0.0.1"
@@ -225,7 +246,10 @@ def _runtime(
     runtime.m_tui_tracking = None
     runtime.m_usage_manifest_path = tmp_path / "manifest.json"
     runtime.m_paths = SimpleNamespace(
-        events_path=tmp_path / "events.jsonl", queue_path=tmp_path / "queue.sqlite"
+        events_path=tmp_path / "events.jsonl",
+        queue_path=tmp_path / "queue.sqlite",
+        logs_dir=tmp_path / "logs",
+        log_path=tmp_path / "logs" / "gateway.log",
     )
     _ensure_queue_database(runtime.m_paths.queue_path)
     status = GatewayStatusV1(
@@ -833,3 +857,442 @@ def test_web_mailbox_cycles_use_immediate_native_admission_and_metadata_only_sto
             is None
         )
     assert delivered.call_count == 2
+
+
+def test_web_owner_observation_projects_live_activity_and_clears_when_disconnected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`GatewayServiceRuntime._owner_observation` projects Web activity onto flat status fields."""
+
+    runtime, _, _ = _runtime(tmp_path, monkeypatch)
+    activity_ts = datetime.now(UTC).isoformat()
+    payload = _state()
+    payload["active_turn"] = {"turn": 6, "start_sequence": 21}
+    payload["admission"]["ready_only"] = False
+    payload["activity"] = {
+        "phase": "thinking",
+        "last_activity_at_utc": activity_ts,
+        "activity_sequence": 11,
+        "active_tool_count": 2,
+        "thought_chunks_seen": 19,
+        "message_chunks_seen": 0,
+    }
+    web_state = WebObservation(
+        metadata=_metadata(), state=lambda: payload, history=lambda **_: _page(1)
+    ).refresh()
+    assert web_state.activity == ServiceTurnActivityV1(
+        phase="thinking",
+        last_activity_at_utc=activity_ts,
+        activity_sequence=11,
+        active_tool_count=2,
+        thought_chunks_seen=19,
+        message_chunks_seen=0,
+    )
+    manifest = SimpleNamespace(mode="web", backend="dsh_web")
+    capabilities = ManagedControlCapabilitiesV1(
+        tool="dsh",
+        mode="web",
+        backend="dsh_web",
+        operations=(
+            "state",
+            "stop",
+            "relaunch",
+            "prompt",
+            "interrupt",
+            "events",
+            "usage",
+            "human_handoff",
+        ),
+        evidence_source="web_native",
+        correlation="native_turn",
+    )
+    attempt = SimpleNamespace(request_id="req-live-web")
+    connected = runtime._owner_observation(
+        manifest=manifest,
+        capabilities=capabilities,
+        target=_GatewayTargetState(
+            instance_id="inst",
+            connectivity="connected",
+            terminal_surface_eligibility="unknown",
+            prompt_admission_open=True,
+            web=web_state,
+        ),
+        attempt=attempt,
+        owner_available=True,
+        ready=False,
+    )
+    assert connected is not None
+    assert connected.activity_phase == "thinking"
+    assert connected.last_activity_at_utc == activity_ts
+    assert connected.activity_sequence == 11
+    assert connected.active_tool_count == 2
+    assert connected.active_request_id == "req-live-web"
+    assert connected.active_turn_id == "6"
+
+    disconnected = runtime._owner_observation(
+        manifest=manifest,
+        capabilities=capabilities,
+        target=_GatewayTargetState(
+            instance_id="inst",
+            connectivity="unavailable",
+            terminal_surface_eligibility="unknown",
+            prompt_admission_open=False,
+            web=web_state,
+        ),
+        attempt=attempt,
+        owner_available=True,
+        ready=False,
+    )
+    assert disconnected is not None
+    assert disconnected.activity_phase is None
+    assert disconnected.last_activity_at_utc is None
+    assert disconnected.activity_sequence is None
+    assert disconnected.active_tool_count is None
+
+
+def test_web_prompt_timeout_forwarding_and_kimi_web_inactivity_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DSH Web forwards both timeouts; Kimi Web forwards turn timeout and rejects inactivity."""
+
+    runtime, adapter, _ = _runtime(tmp_path, monkeypatch)
+    dispatched: list[dict[str, object]] = []
+
+    def submit(**kwargs: object) -> None:
+        dispatched.append(dict(kwargs))
+        kwargs["control"].confirm_handoff()
+
+    monkeypatch.setattr(adapter, "submit_scoped_web_prompt", submit)
+
+    dsh_direct = runtime.control_prompt(
+        GatewayPromptControlRequestV1(
+            prompt="long dsh reasoning",
+            turn_timeout_seconds=600.0,
+            inactivity_timeout_seconds=120.0,
+        )
+    )
+    assert dsh_direct.sent is True
+    assert dispatched[-1]["turn_timeout_seconds"] == 600.0
+    assert dispatched[-1]["inactivity_timeout_seconds"] == 120.0
+
+    dsh_req = runtime.create_request(
+        GatewayRequestCreateV1(
+            kind="submit_prompt",
+            payload={
+                "prompt": "dsh request",
+                "turn_timeout_seconds": 450.0,
+                "inactivity_timeout_seconds": 90.0,
+            },
+        )
+    )
+    assert dsh_req.state == "accepted"
+    assert dispatched[-1]["turn_timeout_seconds"] == 450.0
+    assert dispatched[-1]["inactivity_timeout_seconds"] == 90.0
+
+    # Verify adapter forwarding into controller.send_web_prompt omits None kwargs and forwards set ones.
+    adapter.m_manifest_path = tmp_path / "manifest.json"
+    send_calls: list[dict[str, object]] = []
+    fake_backend = Mock()
+
+    def fake_send_web_prompt(**kwargs: object) -> list[SessionEvent]:
+        send_calls.append(dict(kwargs))
+        return [
+            SessionEvent(kind="done", message="ok", turn_index=1, payload={"outcome": "completed"})
+        ]
+
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.gateway_service.resume_runtime_session",
+        lambda **_: SimpleNamespace(
+            backend_session=fake_backend, send_web_prompt=fake_send_web_prompt
+        ),
+    )
+    adapter.submit_web_prompt(
+        prompt="default unbounded",
+        admission_policy="ready_only",
+        operator=True,
+    )
+    assert "turn_timeout_seconds" not in send_calls[-1]
+    assert "inactivity_timeout_seconds" not in send_calls[-1]
+
+    adapter.submit_web_prompt(
+        prompt="bounded web",
+        admission_policy="ready_only",
+        operator=True,
+        turn_timeout_seconds=300.0,
+        inactivity_timeout_seconds=45.0,
+    )
+    assert send_calls[-1]["turn_timeout_seconds"] == 300.0
+    assert send_calls[-1]["inactivity_timeout_seconds"] == 45.0
+
+    # Switch backend to kimi_web: turn_timeout_seconds allowed, inactivity_timeout_seconds -> HTTP 422.
+    adapter.m_attach_contract.backend = "kimi_web"
+    adapter.m_attach_contract.backend_metadata = _metadata().model_copy(update={"tool": "kimi"})
+    kimi_claim = Mock(generation_id="generation", mode="web")
+
+    def reserve(*, request_id: str, **_kwargs: object) -> object:
+        kimi_claim.turn_dir = tmp_path / "manifest.turn-artifacts" / request_id
+        return kimi_claim
+
+    def kimi_submit(*, turn_id: str, control: object, **kwargs: object) -> None:
+        dispatched.append({"turn_id": turn_id, **kwargs})
+        kimi_claim.turn_dir.mkdir(parents=True, exist_ok=True)
+        (kimi_claim.turn_dir / "web-receipt.json").write_text(
+            json.dumps(
+                {
+                    "operation_id": turn_id,
+                    "identity": _metadata().identity.model_dump(mode="json"),
+                    "status": "queued",
+                    "message_id": "msg-kimi-1",
+                }
+            )
+        )
+        control.confirm_durable_handoff()
+
+    monkeypatch.setattr(runtime, "_reserve_prompt", reserve)
+    monkeypatch.setattr(adapter, "submit_scoped_web_prompt", kimi_submit)
+
+    kimi_ok = runtime.control_prompt(
+        GatewayPromptControlRequestV1(prompt="kimi bounded", turn_timeout_seconds=180.0)
+    )
+    assert kimi_ok.operation_id is not None
+    assert dispatched[-1]["turn_timeout_seconds"] == 180.0
+    assert dispatched[-1]["inactivity_timeout_seconds"] is None
+
+    before_count = len(dispatched)
+    with pytest.raises(HTTPException) as direct_err:
+        runtime.control_prompt(
+            GatewayPromptControlRequestV1(
+                prompt="kimi inactivity rejected",
+                inactivity_timeout_seconds=60.0,
+            )
+        )
+    assert direct_err.value.status_code == 422
+    assert direct_err.value.detail["error_code"] == "unsupported_control"
+
+    with pytest.raises(HTTPException) as req_err:
+        runtime.create_request(
+            GatewayRequestCreateV1(
+                kind="submit_prompt",
+                payload={"prompt": "kimi inactivity rejected", "inactivity_timeout_seconds": 60.0},
+            )
+        )
+    assert req_err.value.status_code == 422
+    assert len(dispatched) == before_count
+
+
+@pytest.mark.parametrize("backend", ["dsh_web", "kimi_web"])
+def test_web_interrupt_succeeds_during_blocked_reconciliation_and_503_when_disconnected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Connected verified Web hosts allow interrupt during blocked_reconciliation while prompts stay blocked."""
+
+    runtime, adapter, _ = _runtime(tmp_path, monkeypatch)
+    adapter.m_attach_contract.backend = backend
+    status = runtime._refresh_status_snapshot(active_execution="idle")
+    status.request_admission = "blocked_reconciliation"
+    status.managed_agent_connectivity = "connected"
+    status.web.active_turn = GatewayWebActiveTurnV1(turn=7, start_sequence=42)
+    status.web.can_accept_prompt_now = False
+
+    # Prompts remain blocked under blocked_reconciliation.
+    with pytest.raises(HTTPException) as blocked_prompt:
+        runtime.control_prompt(GatewayPromptControlRequestV1(prompt="blocked"))
+    assert blocked_prompt.value.status_code == 409
+
+    with pytest.raises(HTTPException) as blocked_req:
+        runtime.create_request(
+            GatewayRequestCreateV1(kind="submit_prompt", payload={"prompt": "blocked"})
+        )
+    assert blocked_req.value.status_code == 409
+
+    # Emergency interrupt reaches the captured active turn.
+    interrupt = Mock()
+    monkeypatch.setattr(adapter, "interrupt_captured", interrupt)
+    result = runtime.control_interrupt(GatewayInterruptControlRequestV1())
+    assert result.state == "completed"
+    interrupt.assert_called_once()
+    assert interrupt.call_args.args[0].active_turn.start_sequence == 42
+
+    # Idle interrupt during blocked_reconciliation returns clean completed without lifting block.
+    interrupt.reset_mock()
+    status.web.active_turn = None
+    idle_result = runtime.control_interrupt(GatewayInterruptControlRequestV1())
+    assert idle_result.state == "completed"
+    interrupt.assert_called_once()
+    assert interrupt.call_args.args[0].active_turn is None
+    with pytest.raises(HTTPException) as still_blocked:
+        runtime.create_request(
+            GatewayRequestCreateV1(kind="submit_prompt", payload={"prompt": "still blocked"})
+        )
+    assert still_blocked.value.status_code == 409
+
+    # Disconnected Web host still fails with HTTP 503.
+    status.managed_agent_connectivity = "unavailable"
+    with pytest.raises(HTTPException) as disconnected_err:
+        runtime.control_interrupt(GatewayInterruptControlRequestV1())
+    assert disconnected_err.value.status_code == 503
+
+
+def test_control_interrupt_pauses_reminders_before_cancel_settles_with_opt_out_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit interrupt pauses active reminders by default, supports opt-out, and allows resume."""
+
+    runtime, adapter, _ = _runtime(tmp_path, monkeypatch)
+    runtime.m_attach_contract.attach_identity = "web-owner"
+    status = runtime._refresh_status_snapshot(active_execution="idle")
+    status.web.active_turn = GatewayWebActiveTurnV1(turn=4, start_sequence=15)
+
+    past_due = (datetime.now(UTC) - timedelta(seconds=30)).isoformat()
+    created = runtime.create_reminders(
+        GatewayReminderCreateBatchV1(
+            reminders=[
+                GatewayReminderDefinitionV1(
+                    mode="repeat",
+                    title="Continue work",
+                    prompt="keep going",
+                    ranking=1,
+                    deliver_at_utc=past_due,
+                    interval_seconds=60,
+                    paused=False,
+                ),
+                GatewayReminderDefinitionV1(
+                    mode="repeat",
+                    title="Already paused",
+                    prompt="stay paused",
+                    ranking=2,
+                    deliver_at_utc=past_due,
+                    interval_seconds=60,
+                    paused=True,
+                ),
+            ]
+        )
+    )
+    active_id = created.reminders[0].reminder_id
+    already_paused_id = created.reminders[1].reminder_id
+
+    observed_paused_during_cancel: list[bool] = []
+
+    def check_paused_before_cancel(_state: object, *, operation_id: str) -> None:
+        """Verify reminder pause took effect before native cancellation ran."""
+
+        del operation_id
+        observed_paused_during_cancel.append(runtime.m_reminders[active_id].paused)
+
+    monkeypatch.setattr(adapter, "interrupt_captured", check_paused_before_cancel)
+    receipt = runtime.control_interrupt(GatewayInterruptControlRequestV1())
+    assert receipt.state == "completed"
+    assert observed_paused_during_cancel == [True]
+    assert runtime.get_reminder(reminder_id=active_id).paused is True
+    assert runtime.get_reminder(reminder_id=already_paused_id).paused is True
+
+    events = [
+        json.loads(line)
+        for line in runtime.m_paths.events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    pause_events = [
+        event for event in events if event.get("kind") == "reminder_paused_by_interrupt"
+    ]
+    assert len(pause_events) == 1
+    assert pause_events[0]["operation_id"] == receipt.request_id
+    assert pause_events[0]["paused_reminder_ids"] == [active_id]
+
+    # Disconnected interrupt must not pause a resumed reminder.
+    resumed = runtime.put_reminder(
+        reminder_id=active_id,
+        request_payload=GatewayReminderPutV1(
+            mode="repeat",
+            title="Continue work",
+            prompt="keep going",
+            ranking=1,
+            deliver_at_utc=past_due,
+            interval_seconds=60,
+            paused=False,
+        ),
+    )
+    assert resumed.paused is False
+
+    # Explicit opt-out keeps the active reminder armed.
+    observed_paused_during_cancel.clear()
+    opt_out_receipt = runtime.control_interrupt(
+        GatewayInterruptControlRequestV1(pause_reminders=False)
+    )
+    assert opt_out_receipt.state == "completed"
+    assert observed_paused_during_cancel == [False]
+    assert runtime.get_reminder(reminder_id=active_id).paused is False
+
+    # Disconnected host returns 503 without pausing reminders.
+    status.managed_agent_connectivity = "unavailable"
+    with pytest.raises(HTTPException) as disconnected:
+        runtime.control_interrupt(GatewayInterruptControlRequestV1())
+    assert disconnected.value.status_code == 503
+    assert runtime.get_reminder(reminder_id=active_id).paused is False
+
+
+def test_web_reminder_loop_yields_to_active_notifier_cycle_then_runs_after_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overdue Web reminders yield while a mail-notifier cycle is active and run once released."""
+
+    runtime, _, _ = _runtime(tmp_path, monkeypatch)
+    runtime.m_attach_contract.attach_identity = "web-owner"
+    past_due = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
+    runtime.create_reminders(
+        GatewayReminderCreateBatchV1(
+            reminders=[
+                GatewayReminderDefinitionV1(
+                    mode="one_off",
+                    title="Continuation",
+                    prompt="continue",
+                    ranking=1,
+                    deliver_at_utc=past_due,
+                    paused=False,
+                )
+            ]
+        )
+    )
+    delivered = threading.Event()
+    submitted: list[str] = []
+
+    def fake_submit(**kwargs: object) -> None:
+        submitted.append(str(kwargs["prompt"]))
+        delivered.set()
+
+    monkeypatch.setattr(runtime, "_submit_prompt_via_adapter", fake_submit)
+    runtime.m_notifier_cycle_active = True
+    thread = threading.Thread(target=runtime._reminder_loop, daemon=True)
+    thread.start()
+    try:
+        # While notifier cycle is active, overdue reminder must yield and record notifier_priority.
+        deadline = time.monotonic() + 2.0
+        deferred_seen = False
+        while time.monotonic() < deadline:
+            if runtime.m_paths.events_path.is_file():
+                lines = [
+                    json.loads(line)
+                    for line in runtime.m_paths.events_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if any(
+                    item.get("kind") == "reminder_deferred"
+                    and "mail-notifier" in str(item.get("detail", ""))
+                    for item in lines
+                ):
+                    deferred_seen = True
+                    break
+            time.sleep(0.02)
+        assert deferred_seen
+        assert submitted == []
+
+        # Releasing the active notifier cycle wakes the reminder immediately.
+        with runtime.m_lock:
+            runtime.m_notifier_cycle_active = False
+            runtime._notify_idle_schedulers_locked()
+        assert delivered.wait(2.0)
+        assert submitted == ["continue"]
+    finally:
+        runtime.m_stop_event.set()
+        with runtime.m_lock:
+            runtime._notify_idle_schedulers_locked()
+        thread.join(timeout=2.0)

@@ -674,6 +674,7 @@ class GatewayWebControlStateV1(_StrictGatewayModel):
     cursor: int = Field(ge=-1)
     active_turn: GatewayWebActiveTurnV1 | None = None
     last_turn: GatewayWebLastTurnV1 | None = None
+    activity: ServiceTurnActivityV1 | None = None
     pending_inbox: list[GatewayWebPendingInputV1] = Field(default_factory=list)
     interaction_waits: list[Literal["approval", "question", "other"]] = Field(default_factory=list)
     admission: GatewayWebAdmissionV1 = Field(default_factory=GatewayWebAdmissionV1)
@@ -1315,9 +1316,9 @@ class GatewayRequestPayloadSubmitPromptV1(_StrictGatewayModel):
     @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
     @classmethod
     def _validate_service_timeouts(cls, value: object) -> float | None:
-        """Validate optional positive finite service turn budgets."""
+        """Validate optional positive finite turn budgets."""
 
-        return validate_optional_service_timeout(value, field_name="service timeout")
+        return validate_optional_service_timeout(value, field_name="turn timeout")
 
 
 class GatewayRequestPayloadInterruptV1(_StrictGatewayModel):
@@ -1330,6 +1331,7 @@ class GatewayInterruptControlRequestV1(_StrictGatewayModel):
     """Dispatch policy for a verbatim interrupt on the selected target."""
 
     dispatch: Literal["immediate", "queued"] = "immediate"
+    pause_reminders: bool = True
 
 
 class GatewayControlInputRequestV1(_StrictGatewayModel):
@@ -1391,9 +1393,9 @@ class GatewayPromptControlRequestV1(_StrictGatewayModel):
     @field_validator("turn_timeout_seconds", "inactivity_timeout_seconds", mode="before")
     @classmethod
     def _validate_service_timeouts(cls, value: object) -> float | None:
-        """Validate optional positive finite service turn budgets."""
+        """Validate optional positive finite turn budgets."""
 
-        return validate_optional_service_timeout(value, field_name="service timeout")
+        return validate_optional_service_timeout(value, field_name="turn timeout")
 
     @model_validator(mode="after")
     def _validate_schema(self) -> "GatewayPromptControlRequestV1":

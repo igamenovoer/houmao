@@ -10,6 +10,11 @@ import pytest
 from pydantic import ValidationError
 
 from houmao.agents.realm_controller.errors import SessionManifestError
+from houmao.agents.realm_controller.gateway_models import (
+    GatewayInterruptControlRequestV1,
+    GatewayWebControlStateV1,
+)
+from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
 from houmao.agents.realm_controller.manifest import (
     SessionManifestRequest,
     build_session_manifest_payload,
@@ -141,3 +146,88 @@ def test_registry_web_discovery_requires_typed_surface_and_keeps_supervisor_sepa
     invalid["native_surface"] = None
     with pytest.raises(ValidationError, match="native Web surface"):
         ManagedAgentRegistryRecordV3.model_validate(invalid)
+
+
+def test_web_control_state_accepts_optional_bounded_activity_and_rejects_malformed() -> None:
+    """`GatewayWebControlStateV1` projects optional `ServiceTurnActivityV1` strictly."""
+
+    base = {
+        "identity": _metadata().identity.model_dump(mode="json"),
+        "origin": _metadata().origin,
+        "browser_url": _metadata().browser_url,
+        "availability": "available",
+        "control_available": True,
+        "observed_at_utc": "2026-12-04T02:00:00Z",
+        "sequence": 4,
+        "cursor": 12,
+        "active_turn": {"turn": 2, "start_sequence": 11},
+        "can_accept_prompt_now": False,
+    }
+    idle_default = GatewayWebControlStateV1.model_validate(base)
+    assert idle_default.activity is None
+
+    active = GatewayWebControlStateV1.model_validate(
+        {
+            **base,
+            "activity": {
+                "phase": "thinking",
+                "last_activity_at_utc": "2026-12-04T02:00:01Z",
+                "activity_sequence": 7,
+                "active_tool_count": 1,
+                "thought_chunks_seen": 14,
+                "message_chunks_seen": 2,
+            },
+        }
+    )
+    assert isinstance(active.activity, ServiceTurnActivityV1)
+    assert active.activity.phase == "thinking"
+    assert active.activity.activity_sequence == 7
+    assert active.activity.active_tool_count == 1
+
+    for bad_activity in (
+        {
+            "phase": "unknown_phase",
+            "last_activity_at_utc": "2026-12-04T02:00:01Z",
+            "activity_sequence": 1,
+        },
+        {
+            "phase": "thinking",
+            "last_activity_at_utc": "2026-12-04T02:00:01Z",
+            "activity_sequence": 0,
+        },
+        {
+            "phase": "thinking",
+            "last_activity_at_utc": "2026-12-04T02:00:01Z",
+            "activity_sequence": 1,
+            "active_tool_count": -1,
+        },
+        {
+            "phase": "thinking",
+            "last_activity_at_utc": "2026-12-04T02:00:01Z",
+            "activity_sequence": 1,
+            "prompt": "secret reasoning text",
+        },
+    ):
+        with pytest.raises(ValidationError):
+            GatewayWebControlStateV1.model_validate({**base, "activity": bad_activity})
+
+
+def test_interrupt_control_request_defaults_pause_reminders_true_and_supports_opt_out() -> None:
+    """`GatewayInterruptControlRequestV1` pauses reminders by default with strict bool opt-out."""
+
+    default_req = GatewayInterruptControlRequestV1()
+    assert default_req.dispatch == "immediate"
+    assert default_req.pause_reminders is True
+
+    empty_req = GatewayInterruptControlRequestV1.model_validate({})
+    assert empty_req.pause_reminders is True
+
+    compat_req = GatewayInterruptControlRequestV1.model_validate({"dispatch": "immediate"})
+    assert compat_req.pause_reminders is True
+
+    opt_out = GatewayInterruptControlRequestV1.model_validate({"pause_reminders": False})
+    assert opt_out.dispatch == "immediate"
+    assert opt_out.pause_reminders is False
+
+    with pytest.raises(ValidationError):
+        GatewayInterruptControlRequestV1.model_validate({"pause_reminders": "false"})

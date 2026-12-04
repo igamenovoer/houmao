@@ -282,14 +282,14 @@ def terminal_entry_gateway_command(interact: bool, signer: Path | None) -> None:
     "--turn-timeout-seconds",
     type=float,
     default=None,
-    help="Optional wall-clock timeout in seconds for a service-mode turn (default: unbounded).",
+    help="Optional wall-clock timeout in seconds for a service or Web turn (default: unbounded).",
 )
 @click.option(
     "--inactivity-timeout-seconds",
     type=float,
     default=None,
     help=(
-        "Optional idle-model timeout in seconds for a service-mode turn "
+        "Optional idle-model timeout in seconds for a service or DSH Web turn "
         "(pauses during active tools; default: unbounded)."
     ),
 )
@@ -353,11 +353,21 @@ def prompt_gateway_command(
 
 
 @gateway_group.command(name="interrupt")
+@click.option(
+    "--pause-reminders/--no-pause-reminders",
+    default=True,
+    show_default=True,
+    help=(
+        "Pause unpaused gateway-owned in-memory reminders before cancellation settles "
+        "(default: pause)."
+    ),
+)
 @_current_session_option
 @_target_tmux_session_option
 @_gateway_pair_port_option()
 @managed_agent_selector_options
 def interrupt_gateway_command(
+    pause_reminders: bool,
     current_session: bool,
     target_tmux_session: str | None,
     pair_port: int | None,
@@ -374,7 +384,7 @@ def interrupt_gateway_command(
         target_tmux_session=target_tmux_session,
         operation_name="interrupt",
     )
-    emit(gateway_interrupt(target))
+    emit(gateway_interrupt(target, pause_reminders=pause_reminders))
 
 
 @gateway_group.command(name="send-keys")

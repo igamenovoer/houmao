@@ -415,6 +415,7 @@ from houmao.shared_tui_tracking.ownership import SingleSessionTrackingRuntime
 _QUEUE_POLL_INTERVAL_SECONDS = 0.2
 _REMINDER_BUSY_RETRY_INTERVAL_SECONDS = 0.2
 _NOTIFIER_IDLE_CHECK_INTERVAL_SECONDS = 0.2
+_NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS = 1.0
 _NOTIFIER_RATE_LIMIT_SECONDS = 30.0
 _DEFAULT_TUI_RESET_PROMPT = "/clear"
 _PUBLIC_INPUT_WINDOW_SECONDS = 60.0
@@ -1369,12 +1370,19 @@ class _NativeWebGatewayAdapter:
         turn_id: str | None = None,
         session_selection: HeadlessTurnSessionSelection | None = None,
         execution_model: ModelConfig | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> None:
         """Forward only explicitly requested native policy through runtime accounting."""
 
         controller = resume_runtime_session(
             session_manifest_path=self.m_manifest_path, existing_only=True
         )
+        timeout_kwargs: dict[str, Any] = {}
+        if turn_timeout_seconds is not None:
+            timeout_kwargs["turn_timeout_seconds"] = turn_timeout_seconds
+        if inactivity_timeout_seconds is not None:
+            timeout_kwargs["inactivity_timeout_seconds"] = inactivity_timeout_seconds
         try:
             events = controller.send_web_prompt(
                 prompt=prompt,
@@ -1384,6 +1392,7 @@ class _NativeWebGatewayAdapter:
                 session_selection=session_selection,
                 execution_model=execution_model,
                 refresh_registry=False,
+                **timeout_kwargs,
             )
             self._require_successful_terminal_result(events)
         finally:
@@ -1505,6 +1514,8 @@ class _NativeWebGatewayAdapter:
         control: HeadlessDispatchControl,
         admission_policy: GatewayPromptAdmissionPolicy,
         operator: bool,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> None:
         """Bind one explicit or ordinary insertion to its request's native guard."""
 
@@ -1514,6 +1525,11 @@ class _NativeWebGatewayAdapter:
         backend = cast(_WebBackend, controller.backend_session)
         self.m_attempts[id(control)] = backend
         backend.configure_request_dispatch(control)
+        timeout_kwargs: dict[str, Any] = {}
+        if turn_timeout_seconds is not None:
+            timeout_kwargs["turn_timeout_seconds"] = turn_timeout_seconds
+        if inactivity_timeout_seconds is not None:
+            timeout_kwargs["inactivity_timeout_seconds"] = inactivity_timeout_seconds
         try:
             events = controller.send_web_prompt(
                 prompt=prompt,
@@ -1522,6 +1538,7 @@ class _NativeWebGatewayAdapter:
                 turn_artifact_dir_name=turn_id,
                 session_selection=session_selection,
                 refresh_registry=False,
+                **timeout_kwargs,
             )
             self._require_successful_terminal_result(events)
         finally:
@@ -2612,6 +2629,11 @@ class GatewayServiceRuntime:
         )
         self.m_lock = threading.Lock()
         self.m_reminder_condition = threading.Condition(self.m_lock)
+        self.m_notifier_condition = threading.Condition(self.m_lock)
+        self.m_notifier_pending_channels: dict[MailChannel, str] = {}
+        self.m_notifier_cycle_active: bool = False
+        self.m_notifier_next_poll_at: dict[MailChannel, float] = {}
+        self.m_notifier_idle_retry_after: dict[MailChannel, float] = {}
         self.m_log_lock = threading.Lock()
         self.m_stop_event = threading.Event()
         self.m_terminal_shutdown: threading.Event = threading.Event()
@@ -3472,8 +3494,8 @@ class GatewayServiceRuntime:
         self.m_stop_event.set()
         if self.m_usage_service is not None:
             self.m_usage_service.stop()
-        with self.m_reminder_condition:
-            self.m_reminder_condition.notify_all()
+        with self.m_lock:
+            self._notify_idle_schedulers_locked()
         if self.m_worker_thread is not None:
             self.m_worker_thread.join(timeout=2.0)
         if self.m_reminder_thread is not None:
@@ -3674,7 +3696,7 @@ class GatewayServiceRuntime:
                 and refresh_guard_can_release(observation)
             ):
                 self.m_native_refresh_uncertain = False
-                self.m_reminder_condition.notify_all()
+                self._notify_idle_schedulers_locked()
         return observation
 
     def refresh_native(
@@ -3778,7 +3800,7 @@ class GatewayServiceRuntime:
                 if self.m_native_refresh_operation_id == operation_id:
                     self.m_native_refresh_active = False
                     self.m_native_refresh_uncertain = uncertain
-                    self.m_reminder_condition.notify_all()
+                    self._notify_idle_schedulers_locked()
                 completed.set()
 
         def run() -> None:
@@ -3826,7 +3848,7 @@ class GatewayServiceRuntime:
         except RuntimeError:
             with self.m_lock:
                 self.m_native_refresh_active = False
-                self.m_reminder_condition.notify_all()
+                self._notify_idle_schedulers_locked()
             return NativeRefreshResultV1(
                 method="none",
                 outcome="unavailable",
@@ -4569,6 +4591,7 @@ class GatewayServiceRuntime:
         expected_generation: str | None = None,
         authority: GatewayGrant | None = None,
         ag_ui: AgUiNativeAdmission | None = None,
+        pause_reminders: bool = False,
     ) -> GatewayAcceptedRequestV1:
         """Validate admission and persist one gateway-managed request."""
 
@@ -4594,13 +4617,18 @@ class GatewayServiceRuntime:
                 )
             )
         ):
-            return self._create_owned_interrupt(manifest, authority=authority)
+            return self._create_owned_interrupt(
+                manifest,
+                authority=authority,
+                pause_reminders=pause_reminders,
+            )
         if self.m_attach_contract.backend in MANAGED_WEB_BACKENDS and not work_request:
             return self._create_web_request(
                 request_payload,
                 manifest=manifest,
                 expected_generation=expected_generation,
                 authority=authority,
+                pause_reminders=pause_reminders,
             )
         with self.m_lock:
             claim: OwnerPromptClaim | None = None
@@ -4659,16 +4687,15 @@ class GatewayServiceRuntime:
                 )
                 if execution_rejection is not None:
                     raise HTTPException(status_code=422, detail=execution_rejection)
-                if (
-                    submit_payload.turn_timeout_seconds is not None
-                    or submit_payload.inactivity_timeout_seconds is not None
-                ) and dispatch_mode != "service":
+                timeout_rejection = self._prompt_timeout_rejection_detail_locked(
+                    dispatch_mode=dispatch_mode,
+                    turn_timeout_seconds=submit_payload.turn_timeout_seconds,
+                    inactivity_timeout_seconds=submit_payload.inactivity_timeout_seconds,
+                )
+                if timeout_rejection is not None:
                     raise HTTPException(
                         status_code=422,
-                        detail=(
-                            "Service turn timeout overrides are supported only for "
-                            "service-mode agents."
-                        ),
+                        detail=timeout_rejection,
                     )
                 if dispatch_mode == "native_tui":
                     self._validate_prompt_control_locked(
@@ -4760,6 +4787,8 @@ class GatewayServiceRuntime:
                 raise
             if claim is not None:
                 self.m_reserved_queue_prompts[request_id] = claim
+            if request_payload.kind == "interrupt" and pause_reminders:
+                self._pause_active_reminders_for_interrupt_locked(operation_id=request_id)
 
             append_gateway_event(
                 self.m_paths,
@@ -4784,8 +4813,49 @@ class GatewayServiceRuntime:
                 managed_agent_instance_epoch=self.m_current_epoch,
             )
 
+    def _pause_active_reminders_for_interrupt(self, *, operation_id: str) -> list[str]:
+        """Pause all unpaused in-memory reminders on explicit interrupt acceptance."""
+
+        with self.m_reminder_condition:
+            return self._pause_active_reminders_for_interrupt_locked(operation_id=operation_id)
+
+    def _pause_active_reminders_for_interrupt_locked(self, *, operation_id: str) -> list[str]:
+        """Pause all unpaused in-memory reminders while holding `m_reminder_condition`."""
+
+        reminders: dict[str, _GatewayReminderRecord] | None = getattr(self, "m_reminders", None)
+        if not reminders:
+            return []
+        paused_ids: list[str] = []
+        for reminder in reminders.values():
+            if not reminder.paused and not reminder.delete_requested:
+                reminder.paused = True
+                reminder.deferred_signature = None
+                paused_ids.append(reminder.reminder_id)
+        if not paused_ids:
+            return []
+        paused_ids.sort()
+        append_gateway_event(
+            self.m_paths,
+            {
+                "kind": "reminder_paused_by_interrupt",
+                "operation_id": operation_id,
+                "paused_reminder_ids": cast(GatewayJsonValue, paused_ids),
+                "paused_at_utc": now_utc_iso(),
+            },
+        )
+        if hasattr(self, "m_log_lock") and hasattr(self.m_paths, "logs_dir"):
+            self._log(
+                f"paused {len(paused_ids)} active reminder(s) for interrupt "
+                f"operation_id={operation_id} reminder_ids={','.join(paused_ids)}"
+            )
+        self.m_reminder_condition.notify_all()
+        return paused_ids
+
     def control_interrupt(
-        self, payload: GatewayInterruptControlRequestV1, *, authority: GatewayGrant
+        self,
+        payload: GatewayInterruptControlRequestV1,
+        *,
+        authority: GatewayGrant | None = None,
     ) -> GatewayAcceptedRequestV1:
         """Select native interruption or durable queue admission before dispatch."""
 
@@ -4799,16 +4869,20 @@ class GatewayServiceRuntime:
         )
         if payload.dispatch == "queued" and native:
             raise HTTPException(422, detail="This backend supports immediate native interruption.")
+        expected_generation = authority.target.incarnation if authority is not None else None
         if payload.dispatch == "queued" or native:
             return self.create_request(
-                request, expected_generation=authority.target.incarnation, authority=authority
+                request,
+                expected_generation=expected_generation,
+                authority=authority,
+                pause_reminders=payload.pause_reminders,
             )
-        manifest = self._require_owner_control(
-            "interrupt", expected_generation=authority.target.incarnation
-        )
+        manifest = self._require_owner_control("interrupt", expected_generation=expected_generation)
         request_id = generate_gateway_request_id()
         self.fence_access(authority, operation_id=request_id)
         with self._owner_effect(manifest):
+            if payload.pause_reminders:
+                self._pause_active_reminders_for_interrupt(operation_id=request_id)
             self.m_adapter.interrupt()
         return GatewayAcceptedRequestV1(
             request_id=request_id,
@@ -4825,6 +4899,7 @@ class GatewayServiceRuntime:
         manifest: SessionManifestPayloadV4,
         *,
         authority: GatewayGrant | None = None,
+        pause_reminders: bool = False,
     ) -> GatewayAcceptedRequestV1:
         """Interrupt the exact owned attempt without waiting behind that attempt."""
 
@@ -4858,6 +4933,8 @@ class GatewayServiceRuntime:
                 )
         except OwnerAdmissionError as exc:
             raise self._owner_http_error(exc) from None
+        if pause_reminders:
+            self._pause_active_reminders_for_interrupt(operation_id=request_id)
         if attempt is not None:
             try:
                 with self._owner_effect(manifest):
@@ -4910,6 +4987,7 @@ class GatewayServiceRuntime:
         manifest: SessionManifestPayloadV4 | None,
         expected_generation: str | None = None,
         authority: GatewayGrant | None = None,
+        pause_reminders: bool = False,
     ) -> GatewayAcceptedRequestV1:
         """Confirm native insertion immediately and retain no executable queue payload."""
 
@@ -4920,14 +4998,23 @@ class GatewayServiceRuntime:
                 self._require_no_native_refresh_locked()
             status = self._refresh_status_snapshot(active_execution=self._active_execution_state())
             if (
-                status.request_admission != "open"
-                or status.managed_agent_connectivity != "connected"
+                status.managed_agent_connectivity != "connected"
                 or status.web is None
+                or status.web.availability != "available"
             ):
                 raise HTTPException(
                     status_code=503, detail="Verified native Web execution is unavailable"
                 )
             if request_payload.kind == "submit_prompt":
+                if status.request_admission == "blocked_reconciliation":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Gateway admission is blocked pending managed-agent reconciliation.",
+                    )
+                if status.request_admission != "open":
+                    raise HTTPException(
+                        status_code=503, detail="Verified native Web execution is unavailable"
+                    )
                 submit = cast(GatewayRequestPayloadSubmitPromptV1, request_payload.payload)
                 self._require_qualified_command(
                     submit.prompt, dispatch_mode="web", admission_policy="ready_only"
@@ -4938,16 +5025,15 @@ class GatewayServiceRuntime:
                         status_code=422,
                         detail="Per-request execution settings are unavailable for Web prompt control",
                     )
-                if (
-                    submit.turn_timeout_seconds is not None
-                    or submit.inactivity_timeout_seconds is not None
-                ):
+                timeout_rejection = self._prompt_timeout_rejection_detail_locked(
+                    dispatch_mode="web",
+                    turn_timeout_seconds=submit.turn_timeout_seconds,
+                    inactivity_timeout_seconds=submit.inactivity_timeout_seconds,
+                )
+                if timeout_rejection is not None:
                     raise HTTPException(
                         status_code=422,
-                        detail=(
-                            "Service turn timeout overrides are supported only for "
-                            "service-mode agents."
-                        ),
+                        detail=timeout_rejection,
                     )
                 if selector is not None and (
                     selector.mode not in {"current", "exact"}
@@ -5007,6 +5093,8 @@ class GatewayServiceRuntime:
                 try:
                     with self._owner_effect(manifest):
                         self.fence_access(authority, operation_id=operation_id)
+                        if pause_reminders:
+                            self._pause_active_reminders_for_interrupt(operation_id=operation_id)
                         adapter.interrupt_captured(captured_state, operation_id=operation_id)
                 except OwnerAdmissionError as exc:
                     raise self._owner_http_error(exc) from None
@@ -5021,6 +5109,8 @@ class GatewayServiceRuntime:
                     expected_identity=expected_identity,
                     expected_generation=expected_generation,
                     authority=authority,
+                    turn_timeout_seconds=submit.turn_timeout_seconds,
+                    inactivity_timeout_seconds=submit.inactivity_timeout_seconds,
                     on_terminal=lambda result: self._finish_web_operation(
                         request_id, result=result
                     ),
@@ -5054,7 +5144,7 @@ class GatewayServiceRuntime:
         return GatewayAcceptedRequestV1(
             request_id=request_id,
             request_kind=request_payload.kind,
-            state="accepted",
+            state="completed" if request_payload.kind == "interrupt" else "accepted",
             accepted_at_utc=accepted_at,
             queue_depth=0,
             managed_agent_instance_epoch=epoch,
@@ -5099,7 +5189,7 @@ class GatewayServiceRuntime:
                 append_gateway_event(
                     self.m_paths, {"kind": state, "request_id": request_id, "surface_kind": "web"}
                 )
-            self.m_reminder_condition.notify_all()
+            self._notify_idle_schedulers_locked()
 
     def create_reminders(
         self,
@@ -5943,7 +6033,7 @@ class GatewayServiceRuntime:
                         if self.m_direct_prompt_thread is threading.current_thread():
                             self.m_direct_prompt_thread = None
                             self.m_direct_prompt_turn_id = None
-                        self.m_reminder_condition.notify_all()
+                        self._notify_idle_schedulers_locked()
 
             if public_origin is not None:
                 try:
@@ -6038,6 +6128,7 @@ class GatewayServiceRuntime:
                     pass
             with self.m_lock:
                 self.m_plugin_dispatch_pending = False
+                self._notify_idle_schedulers_locked()
 
     def control_prompt(
         self,
@@ -6112,17 +6203,17 @@ class GatewayServiceRuntime:
                     error_code="invalid_execution",
                     detail=execution_rejection,
                 )
-            if (
-                request_payload.turn_timeout_seconds is not None
-                or request_payload.inactivity_timeout_seconds is not None
-            ) and dispatch_mode != "service":
+            timeout_rejection = self._prompt_timeout_rejection_detail_locked(
+                dispatch_mode=dispatch_mode,
+                turn_timeout_seconds=request_payload.turn_timeout_seconds,
+                inactivity_timeout_seconds=request_payload.inactivity_timeout_seconds,
+            )
+            if timeout_rejection is not None:
                 self._raise_prompt_control_http_error(
                     status_code=422,
                     admission_policy=admission_policy,
                     error_code="unsupported_control",
-                    detail=(
-                        "Service turn timeout overrides are supported only for service-mode agents."
-                    ),
+                    detail=timeout_rejection,
                 )
             if admission_policy == "ready_only":
                 self._require_prompt_ready_locked(
@@ -6216,6 +6307,8 @@ class GatewayServiceRuntime:
                 session_selection=headless_session_selection,
                 expected_generation=expected_generation,
                 authority=authority,
+                turn_timeout_seconds=request_payload.turn_timeout_seconds,
+                inactivity_timeout_seconds=request_payload.inactivity_timeout_seconds,
             )
         try:
             if use_tui_reset_workflow:
@@ -6260,6 +6353,7 @@ class GatewayServiceRuntime:
         finally:
             with self.m_lock:
                 self.m_prompt_control_inflight -= 1
+                self._notify_idle_schedulers_locked()
 
         if consume_headless_override:
             with self.m_lock:
@@ -6316,18 +6410,17 @@ class GatewayServiceRuntime:
                         error_code="unsupported_control",
                         detail="Hermes uses its launch-selected model for every turn.",
                     )
-                if (
-                    request.turn_timeout_seconds is not None
-                    or request.inactivity_timeout_seconds is not None
-                ):
+                timeout_rejection = self._prompt_timeout_rejection_detail_locked(
+                    dispatch_mode="native_tui",
+                    turn_timeout_seconds=request.turn_timeout_seconds,
+                    inactivity_timeout_seconds=request.inactivity_timeout_seconds,
+                )
+                if timeout_rejection is not None:
                     self._raise_prompt_control_http_error(
                         status_code=422,
                         admission_policy=policy,
                         error_code="unsupported_control",
-                        detail=(
-                            "Service turn timeout overrides are supported only for "
-                            "service-mode agents."
-                        ),
+                        detail=timeout_rejection,
                     )
                 self._require_prompt_ready_locked(
                     status=status, dispatch_mode="native_tui", admission_policy=policy
@@ -6457,6 +6550,8 @@ class GatewayServiceRuntime:
         expected_generation: str | None = None,
         claim: OwnerPromptClaim | None = None,
         authority: GatewayGrant | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
     ) -> GatewayPromptControlResultV1:
         """Wait for native insertion acknowledgement without waiting for completion."""
 
@@ -6552,6 +6647,8 @@ class GatewayServiceRuntime:
                     control=control,
                     admission_policy=admission_policy,
                     operator=operator,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                    inactivity_timeout_seconds=inactivity_timeout_seconds,
                 )
             except DshWebError as exc:
                 failure_detail = str(exc)
@@ -6591,7 +6688,7 @@ class GatewayServiceRuntime:
                     if self.m_direct_prompt_thread is threading.current_thread():
                         self.m_direct_prompt_thread = None
                         self.m_direct_prompt_turn_id = None
-                    self.m_reminder_condition.notify_all()
+                    self._notify_idle_schedulers_locked()
                 if on_terminal is not None:
                     try:
                         on_terminal(
@@ -7175,6 +7272,34 @@ class GatewayServiceRuntime:
             return "Execution overrides are only supported for headless gateway targets."
         return "Execution overrides are unsupported for this gateway target."
 
+    def _prompt_timeout_rejection_detail_locked(
+        self,
+        *,
+        dispatch_mode: _GatewayPromptDispatchMode,
+        turn_timeout_seconds: float | None,
+        inactivity_timeout_seconds: float | None,
+    ) -> str | None:
+        """Return the rejection detail when prompt timeout overrides are unsupported."""
+
+        if turn_timeout_seconds is None and inactivity_timeout_seconds is None:
+            return None
+        if dispatch_mode == "service":
+            return None
+        if dispatch_mode == "web":
+            if (
+                inactivity_timeout_seconds is not None
+                and self.m_attach_contract.backend != "dsh_web"
+            ):
+                return (
+                    "Inactivity timeout overrides are supported only for service-mode agents "
+                    "and DSH Web agents."
+                )
+            return None
+        return (
+            "Turn timeout overrides are supported only for service-mode agents and Web agents "
+            "(inactivity timeouts require service-mode agents or DSH Web agents)."
+        )
+
     def _require_prompt_ready_locked(
         self,
         *,
@@ -7609,7 +7734,7 @@ class GatewayServiceRuntime:
                     self.m_direct_prompt_turn_id = None
                 self.m_direct_prompt_thread = None
                 self._refresh_status_snapshot(active_execution=self._active_execution_state())
-                self.m_reminder_condition.notify_all()
+                self._notify_idle_schedulers_locked()
 
     def _raise_prompt_control_http_error(
         self,
@@ -7732,16 +7857,17 @@ class GatewayServiceRuntime:
         service = self._online_binding_service()
         try:
             if operation == "attach" and isinstance(request, OnlineAttachRequest):
-                return service.attach(request)
-            if not isinstance(request, OnlineControlRequest):
+                result = service.attach(request)
+            elif not isinstance(request, OnlineControlRequest):
                 raise ValueError("Online control requires a revision-pinned request")
-            if operation == "refresh":
-                return service.refresh(request)
-            if operation == "reconnect":
-                return service.reconnect(request)
-            if operation == "detach":
-                return service.detach(request)
-            raise ValueError("Unknown online binding operation")
+            elif operation == "refresh":
+                result = service.refresh(request)
+            elif operation == "reconnect":
+                result = service.reconnect(request)
+            elif operation == "detach":
+                result = service.detach(request)
+            else:
+                raise ValueError("Unknown online binding operation")
         except OnlineBindingError as exc:
             status_code = (
                 409
@@ -7770,6 +7896,10 @@ class GatewayServiceRuntime:
                     "uncertain": exc.uncertain,
                 },
             ) from exc
+        with self.m_lock:
+            self._clear_notifier_channel_state_locked(channel="online")
+            self._notify_idle_schedulers_locked()
+        return result
 
     def get_mail_status(self) -> GatewayMailStatusV1:
         """Return both configured bindings from one authoritative snapshot."""
@@ -8276,6 +8406,11 @@ class GatewayServiceRuntime:
                 **base_kwargs,
                 **notify_block_kwargs,
             )
+            self._clear_notifier_channel_state_locked(channel=channel)
+            self.m_notifier_next_poll_at[channel] = time.monotonic() + float(
+                request_payload.interval_seconds
+            )
+            self._notify_idle_schedulers_locked()
             self._log(
                 "mail notifier enabled "
                 f"interval_seconds={request_payload.interval_seconds} mode={request_payload.mode}"
@@ -8298,6 +8433,8 @@ class GatewayServiceRuntime:
                 last_notified_digest=None,
                 last_error=None,
             )
+            self._clear_notifier_channel_state_locked(channel=channel)
+            self._notify_idle_schedulers_locked()
             supported, support_error = self._notifier_support_status(channel=channel)
             self._log("mail notifier disabled")
             return build_gateway_mail_notifier_status(
@@ -8564,55 +8701,198 @@ class GatewayServiceRuntime:
             separators=(",", ":"),
         )
 
+    def _notify_idle_schedulers_locked(self) -> None:
+        """Wake both mail-notifier and reminder schedulers while holding `self.m_lock`."""
+
+        notifier_condition = getattr(self, "m_notifier_condition", None)
+        if notifier_condition is not None:
+            notifier_condition.notify_all()
+        reminder_condition = getattr(self, "m_reminder_condition", None)
+        if reminder_condition is not None:
+            reminder_condition.notify_all()
+
+    def _clear_notifier_channel_state_locked(self, *, channel: MailChannel) -> None:
+        """Clear in-memory pending, backoff, and schedule state for one mail channel."""
+
+        pending_channels: dict[MailChannel, str] | None = getattr(
+            self, "m_notifier_pending_channels", None
+        )
+        if pending_channels is not None:
+            pending_channels.pop(channel, None)
+        retry_after: dict[MailChannel, float] | None = getattr(
+            self, "m_notifier_idle_retry_after", None
+        )
+        if retry_after is not None:
+            retry_after.pop(channel, None)
+        next_poll_at: dict[MailChannel, float] | None = getattr(
+            self, "m_notifier_next_poll_at", None
+        )
+        if next_poll_at is not None:
+            next_poll_at.pop(channel, None)
+
+    def _notifier_claims_idle_priority_locked(self, now: float) -> bool:
+        """Return whether an active, pending-deferred, or due mail-notifier cycle claims idle."""
+
+        if getattr(self, "m_notifier_cycle_active", False):
+            return True
+        pending_channels: dict[MailChannel, str] = getattr(self, "m_notifier_pending_channels", {})
+        next_poll_at: dict[MailChannel, float] = getattr(self, "m_notifier_next_poll_at", {})
+        retry_after_map: dict[MailChannel, float] = getattr(self, "m_notifier_idle_retry_after", {})
+        if not pending_channels and not next_poll_at:
+            return False
+        for channel in ("offline", "online"):
+            has_pending = channel in pending_channels
+            next_poll = next_poll_at.get(channel)
+            if not has_pending and next_poll is None:
+                continue
+            try:
+                scope_key = self._mail_notifier_scope_key(channel)
+                record = read_gateway_mail_notifier_record(
+                    self.m_paths.queue_path, scope_key=scope_key
+                )
+            except (GatewayError, ValueError, OSError, sqlite3.Error):
+                self._clear_notifier_channel_state_locked(channel=channel)
+                continue
+            if not record.enabled or record.interval_seconds is None:
+                self._clear_notifier_channel_state_locked(channel=channel)
+                continue
+            if has_pending:
+                if pending_channels.get(channel) != scope_key:
+                    pending_channels.pop(channel, None)
+                    retry_after_map.pop(channel, None)
+                elif now >= retry_after_map.get(channel, 0.0):
+                    return True
+            if next_poll is not None and now >= next_poll:
+                return True
+        return False
+
     def _notifier_loop(self) -> None:
-        """Poll each enabled channel on its independent interval."""
+        """Poll each enabled channel on its interval and wake deferred channels on idle."""
 
-        schedules: dict[MailChannel, tuple[str, int, float]] = {}
+        schedules: dict[MailChannel, tuple[str, int]] = {}
         while not self.m_stop_event.is_set():
-            for channel in ("offline", "online"):
-                try:
-                    scope_key = self._mail_notifier_scope_key(channel)
-                    record = read_gateway_mail_notifier_record(
-                        self.m_paths.queue_path, scope_key=scope_key
-                    )
-                except (GatewayError, ValueError, OSError, sqlite3.Error):
-                    continue
-                if not record.enabled or record.interval_seconds is None:
-                    schedules.pop(channel, None)
-                    continue
-                scheduled = schedules.get(channel)
+            work_item: tuple[MailChannel, str, int, bool] | None = None
+            wait_seconds = _NOTIFIER_IDLE_CHECK_INTERVAL_SECONDS
+            with self.m_notifier_condition:
+                if self.m_stop_event.is_set():
+                    return
                 now = time.monotonic()
-                if scheduled is None or scheduled[:2] != (scope_key, record.interval_seconds):
-                    schedules[channel] = (
-                        scope_key,
-                        record.interval_seconds,
-                        now + record.interval_seconds,
-                    )
-                    continue
-                if now >= scheduled[2]:
+                idle_status: GatewayStatusV1 | None = None
+                for channel in ("offline", "online"):
                     try:
-                        self._run_notifier_cycle(channel=channel)
-                    except (GatewayError, GatewayMailboxError, OSError, ValueError, sqlite3.Error):
-                        # A transient local cache/admission failure must not stop both
-                        # channel schedules or turn a failed admission into a replay.
-                        self._log(
-                            f"mail notifier cycle failed channel={channel}; retrying at next interval"
+                        scope_key = self._mail_notifier_scope_key(channel)
+                        record = read_gateway_mail_notifier_record(
+                            self.m_paths.queue_path, scope_key=scope_key
                         )
-                    schedules[channel] = (
-                        scope_key,
-                        record.interval_seconds,
-                        time.monotonic() + record.interval_seconds,
-                    )
-            self.m_stop_event.wait(_NOTIFIER_IDLE_CHECK_INTERVAL_SECONDS)
+                    except (GatewayError, ValueError, OSError, sqlite3.Error):
+                        schedules.pop(channel, None)
+                        self._clear_notifier_channel_state_locked(channel=channel)
+                        continue
+                    if not record.enabled or record.interval_seconds is None:
+                        schedules.pop(channel, None)
+                        self._clear_notifier_channel_state_locked(channel=channel)
+                        continue
 
-    def _run_notifier_cycle(self, *, channel: MailChannel) -> None:
-        """Execute one notifier polling cycle."""
+                    pending_scope = self.m_notifier_pending_channels.get(channel)
+                    if pending_scope is not None and pending_scope != scope_key:
+                        self.m_notifier_pending_channels.pop(channel, None)
+                        self.m_notifier_idle_retry_after.pop(channel, None)
+
+                    scheduled = schedules.get(channel)
+                    next_poll = self.m_notifier_next_poll_at.get(channel)
+                    if scheduled is None:
+                        schedules[channel] = (scope_key, record.interval_seconds)
+                        if next_poll is None:
+                            next_poll = now + float(record.interval_seconds)
+                            self.m_notifier_next_poll_at[channel] = next_poll
+                    elif scheduled != (scope_key, record.interval_seconds):
+                        schedules[channel] = (scope_key, record.interval_seconds)
+                        next_poll = now + float(record.interval_seconds)
+                        self.m_notifier_next_poll_at[channel] = next_poll
+                    elif next_poll is None:
+                        next_poll = now + float(record.interval_seconds)
+                        self.m_notifier_next_poll_at[channel] = next_poll
+
+                    if channel in self.m_notifier_pending_channels:
+                        retry_after = self.m_notifier_idle_retry_after.get(channel, 0.0)
+                        if now >= retry_after:
+                            if idle_status is None:
+                                idle_status = self._refresh_status_snapshot(
+                                    active_execution=self._active_execution_state(),
+                                    persist=False,
+                                )
+                            if (
+                                idle_status.request_admission == "open"
+                                and idle_status.active_execution == "idle"
+                                and idle_status.queue_depth == 0
+                            ):
+                                work_item = (channel, scope_key, record.interval_seconds, True)
+                                self.m_notifier_cycle_active = True
+                                break
+                        else:
+                            wait_seconds = min(wait_seconds, max(0.0, retry_after - now))
+
+                    if now >= next_poll:
+                        work_item = (channel, scope_key, record.interval_seconds, False)
+                        self.m_notifier_cycle_active = True
+                        break
+                    wait_seconds = min(wait_seconds, max(0.0, next_poll - now))
+
+                if work_item is None:
+                    self.m_notifier_condition.wait(timeout=wait_seconds)
+                    continue
+
+            channel, _scope_key, interval_seconds, triggered_by_idle = work_item
+            try:
+                if triggered_by_idle:
+                    self._run_notifier_cycle(channel=channel, triggered_by_idle=True)
+                else:
+                    self._run_notifier_cycle(channel=channel)
+            except (GatewayError, GatewayMailboxError, OSError, ValueError, sqlite3.Error):
+                with self.m_lock:
+                    if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                        self.m_notifier_idle_retry_after[channel] = (
+                            time.monotonic() + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                        )
+                    self.m_notifier_next_poll_at[channel] = time.monotonic() + float(
+                        interval_seconds
+                    )
+                # A transient local cache/admission failure must not stop both
+                # channel schedules or turn a failed admission into a replay.
+                self._log(
+                    f"mail notifier cycle failed channel={channel}; retrying at next interval"
+                )
+            finally:
+                with self.m_lock:
+                    if self.m_notifier_cycle_active:
+                        self.m_notifier_cycle_active = False
+                        self.m_reminder_condition.notify_all()
+
+    def _run_notifier_cycle(self, *, channel: MailChannel, triggered_by_idle: bool = False) -> None:
+        """Execute one notifier polling cycle with idle-priority tracking."""
+
+        with self.m_lock:
+            self.m_notifier_cycle_active = True
+        try:
+            self._run_notifier_cycle_body(channel=channel, triggered_by_idle=triggered_by_idle)
+        finally:
+            with self.m_lock:
+                self.m_notifier_cycle_active = False
+                reminder_condition = getattr(self, "m_reminder_condition", None)
+                if reminder_condition is not None:
+                    reminder_condition.notify_all()
+
+    def _run_notifier_cycle_body(
+        self, *, channel: MailChannel, triggered_by_idle: bool = False
+    ) -> None:
+        """Execute the body of one notifier polling cycle."""
 
         with self.m_lock:
             record = read_gateway_mail_notifier_record(
                 self.m_paths.queue_path, scope_key=self._mail_notifier_scope_key(channel)
             )
             if not record.enabled or record.interval_seconds is None:
+                self._clear_notifier_channel_state_locked(channel=channel)
                 return
 
             interval_seconds = record.interval_seconds
@@ -8625,9 +8905,11 @@ class GatewayServiceRuntime:
                 source_slot = getattr(source_payload.launch_plan.mailboxes, channel)
                 source_binding = source_slot.binding
                 if source_binding is None:
+                    self._clear_notifier_channel_state_locked(channel=channel)
                     return
                 source_revision = source_slot.revision
             except GatewayError as exc:
+                keep_enabled = channel == "online" and record.enabled
                 write_gateway_mail_notifier_record(
                     self.m_paths.queue_path,
                     scope_key=record.scope_key,
@@ -8636,6 +8918,15 @@ class GatewayServiceRuntime:
                     last_poll_at_utc=poll_time_utc,
                     last_error=str(exc),
                 )
+                if keep_enabled:
+                    now = time.monotonic()
+                    self.m_notifier_next_poll_at[channel] = now + float(interval_seconds)
+                    if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                        self.m_notifier_idle_retry_after[channel] = (
+                            now + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                        )
+                else:
+                    self._clear_notifier_channel_state_locked(channel=channel)
                 self._append_notifier_audit_record(
                     poll_time_utc=poll_time_utc,
                     status=status,
@@ -8672,6 +8963,13 @@ class GatewayServiceRuntime:
                     compacted=record.compacted_eligible_message_refs,
                 )
                 if observation.sync_view.superseded:
+                    with self.m_lock:
+                        now = time.monotonic()
+                        self.m_notifier_next_poll_at[channel] = now + float(interval_seconds)
+                        if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                            self.m_notifier_idle_retry_after[channel] = (
+                                now + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                            )
                     return
                 if (
                     observation.sync_view.phase in {"degraded", "unsupported"}
@@ -8727,6 +9025,14 @@ class GatewayServiceRuntime:
                 last_poll_at_utc=poll_time_utc,
                 last_error=str(exc),
             )
+            with self.m_lock:
+                now = time.monotonic()
+                if channel in self.m_notifier_next_poll_at:
+                    self.m_notifier_next_poll_at[channel] = now + float(interval_seconds)
+                if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                    self.m_notifier_idle_retry_after[channel] = (
+                        now + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                    )
             self._append_notifier_audit_record(
                 poll_time_utc=poll_time_utc,
                 status=status,
@@ -8747,24 +9053,38 @@ class GatewayServiceRuntime:
                 self.m_paths.queue_path, scope_key=current_key
             )
             if current_key != record.scope_key or not current_record.enabled:
+                self._clear_notifier_channel_state_locked(channel=channel)
                 return
+            next_interval = float(current_record.interval_seconds or interval_seconds)
             if (
                 current_record.mode,
                 current_record.interval_seconds,
                 current_record.appendix_text,
             ) != (record.mode, record.interval_seconds, record.appendix_text):
+                self.m_notifier_pending_channels.pop(channel, None)
+                self.m_notifier_idle_retry_after.pop(channel, None)
+                self.m_notifier_next_poll_at[channel] = time.monotonic() + next_interval
                 return
             current_slot = getattr(
                 self._load_manifest_payload_for_mailbox_support().launch_plan.mailboxes, channel
             )
             if current_slot.revision != source_revision:
+                self.m_notifier_pending_channels.pop(channel, None)
+                self.m_notifier_idle_retry_after.pop(channel, None)
+                self.m_notifier_next_poll_at[channel] = time.monotonic() + next_interval
                 return
             if observation is not None and not observation.authority.commit_observation(
                 observation.fence, lambda: None
             ):
+                self.m_notifier_pending_channels.pop(channel, None)
+                self.m_notifier_idle_retry_after.pop(channel, None)
+                self.m_notifier_next_poll_at[channel] = time.monotonic() + next_interval
                 return
             record = current_record
             assert record.interval_seconds is not None
+            self.m_notifier_next_poll_at[channel] = time.monotonic() + float(
+                record.interval_seconds
+            )
             retained_compacted = tuple(
                 ref
                 for ref in record.compacted_eligible_message_refs
@@ -8778,6 +9098,8 @@ class GatewayServiceRuntime:
                 )
             status = self._refresh_status_snapshot(active_execution=self._active_execution_state())
             if not unread_messages:
+                self.m_notifier_pending_channels.pop(channel, None)
+                self.m_notifier_idle_retry_after.pop(channel, None)
                 write_gateway_mail_notifier_record(
                     self.m_paths.queue_path,
                     scope_key=record.scope_key,
@@ -8807,6 +9129,13 @@ class GatewayServiceRuntime:
             )
             block_detail = self._notifier_block_detail_locked(status=status)
             if block_detail is not None:
+                self.m_notifier_pending_channels[channel] = record.scope_key
+                if triggered_by_idle:
+                    self.m_notifier_idle_retry_after[channel] = (
+                        time.monotonic() + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                    )
+                else:
+                    self.m_notifier_idle_retry_after.pop(channel, None)
                 write_gateway_mail_notifier_record(
                     self.m_paths.queue_path,
                     scope_key=record.scope_key,
@@ -8853,6 +9182,10 @@ class GatewayServiceRuntime:
                         )
                         context_action_outcomes.append("pre_notification_compact_completed")
                 except (GatewayError, OnlineBindingError, OwnerAdmissionError) as exc:
+                    if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                        self.m_notifier_idle_retry_after[channel] = (
+                            time.monotonic() + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                        )
                     write_gateway_mail_notifier_record(
                         self.m_paths.queue_path,
                         scope_key=record.scope_key,
@@ -8894,6 +9227,10 @@ class GatewayServiceRuntime:
                         self._dispatch_tui_context_reset_only(lock_held=True)
                         context_action_outcomes.append("clear_context_completed")
                 except (GatewayError, OnlineBindingError, OwnerAdmissionError) as exc:
+                    if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                        self.m_notifier_idle_retry_after[channel] = (
+                            time.monotonic() + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                        )
                     write_gateway_mail_notifier_record(
                         self.m_paths.queue_path,
                         scope_key=record.scope_key,
@@ -8957,6 +9294,10 @@ class GatewayServiceRuntime:
                 detail = (
                     "Native Web mailbox admission was refused or uncertain; no input was replayed"
                 )
+                if triggered_by_idle or channel in self.m_notifier_pending_channels:
+                    self.m_notifier_idle_retry_after[channel] = (
+                        time.monotonic() + _NOTIFIER_IDLE_RETRY_BACKOFF_SECONDS
+                    )
                 write_gateway_mail_notifier_record(
                     self.m_paths.queue_path,
                     scope_key=record.scope_key,
@@ -8975,6 +9316,8 @@ class GatewayServiceRuntime:
                 )
                 return
             if request_id is None:
+                self.m_notifier_pending_channels.pop(channel, None)
+                self.m_notifier_idle_retry_after.pop(channel, None)
                 self._append_notifier_audit_record(
                     poll_time_utc=poll_time_utc,
                     status=status,
@@ -8986,6 +9329,8 @@ class GatewayServiceRuntime:
                     record=record,
                 )
                 return
+            self.m_notifier_pending_channels.pop(channel, None)
+            self.m_notifier_idle_retry_after.pop(channel, None)
             write_gateway_mail_notifier_record(
                 self.m_paths.queue_path,
                 scope_key=record.scope_key,
@@ -9297,6 +9642,15 @@ class GatewayServiceRuntime:
                     self._record_reminder_deferral_locked(reminder, status=status)
                     self.m_reminder_condition.wait(timeout=_REMINDER_BUSY_RETRY_INTERVAL_SECONDS)
                     continue
+                if self._notifier_claims_idle_priority_locked(time.monotonic()):
+                    notifier_condition = getattr(self, "m_notifier_condition", None)
+                    if notifier_condition is not None:
+                        notifier_condition.notify_all()
+                    self._record_reminder_deferral_locked(
+                        reminder, status=status, reason="notifier_priority"
+                    )
+                    self.m_reminder_condition.wait(timeout=_REMINDER_BUSY_RETRY_INTERVAL_SECONDS)
+                    continue
 
                 reminder.executing = True
                 reminder.last_started_at = datetime.now(UTC)
@@ -9422,19 +9776,27 @@ class GatewayServiceRuntime:
         reminder: _GatewayReminderRecord,
         *,
         status: GatewayStatusV1,
+        reason: str | None = None,
     ) -> None:
         """Emit one deferral record when the effective reminder cannot execute yet."""
 
-        signature = f"{status.request_admission}:{status.active_execution}:{status.queue_depth}"
+        if reason == "notifier_priority":
+            signature = "notifier_priority"
+            detail = (
+                "effective reminder deferred because an active, pending, or due "
+                "mail-notifier cycle has idle priority"
+            )
+        else:
+            signature = f"{status.request_admission}:{status.active_execution}:{status.queue_depth}"
+            detail = (
+                "effective reminder deferred because the gateway is busy "
+                f"(admission={status.request_admission}, "
+                f"active_execution={status.active_execution}, "
+                f"queue_depth={status.queue_depth})"
+            )
         if reminder.deferred_signature == signature:
             return
         reminder.deferred_signature = signature
-        detail = (
-            "effective reminder deferred because the gateway is busy "
-            f"(admission={status.request_admission}, "
-            f"active_execution={status.active_execution}, "
-            f"queue_depth={status.queue_depth})"
-        )
         append_gateway_event(
             self.m_paths,
             {
@@ -9519,7 +9881,7 @@ class GatewayServiceRuntime:
                         f"next_due_at_utc={next_due_at_utc}"
                     )
             self._refresh_status_snapshot(active_execution=self._active_execution_state())
-            self.m_reminder_condition.notify_all()
+            self._notify_idle_schedulers_locked()
 
     def _next_repeat_due_at(
         self,
@@ -10106,7 +10468,7 @@ class GatewayServiceRuntime:
             f"request_ids={','.join(coalesced_request_ids)} "
             f"effective_actions={','.join(plan.effective_actions)}"
         )
-        self.m_reminder_condition.notify_all()
+        self._notify_idle_schedulers_locked()
 
     def _execute_request(self, *, request_record: _QueuedGatewayRequestRecord) -> None:
         """Execute one running request against the managed CAO terminal.
@@ -10513,7 +10875,7 @@ class GatewayServiceRuntime:
                     f"failed gateway request request_id={request_id} detail={error_detail or 'unknown error'}"
                 )
             self._refresh_status_snapshot(active_execution=self._active_execution_state())
-            self.m_reminder_condition.notify_all()
+            self._notify_idle_schedulers_locked()
 
     def _mark_running_requests_failed(self) -> None:
         """Keep unsettled prior-gateway requests uncertain and prevent managed replay."""
@@ -10803,6 +11165,7 @@ class GatewayServiceRuntime:
             )
         if manifest.mode == "web" and target.web is not None:
             web = target.web
+            activity = web.activity if connected else None
             return ManagedControlObservationV1(
                 source="web_native",
                 freshness="current" if connected else "unknown",
@@ -10813,6 +11176,12 @@ class GatewayServiceRuntime:
                 native_session_id=web.identity.native_session_id,
                 active_request_id=attempt.request_id if attempt is not None else None,
                 active_turn_id=str(web.active_turn.turn) if web.active_turn is not None else None,
+                activity_phase=activity.phase if activity is not None else None,
+                last_activity_at_utc=activity.last_activity_at_utc
+                if activity is not None
+                else None,
+                activity_sequence=activity.activity_sequence if activity is not None else None,
+                active_tool_count=activity.active_tool_count if activity is not None else None,
             )
         if manifest.mode == "tui" and self.m_tui_tracking is not None:
             state = self.m_tui_tracking.current_state()

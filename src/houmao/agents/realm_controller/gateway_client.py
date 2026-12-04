@@ -1012,19 +1012,25 @@ class GatewayClient:
                 raise ValueError("Use the turn ID allocated by control prompt.")
         else:
             path = "/v1/control/interrupt"
-            body = {"dispatch": "immediate"}
+            body = GatewayInterruptControlRequestV1(dispatch="immediate").model_dump(mode="json")
         return self._request_model("POST", path, GatewayAcceptedRequestV1, body=body)
 
     def control_interrupt(
-        self, payload: GatewayInterruptControlRequestV1
+        self,
+        payload: GatewayInterruptControlRequestV1 | None = None,
+        *,
+        pause_reminders: bool | None = None,
     ) -> GatewayAcceptedRequestV1:
         """Interrupt through the selected gateway dispatch policy."""
 
+        resolved = payload if payload is not None else GatewayInterruptControlRequestV1()
+        if pause_reminders is not None:
+            resolved = resolved.model_copy(update={"pause_reminders": pause_reminders})
         return self._request_model(
             "POST",
             "/v1/control/interrupt",
             GatewayAcceptedRequestV1,
-            body=payload.model_dump(mode="json"),
+            body=resolved.model_dump(mode="json"),
         )
 
     def create_reminders(

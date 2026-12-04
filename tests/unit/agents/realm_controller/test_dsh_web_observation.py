@@ -262,3 +262,60 @@ def test_native_input_claims_preserve_mixed_turn_and_separate_human_followup() -
         (None, 6),
     ]
     assert state.observed_mixed_input_turns == [5]
+
+
+def test_web_observation_propagates_live_activity_and_degrades_on_malformed_activity() -> None:
+    """Bounded activity flows from native Web snapshots and invalid activity fails closed."""
+
+    payload = _state()
+    activity_ts = datetime.now(UTC).isoformat()
+    payload["active_turn"] = {"turn": 3, "start_sequence": 12}
+    payload["admission"]["ready_only"] = False
+    payload["activity"] = {
+        "phase": "tool_running",
+        "last_activity_at_utc": activity_ts,
+        "activity_sequence": 5,
+        "active_tool_count": 2,
+        "thought_chunks_seen": 9,
+        "message_chunks_seen": 1,
+    }
+    observer = WebObservation(
+        metadata=_metadata(), state=lambda: deepcopy(payload), history=lambda **_: _page(1)
+    )
+    active = observer.refresh()
+    assert active.availability == "available"
+    assert active.activity is not None
+    assert active.activity.phase == "tool_running"
+    assert active.activity.last_activity_at_utc == activity_ts
+    assert active.activity.activity_sequence == 5
+    assert active.activity.active_tool_count == 2
+    assert active.activity.thought_chunks_seen == 9
+    assert active.activity.message_chunks_seen == 1
+
+    payload["active_turn"] = None
+    payload["admission"]["ready_only"] = True
+    payload["activity"] = None
+    idle = observer.refresh()
+    assert idle.availability == "available"
+    assert idle.activity is None
+
+    payload["activity"] = {
+        "phase": "thinking",
+        "last_activity_at_utc": activity_ts,
+        "activity_sequence": 6,
+        "raw_secret": "private-thought-delta",
+    }
+    degraded = observer.refresh()
+    assert degraded.availability == "unavailable"
+    assert degraded.activity is None
+    assert "private-thought-delta" not in degraded.model_dump_json()
+
+    payload["available"] = False
+    payload["activity"] = {
+        "phase": "thinking",
+        "last_activity_at_utc": activity_ts,
+        "activity_sequence": 7,
+    }
+    unavailable = observer.refresh()
+    assert unavailable.availability == "unavailable"
+    assert unavailable.activity is None

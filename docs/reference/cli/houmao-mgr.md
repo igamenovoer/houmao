@@ -155,6 +155,10 @@ Plain and fancy `agents single state` output includes the retained roster mode a
 
 Use `control prompt --text TEXT` on the selected agent. Managed targets require a live gateway. The same-host manager can send immediate input directly to an explicitly bare target. Hermes TUI returns native admission evidence for the selected conversation. [Managed Hermes](../run-phase/hermes-modes.md#terminal)
 
+`control prompt` accepts optional `--turn-timeout-seconds` on service and Web agents and `--inactivity-timeout-seconds` on service and DSH Web agents, with both budgets unbounded by default. Request validation rejects non-positive, non-finite, or unsupported mode overrides before dispatch, including `--inactivity-timeout-seconds` on Kimi Web and either flag on TUI or headless agents.
+
+`control interrupt` pauses all unpaused gateway-owned in-memory reminders by default (`--pause-reminders`) before cancellation settles so overdue repeating reminders do not relaunch work immediately after an explicit stop. Pass `--no-pause-reminders` to keep active reminders armed, or resume paused reminders later through `gateway reminders set` (`PUT /v1/reminders/{reminder_id}`). On connected verified Web hosts (`dsh_web` and `kimi_web`), `control interrupt` remains available even while ordinary prompt admission is `blocked_reconciliation`.
+
 #### Migration Examples
 
 | Old ambiguous path | New maintained path |

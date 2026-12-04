@@ -77,7 +77,7 @@ from houmao.agents.realm_controller.backends.hermes_tui import (
     HermesTuiSession,
     HermesAdmissionUncertain,
 )
-from houmao.agents.realm_controller.backends.dsh_web import DshWebSessionState
+from houmao.agents.realm_controller.backends.dsh_web import DshWebSession, DshWebSessionState
 from houmao.passive_server.compatibility import (
     gateway_summary_from_status,
 )
@@ -2763,11 +2763,17 @@ def prompt_managed_agent(
     generation = controller.require_managed_control_owner().registry_generation_id
     request_id = uuid.uuid4().hex
     backend = controller.backend_session
-    if (
-        validated_turn_timeout is not None or validated_inactivity_timeout is not None
-    ) and not isinstance(backend, ManagedServiceSession):
+    if isinstance(backend, (ManagedServiceSession, DshWebSession)):
+        pass
+    elif isinstance(backend, KimiWebSession):
+        if validated_inactivity_timeout is not None:
+            raise click.ClickException(
+                "Inactivity timeout overrides are supported only for service-mode agents "
+                "and DSH Web agents."
+            )
+    elif validated_turn_timeout is not None or validated_inactivity_timeout is not None:
         raise click.ClickException(
-            "Service turn timeout overrides are supported only for service-mode agents."
+            "Turn timeout overrides are supported only for service-mode agents and Web agents."
         )
     if isinstance(backend, HermesTuiSession):
         with controller.execution_scope():
@@ -2890,11 +2896,19 @@ def _bare_turn_prefix(generation: str) -> str:
 
 
 def interrupt_managed_agent(
-    target: ManagedAgentTarget, *, dispatch: Literal["immediate", "queued"] = "immediate"
+    target: ManagedAgentTarget,
+    *,
+    dispatch: Literal["immediate", "queued"] = "immediate",
+    pause_reminders: bool = True,
 ) -> object:
     """Interrupt through the live gateway or immediately on a same-host bare agent."""
 
     if target.mode == "executor":
+        if not pause_reminders:
+            raise click.ClickException(
+                "`--no-pause-reminders` is unsupported through the finite execution transport; "
+                "interrupt directly via the owner gateway instead."
+            )
         return _executor_payload(target, "interrupt", {"dispatch": dispatch})
     if (
         _target_uses_pair_api(target)
@@ -2903,7 +2917,7 @@ def interrupt_managed_agent(
         ).gateway_mode
         == "managed"
     ):
-        return gateway_interrupt(target, dispatch=dispatch)
+        return gateway_interrupt(target, dispatch=dispatch, pause_reminders=pause_reminders)
     if dispatch != "immediate":
         raise click.ClickException(
             "gateway_required: A bare agent accepts only immediate local interrupts."
@@ -3768,10 +3782,14 @@ def gateway_interrupt(
     target: ManagedAgentTarget,
     *,
     dispatch: Literal["immediate", "queued"] = "immediate",
+    pause_reminders: bool = True,
 ) -> GatewayAcceptedRequestV1:
     """Send the selected interrupt policy to the verified gateway."""
 
-    payload = GatewayInterruptControlRequestV1(dispatch=dispatch)
+    payload = GatewayInterruptControlRequestV1(
+        dispatch=dispatch,
+        pause_reminders=pause_reminders,
+    )
     if _target_uses_pair_api(target):
         assert target.client is not None
         return pair_request(

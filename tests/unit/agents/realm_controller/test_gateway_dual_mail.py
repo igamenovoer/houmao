@@ -2,19 +2,26 @@
 
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 import pytest
 
 from houmao.agents.mailbox_runtime_models import StalwartMailboxResolvedConfig
+from houmao.mailbox.errors import GatewayMailboxError
 from houmao.mailbox.stalwart import (
     runtime_stalwart_credential_path,
     materialize_stalwart_session_credential,
+)
+from houmao.agents.realm_controller.gateway_models import (
+    GatewayReminderCreateBatchV1,
+    GatewayReminderDefinitionV1,
 )
 from houmao.agents.realm_controller.gateway_service import GatewayServiceRuntime, create_app
 from houmao.agents.realm_controller.gateway_storage import (
@@ -433,3 +440,395 @@ def test_online_canonical_change_preserves_offline_compaction_eligibility(
     record = read_gateway_mail_notifier_record(runtime.m_paths.queue_path, scope_key=key)
     assert record.compacted_eligible_message_refs == (reference,)
     assert record.last_notification_at_utc is not None
+
+
+def test_busy_skip_mail_wakes_promptly_on_idle_ahead_of_overdue_reminder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy-skipped mail channel wakes on idle transition and preempts an overdue reminder."""
+
+    runtime = _runtime(tmp_path, monkeypatch, dual=False)
+    _deliver_unread_mailbox_message(tmp_path)
+    client = gateway_fixture_client(runtime)
+    activated = client.put(
+        "/v1/mail-notifier/offline",
+        json={"interval_seconds": 60, "mode": "any_inbox"},
+    )
+    assert activated.status_code == 200, activated.text
+
+    busy = {"active": True}
+    monkeypatch.setattr(
+        runtime, "_active_execution_state", lambda: "running" if busy["active"] else "idle"
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_notifier_block_detail_locked",
+        lambda *, status: (
+            "busy"
+            if busy["active"]
+            or status.active_execution != "idle"
+            or status.queue_depth > 0
+            or status.request_admission != "open"
+            else None
+        ),
+    )
+
+    # First poll while busy records busy_skip and arms the in-memory pending wakeup.
+    runtime._run_notifier_cycle(channel="offline")
+    assert "offline" in runtime.m_notifier_pending_channels
+    assert "offline" not in runtime.m_notifier_idle_retry_after
+
+    past_due = (datetime.now(UTC) - timedelta(seconds=15)).isoformat()
+    runtime.create_reminders(
+        GatewayReminderCreateBatchV1(
+            reminders=[
+                GatewayReminderDefinitionV1(
+                    mode="repeat",
+                    title="Overdue continuation",
+                    prompt="reminder prompt",
+                    ranking=1,
+                    deliver_at_utc=past_due,
+                    interval_seconds=60,
+                    paused=False,
+                )
+            ]
+        )
+    )
+    reminder_runs: list[str] = []
+    monkeypatch.setattr(
+        runtime,
+        "_submit_prompt_via_adapter",
+        lambda **kw: reminder_runs.append(str(kw["prompt"])),
+    )
+
+    notifier_thread = threading.Thread(target=runtime._notifier_loop, daemon=True)
+    reminder_thread = threading.Thread(target=runtime._reminder_loop, daemon=True)
+    notifier_thread.start()
+    reminder_thread.start()
+    try:
+        # Transition to idle; notifier must wake far earlier than the 60s poll interval and win.
+        with runtime.m_lock:
+            busy["active"] = False
+            runtime._notify_idle_schedulers_locked()
+
+        deadline = time.monotonic() + 3.0
+        enqueued = False
+        while time.monotonic() < deadline:
+            audit = read_gateway_notifier_audit_records(runtime.m_paths.queue_path)
+            if any(row.outcome == "enqueued" for row in audit):
+                enqueued = True
+                break
+            time.sleep(0.02)
+        assert enqueued
+        assert "offline" not in runtime.m_notifier_pending_channels
+        # Give reminder loop a brief window to confirm it stays deferred behind the queued mail.
+        time.sleep(0.15)
+        assert reminder_runs == []
+    finally:
+        runtime.m_stop_event.set()
+        with runtime.m_lock:
+            runtime._notify_idle_schedulers_locked()
+        notifier_thread.join(timeout=2.0)
+        reminder_thread.join(timeout=2.0)
+
+
+def test_empty_inbox_after_busy_skip_clears_pending_and_releases_overdue_reminder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When live re-verification finds the inbox empty on idle, waiting reminders run immediately."""
+
+    runtime = _runtime(tmp_path, monkeypatch, dual=False)
+    message_id = _deliver_unread_mailbox_message(tmp_path)
+    adapter = runtime._mailbox_adapter_locked(channel="offline")
+    reference = adapter.scope.encode(f"filesystem:{message_id}")
+    client = gateway_fixture_client(runtime)
+    assert (
+        client.put(
+            "/v1/mail-notifier/offline",
+            json={"interval_seconds": 60, "mode": "any_inbox"},
+        ).status_code
+        == 200
+    )
+
+    busy = {"active": True}
+    monkeypatch.setattr(
+        runtime, "_active_execution_state", lambda: "running" if busy["active"] else "idle"
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_notifier_block_detail_locked",
+        lambda *, status: (
+            "busy"
+            if busy["active"] or status.active_execution != "idle" or status.queue_depth > 0
+            else None
+        ),
+    )
+
+    runtime._run_notifier_cycle(channel="offline")
+    assert "offline" in runtime.m_notifier_pending_channels
+
+    # Archive the message before idle transition so live verification observes empty inbox.
+    archived = client.post(
+        "/v1/email/offline/archive",
+        json={"expected_binding_id": adapter.scope.binding_id, "message_refs": [reference]},
+    )
+    assert archived.status_code == 200, archived.text
+
+    past_due = (datetime.now(UTC) - timedelta(seconds=15)).isoformat()
+    runtime.create_reminders(
+        GatewayReminderCreateBatchV1(
+            reminders=[
+                GatewayReminderDefinitionV1(
+                    mode="one_off",
+                    title="Fallback reminder",
+                    prompt="fallback continuation",
+                    ranking=1,
+                    deliver_at_utc=past_due,
+                    paused=False,
+                )
+            ]
+        )
+    )
+    reminder_ran = threading.Event()
+    reminder_prompts: list[str] = []
+
+    def fake_submit(**kw: object) -> None:
+        reminder_prompts.append(str(kw["prompt"]))
+        reminder_ran.set()
+
+    monkeypatch.setattr(runtime, "_submit_prompt_via_adapter", fake_submit)
+
+    notifier_thread = threading.Thread(target=runtime._notifier_loop, daemon=True)
+    reminder_thread = threading.Thread(target=runtime._reminder_loop, daemon=True)
+    notifier_thread.start()
+    reminder_thread.start()
+    try:
+        with runtime.m_lock:
+            busy["active"] = False
+            runtime._notify_idle_schedulers_locked()
+
+        assert reminder_ran.wait(3.0)
+        assert reminder_prompts == ["fallback continuation"]
+        assert "offline" not in runtime.m_notifier_pending_channels
+        audit = read_gateway_notifier_audit_records(runtime.m_paths.queue_path)
+        outcomes = [row.outcome for row in audit]
+        assert outcomes == ["busy_skip", "empty"]
+    finally:
+        runtime.m_stop_event.set()
+        with runtime.m_lock:
+            runtime._notify_idle_schedulers_locked()
+        notifier_thread.join(timeout=2.0)
+        reminder_thread.join(timeout=2.0)
+
+
+def test_delete_notifier_binding_change_and_idle_backoff_clear_or_throttle_pending_wakeup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabling, rebinding, or hitting persistent busy/error clears or throttles idle wakeups."""
+
+    runtime = _runtime(tmp_path, monkeypatch, dual=False)
+    _deliver_unread_mailbox_message(tmp_path)
+    client = gateway_fixture_client(runtime)
+    assert (
+        client.put(
+            "/v1/mail-notifier/offline",
+            json={"interval_seconds": 60, "mode": "any_inbox"},
+        ).status_code
+        == 200
+    )
+    monkeypatch.setattr(runtime, "_notifier_block_detail_locked", lambda **_: "still busy")
+
+    # 1. Busy skip sets pending wakeup; delete_mail_notifier clears it immediately.
+    runtime._run_notifier_cycle(channel="offline")
+    assert "offline" in runtime.m_notifier_pending_channels
+    with runtime.m_lock:
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is True
+    assert client.delete("/v1/mail-notifier/offline").status_code == 200
+    assert "offline" not in runtime.m_notifier_pending_channels
+    with runtime.m_lock:
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is False
+
+    # 2. Re-enable, hit busy_skip, then idle-woken busy_skip applies 1.0s backoff.
+    assert (
+        client.put(
+            "/v1/mail-notifier/offline",
+            json={"interval_seconds": 60, "mode": "any_inbox"},
+        ).status_code
+        == 200
+    )
+    runtime._run_notifier_cycle(channel="offline")
+    assert "offline" in runtime.m_notifier_pending_channels
+    runtime._run_notifier_cycle(channel="offline", triggered_by_idle=True)
+    retry_after = runtime.m_notifier_idle_retry_after.get("offline")
+    assert retry_after is not None and retry_after > time.monotonic()
+    with runtime.m_lock:
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is False
+        assert runtime._notifier_claims_idle_priority_locked(retry_after + 0.01) is True
+
+    # 3. Poll error while pending also applies 1.0s backoff without spinning.
+    runtime.m_notifier_idle_retry_after.pop("offline", None)
+    offline_adapter = runtime._mailbox_adapter_locked(channel="offline")
+    monkeypatch.setattr(
+        offline_adapter,
+        "list_page",
+        lambda **_: (_ for _ in ()).throw(GatewayMailboxError("transient backend error")),
+    )
+    runtime._run_notifier_cycle(channel="offline", triggered_by_idle=True)
+    error_retry_after = runtime.m_notifier_idle_retry_after.get("offline")
+    assert error_retry_after is not None and error_retry_after > time.monotonic()
+
+    # 4. Replacing the mailbox binding evicts stale pending wakeup for the retired scope.
+    runtime.m_notifier_idle_retry_after.pop("offline", None)
+    manifest_path = default_manifest_path(tmp_path, "cao_rest", "cao-rest-1")
+    payload = load_session_manifest(manifest_path).payload
+    old_offline = runtime._load_mailbox_config(channel="offline")
+    mutate_session_mailbox_binding(
+        manifest_path,
+        channel="offline",
+        expected_revision=payload["launch_plan"]["mailboxes"]["offline"]["revision"],
+        binding=replace(old_offline, binding_id="replacement-binding-id"),
+        agent_id=payload["agent_id"],
+        session_id="cao-rest-1",
+    )
+    with runtime.m_lock:
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is False
+    assert "offline" not in runtime.m_notifier_pending_channels
+
+
+def test_due_scheduled_mail_poll_preempts_overdue_reminder_and_non_web_interrupt_pauses_reminders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Due scheduled mail polls claim idle priority ahead of reminders and non-Web interrupts pause reminders."""
+
+    runtime = _runtime(tmp_path, monkeypatch, dual=False)
+    _deliver_unread_mailbox_message(tmp_path)
+    client = gateway_fixture_client(runtime)
+    assert (
+        client.put(
+            "/v1/mail-notifier/offline",
+            json={"interval_seconds": 60, "mode": "any_inbox"},
+        ).status_code
+        == 200
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_notifier_block_detail_locked",
+        lambda *, status: (
+            "busy"
+            if status.active_execution != "idle"
+            or status.queue_depth > 0
+            or status.request_admission != "open"
+            else None
+        ),
+    )
+
+    past_due = (datetime.now(UTC) - timedelta(seconds=15)).isoformat()
+    created = runtime.create_reminders(
+        GatewayReminderCreateBatchV1(
+            reminders=[
+                GatewayReminderDefinitionV1(
+                    mode="repeat",
+                    title="Overdue continuation",
+                    prompt="reminder prompt",
+                    ranking=1,
+                    deliver_at_utc=past_due,
+                    interval_seconds=60,
+                    paused=False,
+                )
+            ]
+        )
+    )
+    reminder_id = created.reminders[0].reminder_id
+
+    # Mark scheduled poll as immediately due (without prior busy_skip) and confirm priority.
+    with runtime.m_lock:
+        runtime.m_notifier_next_poll_at["offline"] = time.monotonic() - 1.0
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is True
+
+    # Non-Web HTTP POST /v1/control/interrupt pauses active reminders by default before cancelling.
+    observed_paused: list[bool] = []
+    monkeypatch.setattr(
+        runtime.m_adapter,
+        "interrupt",
+        lambda: observed_paused.append(runtime.m_reminders[reminder_id].paused),
+    )
+    resp = client.post("/v1/control/interrupt", json={})
+    assert resp.status_code == 200, resp.text
+    assert observed_paused == [True]
+    assert runtime.get_reminder(reminder_id=reminder_id).paused is True
+
+
+@pytest.mark.parametrize("discard_reason", ["config_changed", "revision_changed", "commit_failed"])
+def test_discarded_due_notifier_poll_advances_next_poll_and_releases_reminder_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discard_reason: str
+) -> None:
+    """Discarded due polls after I/O advance `m_notifier_next_poll_at` and release reminder priority."""
+
+    runtime = _runtime(tmp_path, monkeypatch, dual=discard_reason == "commit_failed")
+    _deliver_unread_mailbox_message(tmp_path)
+    client = gateway_fixture_client(runtime)
+    channel = "online" if discard_reason == "commit_failed" else "offline"
+    assert (
+        client.put(
+            f"/v1/mail-notifier/{channel}",
+            json={"interval_seconds": 60, "mode": "any_inbox"},
+        ).status_code
+        == 200
+    )
+
+    scope_key = runtime._mail_notifier_scope_key(channel)
+    with runtime.m_lock:
+        runtime.m_notifier_pending_channels[channel] = scope_key
+        runtime.m_notifier_next_poll_at[channel] = time.monotonic() - 1.0
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is True
+
+    if discard_reason == "commit_failed":
+        from tests.unit.mailbox.fake_notifier_client import install_notifier_client
+        from houmao.mailbox import observation as observation_module
+
+        install_notifier_client(monkeypatch)
+        real_observe = observation_module.observe_online
+
+        def observe_with_failed_commit(**kwargs: object) -> object:
+            observed = real_observe(**kwargs)
+            monkeypatch.setattr(observed.authority, "commit_observation", lambda *_, **__: False)
+            return observed
+
+        monkeypatch.setattr(observation_module, "observe_online", observe_with_failed_commit)
+    else:
+        adapter = runtime._mailbox_adapter_locked(channel="offline")
+        real_list_page = adapter.list_page
+
+        def mutate_during_io(**kwargs: object) -> object:
+            page = real_list_page(**kwargs)
+            if discard_reason == "config_changed":
+                write_gateway_mail_notifier_record(
+                    runtime.m_paths.queue_path,
+                    scope_key=scope_key,
+                    enabled=True,
+                    interval_seconds=60,
+                    mode="unread_only",
+                )
+            else:
+                manifest_path = default_manifest_path(tmp_path, "cao_rest", "cao-rest-1")
+                payload = load_session_manifest(manifest_path).payload
+                old_offline = runtime._load_mailbox_config(channel="offline")
+                mutate_session_mailbox_binding(
+                    manifest_path,
+                    channel="offline",
+                    expected_revision=payload["launch_plan"]["mailboxes"]["offline"]["revision"],
+                    binding=old_offline,
+                    agent_id=payload["agent_id"],
+                    session_id="cao-rest-1",
+                )
+            return page
+
+        monkeypatch.setattr(adapter, "list_page", mutate_during_io)
+
+    before = time.monotonic()
+    runtime._run_notifier_cycle(channel=channel)
+    with runtime.m_lock:
+        next_poll = runtime.m_notifier_next_poll_at.get(channel)
+        assert next_poll is not None and next_poll > before + 30.0
+        assert channel not in runtime.m_notifier_pending_channels
+        assert runtime._notifier_claims_idle_priority_locked(time.monotonic()) is False

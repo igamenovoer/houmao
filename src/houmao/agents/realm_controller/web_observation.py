@@ -17,6 +17,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayWebHistoryV1,
     GatewayWebInputClaimV1,
 )
+from houmao.agents.realm_controller.managed_control import ServiceTurnActivityV1
 
 _PUBLIC_HISTORY_FIELDS = frozenset(
     {
@@ -97,6 +98,12 @@ class WebObservation:
             available = payload["available"]
             if type(available) is not bool:
                 raise ValueError("Unknown native availability")
+            raw_activity = payload.get("activity") if available else None
+            activity = (
+                ServiceTurnActivityV1.model_validate(raw_activity, strict=True)
+                if raw_activity is not None
+                else None
+            )
             # Every field is required even when empty: missing native facts
             # cannot be interpreted as idle, unblocked, or no pending input.
             state = GatewayWebControlStateV1(
@@ -112,6 +119,7 @@ class WebObservation:
                 cursor=payload["cursor"],
                 active_turn=payload["active_turn"],
                 last_turn=payload["last_turn"],
+                activity=activity,
                 pending_inbox=payload["pending_inbox"],
                 interaction_waits=payload["interaction_waits"],
                 admission=payload["admission"] if available else GatewayWebAdmissionV1(),

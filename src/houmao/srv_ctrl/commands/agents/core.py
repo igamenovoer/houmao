@@ -1841,11 +1841,20 @@ def self_prompt_agent_command(
 
 
 @agents_self_group.command(name="interrupt")
-def self_interrupt_agent_command() -> None:
+@click.option(
+    "--pause-reminders/--no-pause-reminders",
+    default=True,
+    show_default=True,
+    help=(
+        "Pause unpaused gateway-owned in-memory reminders before cancellation settles "
+        "(default: pause)."
+    ),
+)
+def self_interrupt_agent_command(pause_reminders: bool) -> None:
     """Interrupt the current managed tmux session."""
 
     target = resolve_current_session_managed_agent_target()
-    emit(interrupt_managed_agent(target))
+    emit(interrupt_managed_agent(target, pause_reminders=pause_reminders))
 
 
 @agents_self_group.command(name="relaunch")
@@ -2462,9 +2471,19 @@ def prompt_agent_command(
 
 
 @agents_group.command(name="interrupt")
+@click.option(
+    "--pause-reminders/--no-pause-reminders",
+    default=True,
+    show_default=True,
+    help=(
+        "Pause unpaused gateway-owned in-memory reminders before cancellation settles "
+        "(default: pause)."
+    ),
+)
 @pair_port_option()
 @managed_agent_selector_options
 def interrupt_agent_command(
+    pause_reminders: bool,
     port: int | None,
     agent_id: str | None,
     agent_name: str | None,
@@ -2472,7 +2491,7 @@ def interrupt_agent_command(
     """Interrupt one managed agent."""
 
     target = resolve_managed_agent_target(agent_id=agent_id, agent_name=agent_name, port=port)
-    emit(interrupt_managed_agent(target))
+    emit(interrupt_managed_agent(target, pause_reminders=pause_reminders))
 
 
 @agents_group.command(name="open-browser")
@@ -2639,14 +2658,14 @@ def control_group() -> None:
     "--turn-timeout-seconds",
     type=float,
     default=None,
-    help="Optional wall-clock timeout in seconds for a service-mode turn (default: unbounded).",
+    help="Optional wall-clock timeout in seconds for a service or Web turn (default: unbounded).",
 )
 @click.option(
     "--inactivity-timeout-seconds",
     type=float,
     default=None,
     help=(
-        "Optional idle-model timeout in seconds for a service-mode turn "
+        "Optional idle-model timeout in seconds for a service or DSH Web turn "
         "(pauses during active tools; default: unbounded)."
     ),
 )
@@ -2723,12 +2742,31 @@ def control_prompt_command(
 @click.option(
     "--dispatch", type=click.Choice(("immediate", "queued")), default="immediate", show_default=True
 )
+@click.option(
+    "--pause-reminders/--no-pause-reminders",
+    default=True,
+    show_default=True,
+    help=(
+        "Pause unpaused gateway-owned in-memory reminders before cancellation settles "
+        "(default: pause)."
+    ),
+)
 @pair_port_option()
-def control_interrupt_command(dispatch: Literal["immediate", "queued"], port: int | None) -> None:
+def control_interrupt_command(
+    dispatch: Literal["immediate", "queued"],
+    pause_reminders: bool,
+    port: int | None,
+) -> None:
     """Interrupt the selected agent using its supported dispatch policy."""
 
     target = resolve_managed_agent_target(agent_id=None, agent_name=None, port=port)
-    emit_receipt(interrupt_managed_agent(target, dispatch=dispatch))
+    emit_receipt(
+        interrupt_managed_agent(
+            target,
+            dispatch=dispatch,
+            pause_reminders=pause_reminders,
+        )
+    )
 
 
 def _retired_leaf(group: click.Group, name: str, replacement: str) -> None:

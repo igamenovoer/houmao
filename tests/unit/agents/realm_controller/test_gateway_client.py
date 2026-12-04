@@ -23,6 +23,7 @@ from houmao.agents.realm_controller.gateway_client import (
     GatewayEndpoint,
     gateway_client_respects_proxy_env,
 )
+from houmao.agents.realm_controller.gateway_models import GatewayInterruptControlRequestV1
 from houmao.gateway.access import (
     CHALLENGE_HEADER,
     SIGNATURE_HEADER,
@@ -895,3 +896,63 @@ def test_gateway_client_posts_ag_ui_events_with_aliases() -> None:
             }
         ],
     }
+
+
+def test_gateway_client_control_interrupt_forwards_pause_reminders() -> None:
+    """`GatewayClient.control_interrupt` sends `pause_reminders` defaulting to true."""
+
+    captured: list[dict[str, object]] = []
+
+    class _InterruptHandler(BaseHTTPRequestHandler):
+        """Capture `POST /v1/control/interrupt` bodies."""
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured.append(body)
+            assert self.path == "/v1/control/interrupt"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "request_id": f"req-{len(captured)}",
+                        "request_kind": "interrupt",
+                        "state": "completed",
+                        "accepted_at_utc": "2026-12-04T02:00:00Z",
+                        "queue_depth": 0,
+                        "managed_agent_instance_epoch": 1,
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Suppress noisy test-server logs."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _InterruptHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = GatewayClient(
+            endpoint=GatewayEndpoint(host="127.0.0.1", port=server.server_port),
+            timeout_seconds=1.0,
+        )
+        default_resp = client.control_interrupt(GatewayInterruptControlRequestV1())
+        opt_out_model_resp = client.control_interrupt(
+            GatewayInterruptControlRequestV1(pause_reminders=False)
+        )
+        opt_out_kw_resp = client.control_interrupt(pause_reminders=False)
+    finally:
+        server.shutdown()
+        thread.join(timeout=2.0)
+        server.server_close()
+
+    assert default_resp.state == "completed"
+    assert opt_out_model_resp.state == "completed"
+    assert opt_out_kw_resp.state == "completed"
+    assert captured == [
+        {"dispatch": "immediate", "pause_reminders": True},
+        {"dispatch": "immediate", "pause_reminders": False},
+        {"dispatch": "immediate", "pause_reminders": False},
+    ]
