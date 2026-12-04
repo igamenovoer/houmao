@@ -39,7 +39,7 @@ The release workflow copies the complete public directories, removes obsolete ro
 
 ```bash
 npx skills add https://github.com/igamenovoer/houmao-skills
-npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.2
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.3
 ```
 
 Before a release, confirm that the deploy key and secret still exist:
@@ -96,7 +96,7 @@ gh release create v0.4.0 --verify-tag --generate-notes
 8. Confirm that the `docs` workflow run triggered by the same release completes successfully and that GitHub Pages reflects the release tag content.
 9. Confirm that the `Sync Houmao Skills` workflow publishes the same tag in `igamenovoer/houmao-skills`. For a stable release, confirm that its `main` branch now contains the released root-level skills; for a prerelease, confirm that `main` still points to the latest stable release.
 
-If the public docs still link to a branch after the release workflow succeeds, redeploy the published tag with `gh workflow run docs.yml --ref main -f release_tag=v3.2.2`. Substitute the tag you are releasing, then verify a source link on the live site.
+If the public docs still link to a branch after the release workflow succeeds, redeploy the published tag with `gh workflow run docs.yml --ref main -f release_tag=v3.2.3`. Substitute the tag you are releasing, then verify a source link on the live site.
 
 For clarity and conventional GitHub release handling, use `v0.4.0` as the public tag name.
 

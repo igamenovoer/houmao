@@ -4,6 +4,24 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.2.3] - 2026-12-04
+
+### Fixed
+
+- **Web turn liveness, configurable timeouts, and native receipt reconciliation.** Managed DSH Web and Kimi Web prompt turns no longer fail at a hardcoded 300-second ceiling. `turn_timeout_seconds` (for both Web modes) and `inactivity_timeout_seconds` (for DSH Web) default to unbounded while the owned Web Host remains live, with cancel-first expiration settling as `interrupted` before degrading to `uncertain`. Active DSH Web turns expose bounded in-memory activity (`activity_phase`, `active_tool_count`, `activity_sequence`, and `last_activity_at_utc`) without disk churn, and owner-admission reconciliation recovers `uncertain` DSH Web attempts automatically from verifiable native terminal receipts without replaying prompts. [DSH Web](https://igamenovoer.github.io/houmao/reference/run-phase/dsh-web/) · [Kimi Web](https://igamenovoer.github.io/houmao/reference/run-phase/kimi-web/)
+- **Emergency interruption during reconciliation and default reminder pausing.** `POST /v1/control/interrupt` now targets verified connected Web hosts while prompt admission is `blocked_reconciliation` instead of returning HTTP 503. Explicit gateway interruption pauses active in-memory reminders by default (`pause_reminders: true`, opt out via `pause_reminders: false` or `houmao-mgr ... --keep-reminders`) so overdue repeating reminders cannot launch a replacement turn before cancellation settles. [Gateway Reminders](https://igamenovoer.github.io/houmao/reference/gateway/operations/reminders/) · [Manager CLI](https://igamenovoer.github.io/houmao/reference/cli/houmao-mgr/)
+- **Deferred mail-notifier idle wakeup priority.** When a mail-notifier poll observes mode-eligible inbox mail during an active turn and defers with `busy_skip`, the gateway records pending-wakeup state and wakes the notifier promptly upon returning to idle ahead of overdue reminders, re-verifying live mailbox state before dispatch. [Gateway Mail Notifier](https://igamenovoer.github.io/houmao/reference/gateway/operations/mail-notifier/)
+- **Isolated non-root Web execution, startup MCP connectors, and fixture ergonomics.** Root controllers can run DSH Web children under an explicit non-root identity with empty supplementary groups, zero capabilities, explicit Web ports, preserved `0o011` ancestor traversal, and distinct permission-fence diagnostics, while projecting fixed HTTP MCP connectors into native startup configuration. Test fixture helpers now keep diagnostic files in `0o700` `diagnostics/` leaf directories without stripping ancestor traversal bits, handle explicit `--help` output cleanly, and demonstrate `57344` (`56k`) `max_output_tokens` in DeepSeek DSH templates. [DSH Web](https://igamenovoer.github.io/houmao/reference/run-phase/dsh-web/)
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.2.3'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.3
+```
+
+[Compare v3.2.2 and v3.2.3](https://github.com/igamenovoer/houmao/compare/v3.2.2...v3.2.3)
+
 ## [3.2.2] - 2026-12-03
 
 ### Fixed
