@@ -144,6 +144,10 @@ from .backends.kimi_headless import KimiHeadlessSession
 from houmao.agents.hermes_configuration import (
     hermes_owned_environment_name,
 )
+from houmao.agents.realm_controller.backends.codex_app_server_tui import (
+    CodexAppServerTuiSession,
+    CodexAppServerTuiSessionState,
+)
 from houmao.agents.realm_controller.backends.dsh_headless import DshHeadlessSession
 from houmao.agents.realm_controller.backends.hermes_headless import HermesHeadlessSession
 from houmao.agents.realm_controller.backends.hermes_tui import (
@@ -268,9 +272,15 @@ from .launch_plan import (
     validate_kimi_web_launch_version,
 )
 from houmao.agents.realm_controller.run_modes import (
+    CODEX_LEGACY_TUI_TRACKING_WARNING,
+    MANAGED_STRUCTURED_TUI_BACKENDS,
     RUNTIME_OWNED_TMUX_BACKENDS,
     RunMode,
+    codex_legacy_tui_tracking_rejection_message,
+    emit_codex_legacy_tui_tracking_warning,
     gateway_backend_capabilities,
+    is_codex_legacy_tui_tracking_enabled,
+    is_legacy_codex_tui_backend,
     mode_for_backend,
     resolve_run_mode,
 )
@@ -964,9 +974,16 @@ class RuntimeSessionController:
 
         with self.execution_scope():
             self.require_managed_control_owner()
-            if not isinstance(self.backend_session, HermesTuiSession):
-                raise BackendExecutionError("Native TUI observation requires Hermes TUI")
+            if not isinstance(self.backend_session, (HermesTuiSession, CodexAppServerTuiSession)):
+                raise BackendExecutionError(
+                    "Native TUI observation requires a structured native TUI backend"
+                )
             observation = self.backend_session.observe_managed_control()
+            if (
+                not isinstance(observation, ManagedControlObservationV1)
+                or observation.source != "tui_native"
+            ):
+                raise BackendExecutionError("Native TUI returned invalid control evidence")
             self.require_managed_control_owner()
             return observation
 
@@ -1057,16 +1074,23 @@ class RuntimeSessionController:
         if (
             turn_timeout_seconds is not None or inactivity_timeout_seconds is not None
         ) and not isinstance(
-            self.backend_session, (ManagedServiceSession, DshWebSession, KimiWebSession)
+            self.backend_session,
+            (ManagedServiceSession, CodexAppServerTuiSession, DshWebSession, KimiWebSession),
         ):
             raise SessionManifestError(
-                "Turn timeout overrides are supported only for service and Web agents."
+                "Turn timeout overrides are supported only for service, structured Codex TUI, "
+                "and Web agents."
             )
         if self.launch_plan.tool == "hermes" and execution_model is not None:
             raise SessionManifestError("Hermes requests use the launch-selected model.")
-        if self.launch_plan.backend == "hermes_tui" and session_selection is not None:
+        if (
+            self.launch_plan.backend in MANAGED_STRUCTURED_TUI_BACKENDS
+            and session_selection is not None
+        ):
             raise SessionManifestError(
                 "Hermes TUI requests use the currently bound native session."
+                if self.launch_plan.backend == "hermes_tui"
+                else "Structured native TUI requests use the currently bound native session."
             )
         if isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
             return self.send_web_prompt(
@@ -1081,7 +1105,7 @@ class RuntimeSessionController:
             )
         previous_body = None
         recovery_paths = None
-        if isinstance(self.backend_session, ManagedServiceSession):
+        if isinstance(self.backend_session, (ManagedServiceSession, CodexAppServerTuiSession)):
             if session_selection is not None:
                 raise SessionManifestError(
                     "Service requests use the currently bound native session."
@@ -1272,6 +1296,9 @@ class RuntimeSessionController:
         """Terminate backend resources and persist state."""
 
         self._reset_operation_warnings()
+        if is_legacy_codex_tui_backend(self.launch_plan.tool, self.launch_plan.backend):
+            warning = emit_codex_legacy_tui_tracking_warning(context="stop")
+            self.operation_warnings = (*self.operation_warnings, warning)
         last_tmux_session_name = _tmux_session_name_for_controller(self)
         if self._is_tmux_backed() and self.gateway_mode == "managed":
             try:
@@ -1289,7 +1316,13 @@ class RuntimeSessionController:
                 self.gateway_port = None
         if isinstance(
             self.backend_session,
-            (HeadlessInteractiveSession, DshWebSession, KimiWebSession, ManagedServiceSession),
+            (
+                HeadlessInteractiveSession,
+                DshWebSession,
+                KimiWebSession,
+                ManagedServiceSession,
+                CodexAppServerTuiSession,
+            ),
         ):
             self.backend_session.configure_stop_force_cleanup(force_cleanup=force_cleanup)
         try:
@@ -1668,6 +1701,18 @@ class RuntimeSessionController:
         """Relaunch the tmux-backed managed-agent surface without rebuilding the home."""
 
         self._reset_operation_warnings()
+        from houmao.agents.realm_controller.gateway_relaunch import (
+            ensure_legacy_codex_relaunch_allowed,
+        )
+
+        try:
+            legacy_warning = ensure_legacy_codex_relaunch_allowed(
+                self.launch_plan.tool, self.launch_plan.backend
+            )
+        except SessionManifestError as exc:
+            return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+        if legacy_warning is not None:
+            self.operation_warnings = (*self.operation_warnings, legacy_warning)
         if self.gateway_mode == "managed" and not full and chat_session is None:
             recovery = self._recover_original_gateway()
             if recovery is not None:
@@ -1777,6 +1822,18 @@ class RuntimeSessionController:
         """Revive one stopped tmux-backed managed-agent runtime without rebuilding its home."""
 
         self._reset_operation_warnings()
+        from houmao.agents.realm_controller.gateway_relaunch import (
+            ensure_legacy_codex_relaunch_allowed,
+        )
+
+        try:
+            legacy_warning = ensure_legacy_codex_relaunch_allowed(
+                self.launch_plan.tool, self.launch_plan.backend
+            )
+        except SessionManifestError as exc:
+            return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+        if legacy_warning is not None:
+            self.operation_warnings = (*self.operation_warnings, legacy_warning)
         if not _backend_supports_stopped_session_relaunch(self.launch_plan.backend):
             return SessionControlResult(
                 status="error",
@@ -2035,11 +2092,11 @@ class RuntimeSessionController:
             )
             self.gateway_root = paths.gateway_root
             self.gateway_attach_path = paths.attach_path
-        detached_hermes = (
-            isinstance(self.backend_session, HermesTuiSession)
+        detached_structured_tui = (
+            isinstance(self.backend_session, (HermesTuiSession, CodexAppServerTuiSession))
             and self.backend_session.terminal_attachment() == "detached"
         )
-        if not detached_hermes:
+        if not detached_structured_tui:
             stable_discovery_env = {
                 AGENT_MANIFEST_PATH_ENV_VAR: str(self.manifest_path.resolve()),
             }
@@ -2467,8 +2524,9 @@ def start_runtime_session(
                 "Web mode does not support terminal parser, display, or timing controls."
             )
         if gateway_capabilities.structured_tui:
+            label = "Hermes TUI" if selected_backend == "hermes_tui" else "Structured native TUI"
             raise SessionManifestError(
-                "Hermes TUI uses native control and does not support terminal parser, display, "
+                f"{label} uses native control and does not support terminal parser, display, "
                 "or timing controls."
             )
         raise SessionManifestError(
@@ -2489,7 +2547,11 @@ def start_runtime_session(
     resolved_runtime_identity: ResolvedRuntimeIdentity | None = None
     non_tmux_agent_id: str | None = None
     agent_identity_warnings: tuple[str, ...] = ()
-    startup_warnings: tuple[str, ...] = ()
+    startup_warnings: tuple[str, ...] = (
+        (CODEX_LEGACY_TUI_TRACKING_WARNING,)
+        if is_legacy_codex_tui_backend(tool, selected_backend)
+        else ()
+    )
     if selected_backend in _TMUX_BACKED_BACKENDS:
         resolved_runtime_identity = _resolve_start_session_identity(
             manifest=manifest,
@@ -2509,6 +2571,7 @@ def start_runtime_session(
             and existing_record.agent_name != resolved_runtime_identity.agent_name
         ):
             startup_warnings = (
+                *startup_warnings,
                 "authoritative agent_id "
                 f"`{resolved_runtime_identity.agent_id}` was previously published as "
                 f"`{existing_record.agent_name}` and is now starting as "
@@ -2711,7 +2774,7 @@ def start_runtime_session(
                 },
             },
         )
-    elif launch_plan.mode == "service":
+    elif launch_plan.mode == "service" or launch_plan.backend == "codex_app_server_tui":
         launch_plan = _launch_plan_with_service_identity(
             launch_plan,
             agent_id=resolved_agent_id,
@@ -2750,7 +2813,7 @@ def start_runtime_session(
         resolved_tmux_session_name = backend_session.state.tmux_session_name
     elif isinstance(backend_session, (DshWebSession, KimiWebSession)):
         resolved_tmux_session_name = backend_session.state.tmux_session_name
-    elif isinstance(backend_session, ManagedServiceSession):
+    elif isinstance(backend_session, (ManagedServiceSession, CodexAppServerTuiSession)):
         resolved_tmux_session_name = backend_session.state.tmux_session_name
     elif isinstance(backend_session, HermesTuiSession):
         resolved_tmux_session_name = backend_session.state.session_name
@@ -2976,7 +3039,21 @@ def _resume_runtime_session_controller(
             from houmao.agents.hermes_profile import HERMES_STANDALONE_RELAUNCH_REFUSAL
 
             raise SessionManifestError(HERMES_STANDALONE_RELAUNCH_REFUSAL)
+        if (
+            is_legacy_codex_tui_backend(manifest_payload.tool, backend)
+            and not is_codex_legacy_tui_tracking_enabled()
+        ):
+            raise SessionManifestError(
+                codex_legacy_tui_tracking_rejection_message(action="relaunch")
+            )
         preflight_launch_permissions(load_brain_manifest(brain_manifest_path), backend=backend)
+    resume_warnings: tuple[str, ...] = ()
+    if not stopped_revival and is_legacy_codex_tui_backend(manifest_payload.tool, backend):
+        resume_warnings = (
+            emit_codex_legacy_tui_tracking_warning(
+                context="persisted session inspection" if read_only else "persisted session"
+            ),
+        )
     agent_def_dir = _launch_definition_path(manifest_payload, agent_def_dir)
     memory = _memory_from_manifest_payload(payload=manifest_payload)
     if memory is not None and not read_only and not existing_only:
@@ -3047,7 +3124,7 @@ def _resume_runtime_session_controller(
                 },
             },
         )
-    elif launch_plan.mode == "service":
+    elif launch_plan.mode == "service" or launch_plan.backend == "codex_app_server_tui":
         launch_plan = _launch_plan_with_service_identity(
             launch_plan,
             agent_id=manifest_payload.agent_id,
@@ -3082,6 +3159,7 @@ def _resume_runtime_session_controller(
         memory_root=memory.memory_root if memory is not None else None,
         memo_file=memory.memo_file if memory is not None else None,
         pages_dir=memory.pages_dir if memory is not None else None,
+        startup_warnings=resume_warnings,
         parsing_mode=(
             backend_session.state.parsing_mode
             if isinstance(backend_session, CaoRestSession)
@@ -3116,6 +3194,27 @@ def _create_backend_session(
     stopped_revival: bool = False,
 ) -> InteractiveSession:
     """Create a concrete backend session for start/resume flows."""
+
+    if launch_plan.backend == "codex_app_server_tui":
+        codex_tui_state = (
+            CodexAppServerTuiSessionState.from_payload(resume_state.backend_state)
+            if resume_state is not None
+            else None
+        )
+        return cast(
+            InteractiveSession,
+            CodexAppServerTuiSession.from_launch_plan(
+                launch_plan=launch_plan,
+                role_name=role_name,
+                session_manifest_path=_require_session_manifest_path(
+                    session_manifest_path, backend=launch_plan.backend
+                ),
+                agent_def_dir=agent_def_dir,
+                tmux_session_name=agent_identity,
+                state=codex_tui_state,
+                provider_start=resume_state is None,
+            ),
+        )
 
     if launch_plan.backend == "hermes_tui":
         return cast(
@@ -3745,7 +3844,7 @@ def _relaunch_backend_session(
     """Dispatch the shared relaunch primitive across supported tmux-backed backends."""
 
     backend_session = controller.backend_session
-    if isinstance(backend_session, ManagedServiceSession):
+    if isinstance(backend_session, (ManagedServiceSession, CodexAppServerTuiSession)):
         if controller.agent_id is None:
             raise SessionManifestError("Managed service relaunch requires an agent identity.")
         generation = new_registry_generation_id()
@@ -4104,7 +4203,9 @@ def _backend_state_for_session(session: InteractiveSession) -> GatewayJsonObject
         capability artifacts.
     """
 
-    if isinstance(session, (DshWebSession, KimiWebSession, HermesTuiSession)):
+    if isinstance(
+        session, (DshWebSession, KimiWebSession, HermesTuiSession, CodexAppServerTuiSession)
+    ):
         return cast(GatewayJsonObject, session.state.to_payload())
     if isinstance(session, ManagedServiceSession):
         return cast(GatewayJsonObject, session.runtime_state_payload())
@@ -5285,7 +5386,13 @@ def _rollback_stopped_session_revival(controller: RuntimeSessionController) -> N
 
     if not isinstance(
         controller.backend_session,
-        (HeadlessInteractiveSession, DshWebSession, KimiWebSession, ManagedServiceSession),
+        (
+            HeadlessInteractiveSession,
+            DshWebSession,
+            KimiWebSession,
+            ManagedServiceSession,
+            CodexAppServerTuiSession,
+        ),
     ):
         controller.tmux_session_name = None
         return
@@ -5341,7 +5448,7 @@ def _tmux_session_name_for_controller(controller: RuntimeSessionController) -> s
         return controller.backend_session.state.session_name
     if isinstance(controller.backend_session, HeadlessInteractiveSession):
         return controller.backend_session.state.tmux_session_name
-    if isinstance(controller.backend_session, ManagedServiceSession):
+    if isinstance(controller.backend_session, (ManagedServiceSession, CodexAppServerTuiSession)):
         return controller.backend_session.state.tmux_session_name
     return None
 
@@ -5447,8 +5554,12 @@ def _attach_gateway_for_controller(
             action="gateway_attach",
             detail=(
                 "Hermes TUI does not support terminal tracking timing controls."
-                if gateway_capabilities.structured_tui
-                else "DSH Web does not support terminal tracking timing controls."
+                if controller.launch_plan.backend == "hermes_tui"
+                else (
+                    "Structured native TUI does not support terminal tracking timing controls."
+                    if gateway_capabilities.structured_tui
+                    else "DSH Web does not support terminal tracking timing controls."
+                )
             ),
             gateway_root=str(paths.gateway_root),
         )

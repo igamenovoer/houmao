@@ -92,7 +92,7 @@ def test_manager_fixtures_share_test_owned_houmao_default(
     launch = importlib.import_module("fixturelib.launch")
     executable = tmp_path / "harmless-codex"
     executable.write_text(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'codex-cli 0.167.2\\n'; exit; fi\n"
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'codex-cli 0.173.0\\n'; exit; fi\n"
         "exec sleep 120\n"
     )
     executable.chmod(0o700)
@@ -264,12 +264,13 @@ def test_manager_fixture_launch_projects_selected_system_skills(
         if not key.startswith("HOUMAO_TEST_") and key not in {"TMUX", "TMUX_PANE"}
     }
     env["HOUMAO_TEST_SELF_HOSTED_API_KEY"] = "synthetic-fixture-key"
+    env["HOUMAO_CODEX_LEGACY_TUI_TRACKING"] = "1"
     executable = tmp_path / "harmless-codex"
     executable.write_text(
         f"#!{sys.executable}\n"
         "import pathlib, sys, time\n"
         "if '--version' in sys.argv:\n"
-        "    print('codex-cli 0.167.2')\n"
+        "    print('codex-cli 0.173.0')\n"
         "    sys.exit(0)\n"
         "pathlib.Path('effective-env.json').write_text('{}')\n"
         "time.sleep(120)\n"
@@ -321,6 +322,10 @@ def test_manager_fixture_launch_projects_selected_system_skills(
         assert preset["launch"]["system_skills"]["mode"] == "none"
 
     try:
+        private_env_path = run_dir / "private-env.json"
+        private_env = json.loads(private_env_path.read_text())
+        private_env["HOUMAO_CODEX_LEGACY_TUI_TRACKING"] = "1"
+        private_env_path.write_text(json.dumps(private_env))
         launched = launch.launch_run(run_dir)
         assert launched["status"] == "launched"
         assert (Path(metadata["workdir"]) / "effective-env.json").is_file()
@@ -375,7 +380,7 @@ def test_tui_fixture_launch_preserves_selected_env_and_scoped_identity(
         check=True,
     )
     executable = tmp_path / "harmless-client"
-    version = {"claude": "2.1.323", "codex": "0.167.2", "kimi": "2.6.0"}[client]
+    version = {"claude": "2.1.323", "codex": "0.173.0", "kimi": "2.6.0"}[client]
     executable.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys, time\n"
@@ -404,6 +409,8 @@ def test_tui_fixture_launch_preserves_selected_env_and_scoped_identity(
         )
     root = None
     try:
+        if client == "codex" and mode == "tui" and surface == "manager":
+            monkeypatch.setenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", "1")
         config = config_module.resolve_config(
             case=case, client=client, mode=mode, surface=surface, process_env=env
         )
@@ -414,6 +421,11 @@ def test_tui_fixture_launch_preserves_selected_env_and_scoped_identity(
             tmux_server="new" if surface == "manager" or mode == "tui" else None,
         )
         root = Path(run["run_dir"])
+        if client == "codex" and mode == "tui" and surface == "manager":
+            private_env_path = root / "private-env.json"
+            private_env = json.loads(private_env_path.read_text())
+            private_env["HOUMAO_CODEX_LEGACY_TUI_TRACKING"] = "1"
+            private_env_path.write_text(json.dumps(private_env))
         result = launch.launch_run(
             root, prompt="controlled" if mode == "headless" and surface == "raw" else None
         )

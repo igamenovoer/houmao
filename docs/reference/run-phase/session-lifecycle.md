@@ -17,7 +17,9 @@ On the skill surface, a human operator uses `$houmao-admin-entrypoint agent-inst
 | `tui` | Native terminal UI | Verified tmux terminal target |
 | `web` | Native browser application | Token-free browser origin and bound native session ID |
 
-Claude supports `headless` and `tui`. Codex also supports `service`, and Kimi supports all four modes. DeepSeek Harness (DSH) supports `headless`, `service`, and `web`. Project launches default to `web` for DSH and `tui` for the other tools. Passive headless birth requires `headless`. The low-level Codex runtime start defaults to `headless` when both mode and backend are omitted.
+Claude supports `headless` and `tui`. Codex supports `headless`, `service`, and `tui` (defaulting to structured `codex_app_server_tui` on Codex CLI `0.170.0` or later), and Kimi supports all four modes. DeepSeek Harness (DSH) supports `headless`, `service`, and `web`. Hermes supports `tui`, `service`, and `headless`. Project launches default to `web` for DSH, `service` for Hermes, and `tui` for the other tools. Passive headless birth requires `headless`. The low-level Codex runtime start defaults to `headless` when both mode and backend are omitted.
+
+Legacy Codex `local_interactive` TUI tracking is deprecated and planned for retirement. New Codex `tui` births default to `codex_app_server_tui`, and explicit `local_interactive` launches for Codex require `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (emitting a retirement warning). Pre-existing persisted Codex `local_interactive` agents continue to allow read-only `state` inspection and `stop` without the environment variable while emitting a retirement warning, whereas `relaunch` (including stopped-session revival and gateway recovery) fails explicitly before mutating runtime state unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set.
 
 Launch and inspection report `tool`, `mode`, `backend`, and `native_surface`. A terminal launch from a script includes a tmux attach command. A Web launch reports the native browser origin and session ID. For a routed launch, browser origins and tmux targets refer to the execution owner. Service and headless supervision panes are available for diagnostics. Relaunch selects the saved mode and backend even if the profile has changed.
 
@@ -237,7 +239,7 @@ The optional relaunch chat-session selector controls provider-native startup beh
 
 For local interactive TUI sessions, the selector is translated into startup arguments before the provider process is respawned in tmux window `0`. The maintained mappings are Claude Code `--continue` or `--resume <session_id>`, Codex `resume --last` or `resume <session_id>`, and Kimi Code `--continue` or `--session <session_id>`. For native headless sessions, the selector is stored as the startup/default chat-session policy for the next managed headless prompt; relaunch itself does not send a provider turn.
 
-The relaunch uses the saved authoring inputs to resolve Claude or Codex permissions before provider startup. Claude and Codex TUI and headless startup use native configuration and CLI options. Exact Codex service continuation sends the resolved approval and sandbox settings to `thread/resume` and verifies the native response before reporting readiness. [Launch Policy](../build-phase/launch-policy.md), [Codex App-Server Service](codex-app-server-service.md).
+The relaunch uses the saved authoring inputs to resolve Claude or Codex permissions before provider startup. Claude and Codex TUI and headless startup use native configuration and CLI options. Exact Codex `codex_app_server` and `codex_app_server_tui` continuation sends the resolved approval and sandbox settings to `thread/resume` and verifies the native response before reporting readiness; in `codex_app_server_tui`, a fresh detached `ServiceOwner` binds the verified thread before launching a fresh tmux Codex TUI pane. Pre-existing legacy Codex `local_interactive` sessions refuse `relaunch` unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set. [Launch Policy](../build-phase/launch-policy.md), [Codex App-Server Service and Structured TUI](codex-app-server-service.md).
 
 When a local interactive relaunch resumes an existing provider chat, the runtime does not replay bootstrap-message role injection into that resumed chat. For Kimi, it verifies and repairs the managed native system prompt before respawning the provider, without submitting any role turn.
 
@@ -382,7 +384,7 @@ See [agent execution contexts](execution-contexts.md) for trusted profile config
 
 ## Service Mode Timing Contracts and Live Activity
 
-Persistent service backends (`kimi_acp`, `dsh_acp`, `hermes_service`, and `codex_app_server`) separate always-finite control-plane bounds from configurable turn execution budgets:
+Persistent owner-backed backends (`kimi_acp`, `dsh_acp`, `hermes_service`, `codex_app_server`, and `codex_app_server_tui`) separate always-finite control-plane bounds from configurable turn execution budgets:
 
 | Timing Contract | Scope | Default | Behavior on Expiration |
 | --- | --- | --- | --- |

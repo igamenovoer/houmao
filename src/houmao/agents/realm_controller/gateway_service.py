@@ -97,6 +97,7 @@ from houmao.agents.realm_controller.errors import LaunchPlanError
 from houmao.agents.realm_controller.errors import RetiredJoinedSessionError
 from houmao.agents.realm_controller.managed_control import (
     MANAGED_SERVICE_BACKENDS,
+    MANAGED_STRUCTURED_TUI_BACKENDS,
     MANAGED_WEB_BACKENDS,
     ManagedControlCapabilitiesV1,
     ManagedControlObservationV1,
@@ -116,6 +117,7 @@ from houmao.agents.realm_controller.owner_admission import (
     observe_owner_prompt,
     reserve_owner_prompt,
 )
+from houmao.agents.realm_controller.backends.codex_app_server_tui import CodexAppServerTuiSession
 from houmao.agents.realm_controller.backends.dispatch_control import HeadlessDispatchControl
 from houmao.agents.realm_controller.backends.dsh_web import DshWebSession
 from houmao.agents.realm_controller.backends.dsh_web_client import DshWebError
@@ -124,6 +126,7 @@ from houmao.agents.realm_controller.backends.headless_base import HeadlessIntera
 from houmao.agents.realm_controller.backends.headless_runner import interrupt_owned_headless_attempt
 from houmao.agents.realm_controller.backends.kimi_web import KimiWebSession
 from houmao.agents.realm_controller.gateway_plugin_host import GatewayPluginHost
+from houmao.agents.realm_controller.gateway_relaunch import ensure_legacy_codex_relaunch_allowed
 from houmao.agents.realm_controller.gateway_access_runtime import (
     GatewayRuntimeAccess,
     gateway_access_for_manifest,
@@ -350,7 +353,9 @@ from houmao.agents.realm_controller.boundary_models import (
 from houmao.agents.realm_controller.run_modes import (
     MANAGED_HEADLESS_BACKENDS,
     GatewayBackendCapabilities,
+    emit_codex_legacy_tui_tracking_warning,
     gateway_backend_capabilities,
+    is_legacy_codex_tui_backend,
 )
 from houmao.agents.realm_controller.gateway_storage import (
     GatewayMailNotifierRecord,
@@ -1136,7 +1141,14 @@ class _RestBackedGatewayAdapter:
         """Try one shared relaunch recovery for the runtime-owned tmux surface."""
 
         try:
-            result = self._resume_controller().relaunch()
+            controller = self._resume_controller()
+            launch_plan = getattr(controller, "launch_plan", None)
+            if launch_plan is not None:
+                ensure_legacy_codex_relaunch_allowed(
+                    launch_plan.tool,
+                    launch_plan.backend,
+                )
+            result = controller.relaunch()
         except (GatewayError, LaunchPlanError, RuntimeError, SessionManifestError):
             return False
         return result.status == "ok"
@@ -2471,6 +2483,278 @@ class _HermesTuiGatewayAdapter:
         )
 
 
+class _CodexAppServerTuiGatewayAdapter:
+    """Control a managed Codex app-server TUI via detached ServiceOwner RPC and live tmux handoff."""
+
+    def __init__(self, *, attach_contract: GatewayAttachContractV1) -> None:
+        """Capture the durable manifest locator used by every independent request."""
+
+        if attach_contract.manifest_path is None:
+            raise GatewayError("Codex app-server TUI attachment requires a runtime manifest")
+        self.m_attach_contract: GatewayAttachContractV1 = attach_contract
+        self.m_manifest_path: Path = Path(attach_contract.manifest_path).resolve()
+
+    @property
+    def attach_contract(self) -> GatewayAttachContractV1:
+        """Return the credential-free structured TUI attach contract."""
+
+        return self.m_attach_contract
+
+    def _resume_controller(self) -> RuntimeSessionController:
+        """Reconstruct a current owner client from the saved active manifest."""
+
+        try:
+            controller = resume_runtime_session(
+                session_manifest_path=self.m_manifest_path,
+                read_only=True,
+            )
+            manifest = controller.require_managed_control_owner()
+            if (
+                manifest.mode != "tui"
+                or manifest.backend != "codex_app_server_tui"
+                or not isinstance(controller.backend_session, CodexAppServerTuiSession)
+            ):
+                raise GatewayError("Codex app-server TUI owner authority changed")
+            return controller
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise GatewayError("Current Codex app-server TUI owner is unavailable") from exc
+
+    @staticmethod
+    def _backend(controller: RuntimeSessionController) -> CodexAppServerTuiSession:
+        """Resolve the attached structured Codex TUI backend."""
+
+        backend = controller.backend_session
+        if not isinstance(backend, CodexAppServerTuiSession):
+            raise GatewayError("Attached runtime does not provide Codex app-server TUI control")
+        return backend
+
+    def observe(self) -> ManagedControlObservationV1:
+        """Project native app-server readiness and activity alongside independent terminal attachment."""
+
+        try:
+            return self._resume_controller().observe_managed_tui()
+        except (RuntimeError, OSError, ValueError):
+            return ManagedControlObservationV1(
+                source="tui_native",
+                freshness="unknown",
+                owner_available=False,
+                connection_ready=False,
+                can_accept_prompt_now=False,
+                terminal_attachment="unverified",
+            )
+
+    def model_input_observations(self, digests: frozenset[str]) -> dict[str, str]:
+        """Read exact native tool-input evidence through the detached Codex app-server owner."""
+
+        try:
+            return self._backend(self._resume_controller()).model_input_observations(digests)
+        except (RuntimeError, OSError, ValueError):
+            return {}
+
+    def inspect_target(self) -> _GatewayTargetState:
+        """Report native app-server connectivity independently of tmux terminal attachment."""
+
+        observation = self.observe()
+        connected = _codex_native_tui_connected(observation)
+        return _GatewayTargetState(
+            instance_id=self.m_attach_contract.attach_identity,
+            connectivity="connected" if connected else "unavailable",
+            terminal_surface_eligibility="unknown",
+            prompt_admission_open=connected,
+            native_tui=observation,
+        )
+
+    def read_request(self, request_id: str) -> GatewayServiceRequestSnapshotV1 | None:
+        """Read durable request evidence bound to this request and current owner generation."""
+
+        controller = self._resume_controller()
+        with controller.execution_scope():
+            snapshot = self._backend(controller).read_request(request_id)
+        if snapshot is None:
+            return None
+        if (
+            snapshot.request_id != request_id
+            or snapshot.generation_id != controller.registry_generation_id
+        ):
+            raise GatewayError("Native Codex TUI request evidence no longer matches its owner")
+        return GatewayServiceRequestSnapshotV1(
+            request_id=snapshot.request_id,
+            generation_id=snapshot.generation_id,
+            service_incarnation=snapshot.service_incarnation,
+            native_session_id=snapshot.native_session_id,
+            native_turn_id=snapshot.native_turn_id,
+            state=snapshot.state,
+            accepted_at_utc=snapshot.accepted_at_utc,
+            handoff_at_utc=snapshot.handoff_at_utc,
+            completed_at_utc=snapshot.completed_at_utc,
+            events=snapshot.events,
+            activity=snapshot.activity,
+        )
+
+    def reconcile_owner_attempt(self, attempt: OwnerPromptAttempt) -> bool:
+        """Settle only the attempt's own ServiceOwner request record."""
+
+        try:
+            controller = self._resume_controller()
+            with controller.execution_scope():
+                return self._backend(controller).reconcile_owner_attempt(attempt)
+        except (RuntimeError, OSError, ValueError):
+            return False
+
+    def submit_prompt(
+        self,
+        *,
+        prompt: str,
+        turn_id: str | None = None,
+        session_selection: HeadlessTurnSessionSelection | None = None,
+        execution_model: ModelConfig | None = None,
+    ) -> None:
+        """Refuse dispatch without the common owner reservation and execution fence."""
+
+        del prompt, turn_id, session_selection, execution_model
+        raise GatewayError("Codex app-server TUI input requires an exact owner prompt reservation")
+
+    def submit_claimed_prompt(
+        self,
+        *,
+        claim: OwnerPromptClaim,
+        prompt: str,
+        execution_model: ModelConfig | None,
+        allowed: Callable[[], bool],
+        expected_session_id: str | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
+    ) -> GatewayServiceRequestSnapshotV1 | None:
+        """Dispatch one reserved prompt over detached ServiceOwner RPC and read durable evidence."""
+
+        control = HeadlessDispatchControl.from_callbacks(
+            allowed=lambda: allowed() and claim.active(),
+            confirmed=claim.handoff,
+            deadline=time.monotonic() + 300,
+            manifest_path=claim.manifest_path,
+            generation_id=claim.generation_id,
+        )
+        try:
+            self._invoke(
+                prompt=prompt,
+                request_id=claim.request_id,
+                control=control,
+                execution_model=execution_model,
+                expected_session_id=expected_session_id,
+                turn_timeout_seconds=turn_timeout_seconds,
+                inactivity_timeout_seconds=inactivity_timeout_seconds,
+            )
+        except OwnerAdmissionError:
+            raise
+        except (RuntimeError, OSError, ValueError) as exc:
+            snapshot = self.read_request(claim.request_id)
+            if snapshot is not None and snapshot.state in {"completed", "failed", "interrupted"}:
+                return snapshot
+            raise GatewayError("Codex app-server TUI request outcome is unavailable") from exc
+        return self.read_request(claim.request_id)
+
+    def _invoke(
+        self,
+        *,
+        prompt: str,
+        request_id: str,
+        control: HeadlessDispatchControl,
+        execution_model: ModelConfig | None = None,
+        expected_session_id: str | None = None,
+        turn_timeout_seconds: float | None = None,
+        inactivity_timeout_seconds: float | None = None,
+    ) -> None:
+        """Use the detached app-server RPC transport while leaving settlement to the owner."""
+
+        controller = self._resume_controller()
+        backend = self._backend(controller)
+        backend.configure_request_dispatch(control)
+        try:
+            with controller.execution_scope():
+                backend.send_prompt(
+                    prompt,
+                    session_selection=HeadlessTurnSessionSelection(
+                        mode="exact", session_id=expected_session_id
+                    )
+                    if expected_session_id is not None
+                    else None,
+                    execution_model=execution_model,
+                    turn_artifact_dir_name=request_id,
+                    turn_timeout_seconds=turn_timeout_seconds,
+                    inactivity_timeout_seconds=inactivity_timeout_seconds,
+                )
+        finally:
+            backend.configure_request_dispatch(None)
+
+    def capture_plugin_execution_identity(self) -> tuple[str, ...]:
+        """Capture managed generation, detached owner incarnation, and exact Codex thread."""
+
+        controller = self._resume_controller()
+        observation = controller.observe_managed_tui()
+        generation = controller.registry_generation_id
+        incarnation = observation.service_incarnation
+        session = observation.native_session_id
+        if not (
+            _codex_native_tui_connected(observation) and generation and incarnation and session
+        ):
+            raise GatewayError("Codex app-server TUI execution is unavailable")
+        return generation, incarnation, session
+
+    def submit_plugin_event(
+        self,
+        *,
+        prompt: str,
+        turn_id: str,
+        session_selection: HeadlessTurnSessionSelection | None,
+        control: HeadlessDispatchControl,
+    ) -> None:
+        """Dispatch one protected plugin event through the detached Codex app-server owner."""
+
+        if session_selection is not None:
+            raise GatewayError(
+                "Plugin dispatch must use the currently bound Codex app-server TUI thread"
+            )
+        self._invoke(prompt=prompt, request_id=turn_id, control=control)
+
+    def cancel_plugin_event(self, control: HeadlessDispatchControl) -> None:
+        """Revoke uncommitted plugin input without cancelling a native accepted turn."""
+
+        control.cancel()
+
+    def interrupt(self, *, operation_id: str | None = None) -> None:
+        """Cancel the exact managed Codex TUI request observed before this control call."""
+
+        controller = self._resume_controller()
+        observation = controller.observe_managed_tui()
+        target = operation_id or observation.active_request_id
+        if not _codex_native_tui_connected(observation) or target is None:
+            raise GatewayError(
+                "No verified active Codex app-server TUI request is available to interrupt"
+            )
+        with controller.execution_scope():
+            result = self._backend(controller).interrupt(operation_id=target)
+        if result.status != "ok":
+            raise GatewayError(result.detail)
+
+    def send_control_input(self, *, sequence: str, escape_special_keys: bool = False) -> str:
+        """Refuse automated terminal key delivery for structured native TUI targets."""
+
+        del sequence, escape_special_keys
+        raise GatewayError("Raw control input is unsupported for structured native TUI backends.")
+
+    def describe_control_input_support(self) -> _GatewayControlInputSupport:
+        """Report that Codex app-server TUI uses structured RPC instead of raw terminal keys."""
+
+        return _GatewayControlInputSupport(
+            supported=False,
+            detail="Raw control input is unsupported for structured native TUI backends.",
+        )
+
+
+_SERVICE_RPC_ADAPTERS = (_ManagedServiceGatewayAdapter, _CodexAppServerTuiGatewayAdapter)
+_STRUCTURED_TUI_ADAPTERS = (_HermesTuiGatewayAdapter, _CodexAppServerTuiGatewayAdapter)
+
+
 def _service_connected(observation: ManagedControlObservationV1) -> bool:
     """Require separately verified owner, connection, and native service identity."""
 
@@ -2484,8 +2768,24 @@ def _service_connected(observation: ManagedControlObservationV1) -> bool:
     )
 
 
+def _codex_native_tui_connected(observation: ManagedControlObservationV1) -> bool:
+    """Require separately verified owner, connection, and pinned thread for Codex structured TUI."""
+
+    return (
+        observation.source == "tui_native"
+        and observation.freshness == "current"
+        and observation.owner_available is True
+        and observation.connection_ready is True
+        and observation.service_incarnation is not None
+        and observation.native_session_id is not None
+    )
+
+
 def _service_queue_result(
-    request_id: str, snapshot: GatewayServiceRequestSnapshotV1 | None
+    request_id: str,
+    snapshot: GatewayServiceRequestSnapshotV1 | None,
+    *,
+    source: Literal["service_native", "tui_native"] = "service_native",
 ) -> tuple[_GatewayRequestTerminalState, str | None, GatewayJsonObject | None]:
     """Derive gateway terminal state from the correlated native request record."""
 
@@ -2498,7 +2798,7 @@ def _service_queue_result(
         return "uncertain", "Native service outcome could not be verified", None
     result: GatewayJsonObject = {
         "operation_id": request_id,
-        "source": "service_native",
+        "source": source,
         "outcome": outcome,
         "generation_id": snapshot.generation_id,
         "service_incarnation": snapshot.service_incarnation,
@@ -2539,6 +2839,8 @@ def _build_gateway_execution_adapter(
     if capabilities.mode == "service":
         return _ManagedServiceGatewayAdapter(attach_contract=attach_contract)
     if capabilities.structured_tui:
+        if attach_contract.backend == "codex_app_server_tui":
+            return _CodexAppServerTuiGatewayAdapter(attach_contract=attach_contract)
         return _HermesTuiGatewayAdapter(attach_contract=attach_contract)
     metadata = attach_contract.backend_metadata
     if (
@@ -2610,7 +2912,11 @@ class GatewayServiceRuntime:
             and tui_tracking_timings.has_values()
         ):
             if self.m_backend_capabilities.structured_tui:
-                raise GatewayError("TUI tracking timings are unsupported for Hermes TUI")
+                if self.m_attach_contract.backend == "hermes_tui":
+                    raise GatewayError("TUI tracking timings are unsupported for Hermes TUI")
+                raise GatewayError(
+                    "TUI tracking timings are unsupported for structured native TUI backends"
+                )
             raise GatewayError("TUI tracking timings are unsupported for Web native surfaces")
         manifest_value = self.m_attach_contract.manifest_path
         self.m_manifest_path: Path | None = (
@@ -2931,7 +3237,7 @@ class GatewayServiceRuntime:
     def _reconcile_tui_prompt(self, attempt: OwnerPromptAttempt) -> bool:
         """Recognize an attributable usage result or a later settled terminal cycle."""
 
-        if isinstance(self.m_adapter, _HermesTuiGatewayAdapter):
+        if isinstance(self.m_adapter, _STRUCTURED_TUI_ADAPTERS):
             return self.m_adapter.reconcile_owner_attempt(attempt)
         usage_service = getattr(self, "m_usage_service", None)
         if usage_service is not None:
@@ -3644,6 +3950,7 @@ class GatewayServiceRuntime:
             (
                 _NativeWebGatewayAdapter,
                 _ManagedServiceGatewayAdapter,
+                _CodexAppServerTuiGatewayAdapter,
                 _LocalHeadlessGatewayAdapter,
                 _RestBackedGatewayAdapter,
             ),
@@ -4040,6 +4347,7 @@ class GatewayServiceRuntime:
             *MANAGED_HEADLESS_BACKENDS,
             *MANAGED_WEB_BACKENDS,
             *MANAGED_SERVICE_BACKENDS,
+            *MANAGED_STRUCTURED_TUI_BACKENDS,
         }:
             return None
         if self.m_usage_service is None:
@@ -4067,7 +4375,7 @@ class GatewayServiceRuntime:
             except OwnerAdmissionError:
                 return "unknown"
             if manifest is not None:
-                if manifest.backend == "hermes_tui":
+                if manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
                     return "native_tui"
                 return ag_ui_target_transport_family_for_mode(manifest.mode)
             return ag_ui_target_transport_family_for_backend(str(self.m_attach_contract.backend))
@@ -4081,7 +4389,7 @@ class GatewayServiceRuntime:
         """Observe the exact service request while the original gateway caller may be gone."""
 
         adapter = self.m_adapter
-        if not isinstance(adapter, _ManagedServiceGatewayAdapter):
+        if not isinstance(adapter, _SERVICE_RPC_ADAPTERS):
             return None
         try:
             self._require_owner_control("events")
@@ -4112,7 +4420,7 @@ class GatewayServiceRuntime:
             ).fetchone()
         if row is None:
             return None
-        if row[1] == "submit_prompt" and isinstance(self.m_adapter, _ManagedServiceGatewayAdapter):
+        if row[1] == "submit_prompt" and isinstance(self.m_adapter, _SERVICE_RPC_ADAPTERS):
             snapshot = self.ag_ui_service_request(request_id)
             if snapshot is not None:
                 if snapshot.state in {"reserved", "submitting", "handed_off"}:
@@ -4124,7 +4432,12 @@ class GatewayServiceRuntime:
                         started_at_utc=snapshot.handoff_at_utc,
                         service_request=snapshot,
                     )
-                state, error, receipt = _service_queue_result(request_id, snapshot)
+                source: Literal["service_native", "tui_native"] = (
+                    "tui_native"
+                    if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter)
+                    else "service_native"
+                )
+                state, error, receipt = _service_queue_result(request_id, snapshot, source=source)
                 return AgUiObservedRequestState(
                     request_id=request_id,
                     request_kind="submit_prompt",
@@ -4605,7 +4918,12 @@ class GatewayServiceRuntime:
                 manifest.mode == "headless"
                 and isinstance(self.m_adapter, _LocalHeadlessGatewayAdapter)
                 or isinstance(
-                    self.m_adapter, (_ManagedServiceGatewayAdapter, _HermesTuiGatewayAdapter)
+                    self.m_adapter,
+                    (
+                        _ManagedServiceGatewayAdapter,
+                        _HermesTuiGatewayAdapter,
+                        _CodexAppServerTuiGatewayAdapter,
+                    ),
                 )
             )
         ):
@@ -4857,7 +5175,12 @@ class GatewayServiceRuntime:
         backend = self.m_attach_contract.backend
         native = backend in MANAGED_WEB_BACKENDS or isinstance(
             self.m_adapter,
-            (_LocalHeadlessGatewayAdapter, _ManagedServiceGatewayAdapter, _HermesTuiGatewayAdapter),
+            (
+                _LocalHeadlessGatewayAdapter,
+                _ManagedServiceGatewayAdapter,
+                _HermesTuiGatewayAdapter,
+                _CodexAppServerTuiGatewayAdapter,
+            ),
         )
         if payload.dispatch == "queued" and native:
             raise HTTPException(422, detail="This backend supports immediate native interruption.")
@@ -4900,7 +5223,7 @@ class GatewayServiceRuntime:
         except OwnerAdmissionError as exc:
             raise self._owner_http_error(exc) from None
         service = isinstance(self.m_adapter, _ManagedServiceGatewayAdapter)
-        native_tui = isinstance(self.m_adapter, _HermesTuiGatewayAdapter)
+        native_tui = isinstance(self.m_adapter, _STRUCTURED_TUI_ADAPTERS)
         if (service or native_tui or manifest.backend == "hermes_headless") and attempt is None:
             raise HTTPException(status_code=409, detail="No managed native request is active")
         request_id = generate_gateway_request_id()
@@ -4931,7 +5254,12 @@ class GatewayServiceRuntime:
             try:
                 with self._owner_effect(manifest):
                     if isinstance(
-                        self.m_adapter, (_ManagedServiceGatewayAdapter, _HermesTuiGatewayAdapter)
+                        self.m_adapter,
+                        (
+                            _ManagedServiceGatewayAdapter,
+                            _HermesTuiGatewayAdapter,
+                            _CodexAppServerTuiGatewayAdapter,
+                        ),
                     ):
                         self.m_adapter.interrupt(operation_id=attempt.request_id)
                     elif manifest.backend == "hermes_headless":
@@ -5672,8 +6000,8 @@ class GatewayServiceRuntime:
 
         adapter = self.m_adapter
         if (
-            not isinstance(adapter, _ManagedServiceGatewayAdapter)
-            or self.m_attach_contract.backend != "codex_app_server"
+            not isinstance(adapter, _SERVICE_RPC_ADAPTERS)
+            or self.m_attach_contract.backend not in {"codex_app_server", "codex_app_server_tui"}
             or self.m_stop_event.is_set()
         ):
             return {}
@@ -5834,6 +6162,8 @@ class GatewayServiceRuntime:
         known_refusal = False
         native: tuple[Literal["queued", "handed_off"], str] | None = None
         hermes_tui = isinstance(adapter, _HermesTuiGatewayAdapter)
+        codex_native_tui = isinstance(adapter, _CodexAppServerTuiGatewayAdapter)
+        service_rpc = isinstance(adapter, _SERVICE_RPC_ADAPTERS)
         kimi_web = isinstance(adapter, _NativeWebGatewayAdapter) and (
             self.m_attach_contract.backend == "kimi_web"
         )
@@ -5867,7 +6197,7 @@ class GatewayServiceRuntime:
                     "not_ready" if exc.code in {"not_ready", "uncertain"} else "body_unavailable",
                     self._owner_http_error(exc).status_code,
                 )
-            if claim is None and (kimi_web or hermes_tui):
+            if claim is None and (kimi_web or hermes_tui or codex_native_tui):
                 fail("dispatch_confirmation_unavailable")
             if mode in {"local_headless", "server_headless"}:
                 try:
@@ -5935,6 +6265,7 @@ class GatewayServiceRuntime:
                             _ServerManagedHeadlessGatewayAdapter,
                             _NativeWebGatewayAdapter,
                             _ManagedServiceGatewayAdapter,
+                            _CodexAppServerTuiGatewayAdapter,
                         ),
                     )
                     else None
@@ -5962,7 +6293,7 @@ class GatewayServiceRuntime:
                         )
                         control.confirm_durable_handoff()
                         return
-                    if claim is not None and claim.mode == "tui":
+                    if claim is not None and claim.mode == "tui" and not codex_native_tui:
                         self._register_usage_prompt(turn_id=claim.request_id)
                     outcome = adapter.submit_plugin_event(
                         prompt=prompt,
@@ -5973,7 +6304,7 @@ class GatewayServiceRuntime:
                     if claim is None and not confirmed.is_set():
                         control.confirm_handoff()
                 except OwnerAdmissionError as exc:
-                    known_refusal = hermes_tui and exc.code == "not_ready"
+                    known_refusal = (hermes_tui or codex_native_tui) and exc.code == "not_ready"
                     failed.set()
                 except DshWebError as exc:
                     known_refusal = (
@@ -6004,9 +6335,12 @@ class GatewayServiceRuntime:
                                     else ("failed" if known_refusal else "uncertain"),
                                     evidence="web_native",
                                 )
-                            elif claim.mode == "service":
+                            elif claim.mode == "service" or codex_native_tui:
                                 if not confirmed.is_set():
-                                    claim.finish("uncertain", evidence="native_handoff_unavailable")
+                                    claim.finish(
+                                        "failed" if known_refusal else "uncertain",
+                                        evidence="native_handoff_unavailable",
+                                    )
                             elif failed.is_set() or not confirmed.is_set():
                                 claim.finish(
                                     "failed" if known_refusal else "uncertain",
@@ -6066,14 +6400,14 @@ class GatewayServiceRuntime:
                 if hermes_tui and confirmed.is_set() and native is not None:
                     successful = True
                     return native
-                if not allowed(require_claim=mode != "service"):
+                if not allowed(require_claim=not service_rpc):
                     fail("body_lost_or_dispatch_expired", outcome="unknown")
                 if failed.is_set() and not (kimi_web and confirmed.is_set()):
                     fail("dispatch_failed", outcome="unknown")
                 if confirmed.is_set():
                     if (
                         not control.m_handoff_alive()
-                        or not allowed(require_claim=mode != "service")
+                        or not allowed(require_claim=not service_rpc)
                         or (failed.is_set() and not kimi_web)
                     ):
                         fail("body_lost", outcome="unknown")
@@ -6229,6 +6563,10 @@ class GatewayServiceRuntime:
                 headless_session_selection = self._service_session_selection_locked(
                     status, admission_policy, request_payload.chat_session
                 )
+            elif isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter):
+                headless_session_selection = self._codex_native_tui_session_selection_locked(
+                    status, admission_policy, request_payload.chat_session
+                )
             turn_id = self._next_direct_headless_turn_id_locked()
             claim: OwnerPromptClaim | None = None
             if dispatch_mode != "web":
@@ -6266,8 +6604,13 @@ class GatewayServiceRuntime:
                     if claim is not None:
                         claim.finish("failed", evidence="authorization_retired_before_dispatch")
                     raise
-            if dispatch_mode in {"local_headless", "service"}:
-                if dispatch_mode == "service" and claim is None:
+            if dispatch_mode in {"local_headless", "service"} or isinstance(
+                self.m_adapter, _CodexAppServerTuiGatewayAdapter
+            ):
+                if (
+                    dispatch_mode == "service"
+                    or isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter)
+                ) and claim is None:
                     raise HTTPException(
                         status_code=503, detail="Service owner authority is unavailable"
                     )
@@ -6488,8 +6831,11 @@ class GatewayServiceRuntime:
             if receipt.native_admission_id is None:
                 raise GatewayError("Hermes native admission is unconfirmed")
             return None
-        if isinstance(self.m_adapter, _ManagedServiceGatewayAdapter):
-            if claim is None or claim.mode != "service":
+        if isinstance(self.m_adapter, _SERVICE_RPC_ADAPTERS):
+            expected_claim_mode = (
+                "tui" if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter) else "service"
+            )
+            if claim is None or claim.mode != expected_claim_mode:
                 raise GatewayError("Service prompt reservation is unavailable")
             snapshot = self.m_adapter.submit_claimed_prompt(
                 claim=claim,
@@ -6783,6 +7129,16 @@ class GatewayServiceRuntime:
                     "supported_state_route": "/v1/control/web/state",
                 },
             )
+        if self.m_attach_contract.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
+            raise HTTPException(
+                status_code=501,
+                detail={
+                    "error_code": "unsupported_capability",
+                    "surface_kind": "terminal",
+                    "detail": "Raw control input is unsupported for structured native TUI backends.",
+                    "supported_state_route": "/v1/status",
+                },
+            )
         try:
             manifest = self._require_owner_control(
                 "send_keys", expected_generation=expected_generation
@@ -7056,7 +7412,7 @@ class GatewayServiceRuntime:
         backend = self.m_attach_contract.backend
         if backend in MANAGED_WEB_BACKENDS and isinstance(self.m_adapter, _NativeWebGatewayAdapter):
             return "web"
-        if backend == "hermes_tui":
+        if backend in MANAGED_STRUCTURED_TUI_BACKENDS:
             return "native_tui"
         if isinstance(self.m_adapter, _ManagedServiceGatewayAdapter):
             return "service"
@@ -7115,6 +7471,11 @@ class GatewayServiceRuntime:
             self._service_session_selection_locked(status, admission_policy, request_chat_session)
             return
         if dispatch_mode == "native_tui":
+            if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter):
+                self._codex_native_tui_session_selection_locked(
+                    status, admission_policy, request_chat_session
+                )
+                return
             if admission_policy != "ready_only" or request_chat_session is not None:
                 self._raise_prompt_control_http_error(
                     status_code=422,
@@ -7242,6 +7603,47 @@ class GatewayServiceRuntime:
             )
         return HeadlessTurnSessionSelection(mode="exact", session_id=session_id)
 
+    def _codex_native_tui_session_selection_locked(
+        self,
+        status: GatewayStatusV1,
+        admission_policy: GatewayPromptAdmissionPolicy,
+        requested: GatewayChatSessionSelectorV1 | None,
+    ) -> HeadlessTurnSessionSelection:
+        """Pin structured Codex TUI input to its already bound native thread."""
+
+        if admission_policy != "ready_only":
+            self._raise_prompt_control_http_error(
+                status_code=422,
+                admission_policy=admission_policy,
+                error_code="invalid_admission_policy",
+                detail="Structured native TUI prompt control requires ready_only admission.",
+            )
+        session_id = (
+            status.observation.native_session_id if status.observation is not None else None
+        )
+        if session_id is None:
+            self._raise_prompt_control_http_error(
+                status_code=503,
+                admission_policy=admission_policy,
+                error_code="unavailable",
+                detail="The structured native TUI has no verified native thread.",
+            )
+        if (
+            requested is not None
+            and requested.mode != "current"
+            and not (requested.mode == "exact" and requested.id == session_id)
+        ):
+            self._raise_prompt_control_http_error(
+                status_code=422,
+                admission_policy=admission_policy,
+                error_code="invalid_chat_session",
+                detail=(
+                    "Structured native TUI prompts require the current or exact bound session. "
+                    "Use owner relaunch to change it."
+                ),
+            )
+        return HeadlessTurnSessionSelection(mode="exact", session_id=session_id)
+
     def _execution_override_rejection_detail(
         self,
         *,
@@ -7256,7 +7658,7 @@ class GatewayServiceRuntime:
             return "Hermes uses its launch-selected model for every turn."
         if self.m_attach_contract.backend == "kimi_acp":
             return "Kimi ACP uses the model bound to its current service conversation."
-        if self.m_attach_contract.backend == "codex_app_server":
+        if self.m_attach_contract.backend in {"codex_app_server", "codex_app_server_tui"}:
             return "The Codex app-server uses the model bound to its current thread."
         if dispatch_mode in {"local_headless", "server_headless", "service"}:
             return None
@@ -7275,7 +7677,9 @@ class GatewayServiceRuntime:
 
         if turn_timeout_seconds is None and inactivity_timeout_seconds is None:
             return None
-        if dispatch_mode == "service":
+        if dispatch_mode == "service" or isinstance(
+            self.m_adapter, _CodexAppServerTuiGatewayAdapter
+        ):
             return None
         if dispatch_mode == "web":
             if (
@@ -7304,11 +7708,16 @@ class GatewayServiceRuntime:
 
         self._require_no_native_refresh_locked()
         if status.observation is not None and status.observation.approval_pending is True:
+            detail = (
+                "Gateway prompt rejected because Hermes is awaiting native approval."
+                if isinstance(self.m_adapter, _HermesTuiGatewayAdapter)
+                else "Gateway prompt rejected because the structured native TUI is awaiting native approval."
+            )
             self._raise_prompt_control_http_error(
                 status_code=409,
                 admission_policy=admission_policy,
                 error_code="not_ready",
-                detail="Gateway prompt rejected because Hermes is awaiting native approval.",
+                detail=detail,
             )
         if status.active_execution != "idle" or (status.queue_depth > 0 and not queued_handoff):
             reasons: list[str] = []
@@ -7333,11 +7742,16 @@ class GatewayServiceRuntime:
         if dispatch_mode == "native_tui":
             observation = status.observation
             if observation is None or observation.can_accept_prompt_now is not True:
+                detail = (
+                    "The Hermes conversation is busy or unavailable."
+                    if isinstance(self.m_adapter, _HermesTuiGatewayAdapter)
+                    else "The structured native TUI conversation is busy or unavailable."
+                )
                 self._raise_prompt_control_http_error(
                     status_code=409,
                     admission_policy=admission_policy,
                     error_code="not_ready",
-                    detail="The Hermes conversation is busy or unavailable.",
+                    detail=detail,
                 )
             return
         if dispatch_mode == "web":
@@ -7486,7 +7900,7 @@ class GatewayServiceRuntime:
         backend = self.m_attach_contract.backend
         if backend in MANAGED_WEB_BACKENDS:
             return "web"
-        if backend == "hermes_tui":
+        if backend in MANAGED_STRUCTURED_TUI_BACKENDS:
             return "native_tui"
         if isinstance(self.m_adapter, _ManagedServiceGatewayAdapter):
             return "service"
@@ -7531,7 +7945,11 @@ class GatewayServiceRuntime:
             return None
         if dispatch_mode == "native_tui":
             if status.observation is None or status.observation.can_accept_prompt_now is not True:
-                return "mail notifier poll deferred because Hermes native admission is closed"
+                return (
+                    "mail notifier poll deferred because Hermes native admission is closed"
+                    if isinstance(self.m_adapter, _HermesTuiGatewayAdapter)
+                    else "mail notifier poll deferred because structured native TUI admission is closed"
+                )
             return None
         if dispatch_mode == "tui":
             try:
@@ -7696,7 +8114,38 @@ class GatewayServiceRuntime:
             if claim is not None:
                 claim.finish("failed", evidence="authorization_retired_before_dispatch")
             self._log(f"direct gateway prompt refused turn_id={turn_id} code={exc.code}")
-        except (GatewayError, CaoApiError, ValidationError) as exc:
+        except OwnerAdmissionError as exc:
+            known_refusal = exc.code == "not_ready"
+            if claim is not None:
+                claim.finish(
+                    "failed" if known_refusal else "uncertain",
+                    evidence=(
+                        "request_refused_before_dispatch"
+                        if known_refusal
+                        else "native_result_unavailable"
+                    ),
+                )
+            append_gateway_event(
+                self.m_paths,
+                {
+                    "kind": (
+                        "control_prompt_refused"
+                        if known_refusal
+                        else "control_prompt_uncertain"
+                        if claim is not None
+                        else "control_prompt_failed"
+                    ),
+                    "turn_id": turn_id,
+                    "error_code": exc.code,
+                    "error_detail": str(exc),
+                    "finished_at_utc": now_utc_iso(),
+                },
+            )
+            self._log(
+                f"direct gateway prompt {'refused' if known_refusal else 'failed'} "
+                f"turn_id={turn_id} code={exc.code} detail={exc}"
+            )
+        except (GatewayError, BackendExecutionError, CaoApiError, ValidationError) as exc:
             if claim is not None:
                 claim.finish("uncertain", evidence="native_result_unavailable")
             append_gateway_event(
@@ -9448,6 +9897,10 @@ class GatewayServiceRuntime:
             state = self.m_adapter.observe()
             if not _service_connected(state) or state.can_accept_prompt_now is not True:
                 return None
+        if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter):
+            state = self.m_adapter.observe()
+            if not _codex_native_tui_connected(state) or state.can_accept_prompt_now is not True:
+                return None
         if isinstance(self.m_adapter, _HermesTuiGatewayAdapter):
             state = self.m_adapter.observe()
             if state.can_accept_prompt_now is not True:
@@ -10143,11 +10596,24 @@ class GatewayServiceRuntime:
                 reserved = getattr(self, "m_reserved_queue_prompts", {})
                 claim = reserved.get(record.request_id)
                 if record.request_kind != "interrupt" and claim is None:
-                    if status.mode == "tui" and self.m_attach_contract.backend != "hermes_tui":
+                    if (
+                        status.mode == "tui"
+                        and self.m_attach_contract.backend not in MANAGED_STRUCTURED_TUI_BACKENDS
+                    ):
                         try:
                             self._require_tui_prompt_ready_locked(admission_policy="ready_only")
                             self._require_tui_no_pending_locked(admission_policy="ready_only")
                             self._require_hook_admission_locked(admission_policy="ready_only")
+                        except HTTPException:
+                            return None
+                    elif isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter):
+                        try:
+                            self._require_prompt_ready_locked(
+                                status=status,
+                                dispatch_mode="native_tui",
+                                admission_policy="ready_only",
+                                queued_handoff=True,
+                            )
                         except HTTPException:
                             return None
                     selected_turn_id = record.request_id
@@ -10568,6 +11034,16 @@ class GatewayServiceRuntime:
                         session_selection = self._service_session_selection_locked(
                             status, "ready_only", payload.chat_session
                         )
+                    elif isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter):
+                        if status.observation is None or not _codex_native_tui_connected(
+                            status.observation
+                        ):
+                            raise GatewayError(
+                                "The structured Codex TUI native connection is unavailable"
+                            )
+                        session_selection = self._codex_native_tui_session_selection_locked(
+                            status, "ready_only", payload.chat_session
+                        )
                     elif payload.chat_session is not None or (
                         wrapped and dispatch_mode in {"local_headless", "server_headless"}
                     ):
@@ -10635,8 +11111,13 @@ class GatewayServiceRuntime:
                         return
                     self.fence_access(request_record.authority, operation_id=request_id)
                     dispatch_started = True
-                    if isinstance(self.m_adapter, _ManagedServiceGatewayAdapter):
-                        if claim is None or claim.mode != "service":
+                    if isinstance(self.m_adapter, _SERVICE_RPC_ADAPTERS):
+                        expected_claim_mode = (
+                            "tui"
+                            if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter)
+                            else "service"
+                        )
+                        if claim is None or claim.mode != expected_claim_mode:
                             raise GatewayError("Service prompt reservation is unavailable")
                         snapshot = self.m_adapter.submit_claimed_prompt(
                             claim=claim,
@@ -10698,7 +11179,7 @@ class GatewayServiceRuntime:
                 not dispatch_started
                 or isinstance(exc, GatewayAccessError)
                 or (
-                    isinstance(self.m_adapter, _HermesTuiGatewayAdapter)
+                    isinstance(self.m_adapter, _STRUCTURED_TUI_ADAPTERS)
                     and isinstance(exc, OwnerAdmissionError)
                     and exc.code == "not_ready"
                 )
@@ -10707,7 +11188,10 @@ class GatewayServiceRuntime:
                 request_record.owner_claim.finish(
                     "failed", evidence="request_refused_before_dispatch"
                 )
-            elif claim is not None and claim.mode == "service":
+            elif claim is not None and (
+                claim.mode == "service"
+                or isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter)
+            ):
                 claim.finish("uncertain", evidence="service_result_unavailable")
             self._finish_request(
                 request_id=request_id,
@@ -10817,7 +11301,12 @@ class GatewayServiceRuntime:
     ) -> None:
         """Finish gateway bookkeeping using only the selected native result."""
 
-        state, error, result = _service_queue_result(request_id, snapshot)
+        source: Literal["service_native", "tui_native"] = (
+            "tui_native"
+            if isinstance(self.m_adapter, _CodexAppServerTuiGatewayAdapter)
+            else "service_native"
+        )
+        state, error, result = _service_queue_result(request_id, snapshot, source=source)
         self._finish_request(
             request_id=request_id,
             state=state,
@@ -11033,7 +11522,8 @@ class GatewayServiceRuntime:
         ):
             active_execution = "running"
         if target_state.native_tui is not None and (
-            target_state.native_tui.active_turn_id is not None
+            target_state.native_tui.active_request_id is not None
+            or target_state.native_tui.active_turn_id is not None
             or target_state.native_tui.approval_pending is True
         ):
             active_execution = "running"
@@ -11136,12 +11626,15 @@ class GatewayServiceRuntime:
         if manifest is None or capabilities is None:
             return None
         connected = target.connectivity == "connected"
-        if manifest.backend == "hermes_tui" and target.native_tui is not None:
-            return target.native_tui.model_copy(
+        if manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS and target.native_tui is not None:
+            native = target.native_tui
+            return native.model_copy(
                 update={
                     "can_accept_prompt_now": connected
                     and ready
-                    and target.native_tui.can_accept_prompt_now is True,
+                    and native.can_accept_prompt_now is True,
+                    "active_request_id": native.active_request_id
+                    or (attempt.request_id if attempt is not None else None),
                 }
             )
         if manifest.mode == "service" and target.service is not None:
@@ -11311,6 +11804,11 @@ class GatewayServiceRuntime:
         if target is None:
             return
         identity, binding = target
+        if is_legacy_codex_tui_backend(identity.tool, self.m_attach_contract.backend):
+            warning = emit_codex_legacy_tui_tracking_warning(
+                context=f"gateway TUI tracking for {self.m_attach_contract.attach_identity}"
+            )
+            self._log(warning)
         tracking = SingleSessionTrackingRuntime(
             identity=identity,
             tmux_socket_path=binding.socket_path if binding is not None else None,
@@ -11338,13 +11836,16 @@ class GatewayServiceRuntime:
     def _require_tui_tracking_locked(self) -> SingleSessionTrackingRuntime:
         """Require gateway-owned TUI tracking for the attached session."""
 
-        if self.m_attach_contract.backend == "hermes_tui":
+        if self.m_attach_contract.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
             raise HTTPException(
                 status_code=501,
                 detail={
                     "error_code": "unsupported_capability",
                     "surface_kind": "terminal",
-                    "detail": "Terminal parser state, history, and tracking are unsupported for Hermes TUI.",
+                    "detail": (
+                        "Terminal parser state, history, and tracking are unsupported for "
+                        "structured native TUI backends."
+                    ),
                     "supported_state_route": "/v1/status",
                 },
             )

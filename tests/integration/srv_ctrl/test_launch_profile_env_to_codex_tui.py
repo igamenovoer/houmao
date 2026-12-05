@@ -65,7 +65,7 @@ def _write_fake_codex(fake_bin: Path, *, capture_path: Path, ready_path: Path) -
                 "#!/usr/bin/env bash",
                 "set -eu",
                 'if [[ "${1:-}" == "--version" ]]; then',
-                '  printf "codex-cli 0.140.0\\n"',
+                '  printf "codex-cli 0.173.0\\n"',
                 "  exit 0",
                 "fi",
                 (
@@ -119,6 +119,7 @@ def test_easy_profile_env_reaches_codex_tui_tmux_session(
     monkeypatch.chdir(repo_root)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
     monkeypatch.setenv("CODEX_FAKE_SLEEP_SECONDS", "3")
+    monkeypatch.setenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", "1")
 
     tmux_available = _run_tmux(["-V"], check=False)
     if tmux_available.returncode != 0:
@@ -197,7 +198,7 @@ def test_easy_profile_env_reaches_codex_tui_tmux_session(
             ],
         )
         assert launch_result.exit_code == 0, launch_result.output
-        launch_payload = _load_first_json_object(launch_result.output)
+        launch_payload = _load_first_json_object(launch_result.stdout)
         assert launch_payload["tmux_session_name"] == session_name
 
         codex_env = _wait_for_file(capture_path)

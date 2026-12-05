@@ -13,7 +13,10 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayServiceRequestSnapshotV1,
     GatewayWebControlStateV1,
 )
-from houmao.agents.realm_controller.managed_control import MANAGED_SERVICE_BACKENDS
+from houmao.agents.realm_controller.managed_control import (
+    MANAGED_SERVICE_BACKENDS,
+    MANAGED_STRUCTURED_TUI_BACKENDS,
+)
 from houmao.agents.realm_controller.run_modes import RunMode
 from houmao.gateway.authorization_models import AuthorizationDecision
 
@@ -122,7 +125,7 @@ def ag_ui_target_transport_family_for_backend(backend: str) -> AgUiTargetTranspo
         "hermes_headless",
     }:
         return "headless"
-    if backend == "hermes_tui":
+    if backend in MANAGED_STRUCTURED_TUI_BACKENDS:
         return "native_tui"
     if backend in {"dsh_web", "kimi_web"}:
         return "web"

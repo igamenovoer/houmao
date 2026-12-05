@@ -699,3 +699,272 @@ def test_service_exchange_detects_silent_dead_owner_within_socket_watchdog(
             thread.join(timeout=2.0)
             sock_path.unlink(missing_ok=True)
             sock_dir.rmdir()
+
+
+class _MultiClientPeer(_Peer):
+    """Fake multi-client provider exposing structured observe() and external turn/approval state."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.m_external_turn_id: str | None = None
+        self.m_approval_pending: bool = False
+        self.m_can_accept_prompt_now: bool = True
+
+    @property
+    def can_accept_prompt_now(self) -> bool:
+        """Expose native idle admission readiness."""
+
+        return self.connection_ready and self.m_can_accept_prompt_now
+
+    def observe(self) -> ManagedControlObservationV1:
+        """Project multi-client native state including external turns and pending approvals."""
+
+        return ManagedControlObservationV1(
+            source="tui_native",
+            freshness="current" if self.connection_ready else "unknown",
+            owner_available=True,
+            connection_ready=self.connection_ready,
+            can_accept_prompt_now=(
+                self.connection_ready
+                and self.m_can_accept_prompt_now
+                and self.m_external_turn_id is None
+                and not self.m_approval_pending
+            ),
+            native_session_id=self.native_session_id,
+            active_turn_id=self.m_external_turn_id,
+            approval_pending=self.m_approval_pending,
+            activity_phase="awaiting_permission" if self.m_approval_pending else None,
+        )
+
+
+def test_service_owner_admits_codex_app_server_tui_mode_and_projects_provider_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ServiceOwner admits mode='tui' for codex_app_server_tui and surfaces live TUI evidence."""
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"registry_generation_id":"generation"}', encoding="utf-8")
+    peer = _MultiClientPeer()
+    config = ServiceOwnerConfig(
+        backend="codex_app_server_tui",
+        executable="unused",
+        arguments=["app-server", "--listen", "unix://"],
+        working_directory=tmp_path,
+        home_path=tmp_path,
+        environment={},
+        metadata={},
+        root=tmp_path,
+        manifest_path=manifest,
+        agent_id="agent",
+        runtime_session_id="runtime",
+        generation_id="generation",
+        service_incarnation="incarnation",
+    )
+    owner = ServiceOwner(config, peer)
+    observed_claims: list[tuple[str, str, str | None]] = []
+    manifest_mode = "tui"
+
+    def fake_authority(*_args: Any, **_kwargs: Any) -> Any:
+        """Return a synthetic active manifest authority for claim-mode testing."""
+
+        return SimpleNamespace(
+            gateway_mode="managed",
+            runtime=SimpleNamespace(session_id="runtime"),
+            backend="codex_app_server_tui",
+            mode=manifest_mode,
+            backend_state={
+                "service_incarnation": "incarnation",
+                "native_session_id": "native-session",
+            },
+        )
+
+    monkeypatch.setattr(runtime, "require_active_managed_control_manifest", fake_authority)
+    monkeypatch.setattr(
+        OwnerPromptClaim,
+        "active",
+        lambda self: observed_claims.append(("active", self.mode, None)) or True,
+    )
+    monkeypatch.setattr(
+        OwnerPromptClaim,
+        "handoff",
+        lambda self: observed_claims.append(("handoff", self.mode, None)),
+    )
+    monkeypatch.setattr(
+        OwnerPromptClaim,
+        "finish",
+        lambda self, outcome, *, evidence=None: observed_claims.append(
+            ("finish", self.mode, f"{outcome}:{evidence}")
+        ),
+    )
+
+    # 1. Idle observation uses source="tui_native".
+    idle = owner.observe()
+    assert idle.source == "tui_native"
+    assert idle.connection_ready is True
+    assert idle.can_accept_prompt_now is True
+    assert idle.approval_pending is False
+    assert idle.active_turn_id is None
+
+    # 2. External human turn sets can_accept_prompt_now=False and exposes external active_turn_id.
+    peer.m_external_turn_id = "human-turn-1"
+    peer.m_can_accept_prompt_now = False
+    busy = owner.observe()
+    assert busy.connection_ready is True
+    assert busy.can_accept_prompt_now is False
+    assert busy.active_turn_id == "human-turn-1"
+    assert busy.active_request_id is None
+
+    # Prompt refuses cleanly before creating service-request.json when busy with an external turn.
+    busy_dir = service_turn_dir(manifest, "req-busy")
+    busy_dir.mkdir(parents=True)
+    control_busy = HeadlessDispatchControl.from_callbacks(
+        allowed=lambda: True,
+        confirmed=lambda: None,
+        deadline=time.monotonic() + 30.0,
+        manifest_path=manifest,
+        generation_id="generation",
+    )
+    control_busy.prepare_bridge_permission(busy_dir)
+    with pytest.raises(BackendExecutionError, match="cannot admit"):
+        owner.handle(
+            ServiceRequest(
+                operation="prompt",
+                generation_id="generation",
+                service_incarnation="incarnation",
+                request_id="req-busy",
+                prompt="blocked by human",
+            ),
+            caller_pid=os.getpid(),
+            emit=lambda _: None,
+        )
+    assert not (busy_dir / "service-request.json").exists()
+
+    # 3. Pending as_is approval exposes approval_pending=True and activity_phase="awaiting_permission".
+    peer.m_approval_pending = True
+    pending_obs = owner.observe()
+    assert pending_obs.approval_pending is True
+    assert pending_obs.activity_phase == "awaiting_permission"
+    assert pending_obs.can_accept_prompt_now is False
+
+    # Clear external turn and pending approval.
+    peer.m_external_turn_id = None
+    peer.m_approval_pending = False
+    peer.m_can_accept_prompt_now = True
+
+    # 4. Mismatched manifest mode ("service" instead of "tui") is rejected.
+    manifest_mode = "service"
+    wrong_dir = service_turn_dir(manifest, "req-wrong-mode")
+    wrong_dir.mkdir(parents=True)
+    control_wrong = HeadlessDispatchControl.from_callbacks(
+        allowed=lambda: True,
+        confirmed=lambda: None,
+        deadline=time.monotonic() + 30.0,
+        manifest_path=manifest,
+        generation_id="generation",
+    )
+    control_wrong.prepare_bridge_permission(wrong_dir)
+    with pytest.raises(BackendExecutionError, match="unavailable or revoked"):
+        owner.handle(
+            ServiceRequest(
+                operation="prompt",
+                generation_id="generation",
+                service_incarnation="incarnation",
+                request_id="req-wrong-mode",
+                prompt="wrong mode",
+            ),
+            caller_pid=os.getpid(),
+            emit=lambda _: None,
+        )
+
+    # 5. Matching mode="tui" admits the prompt and finishes the OwnerPromptClaim with mode="tui".
+    manifest_mode = "tui"
+    observed_claims.clear()
+    ok_dir = service_turn_dir(manifest, "req-tui-ok")
+    ok_dir.mkdir(parents=True)
+    control_ok = HeadlessDispatchControl.from_callbacks(
+        allowed=lambda: True,
+        confirmed=lambda: None,
+        deadline=time.monotonic() + 30.0,
+        manifest_path=manifest,
+        generation_id="generation",
+    )
+    control_ok.prepare_bridge_permission(ok_dir)
+    peer.m_allow_write.set()
+    peer.m_finish.set()
+    response = owner.handle(
+        ServiceRequest(
+            operation="prompt",
+            generation_id="generation",
+            service_incarnation="incarnation",
+            request_id="req-tui-ok",
+            prompt="hello tui",
+        ),
+        caller_pid=os.getpid(),
+        emit=lambda _: None,
+    )
+    assert response["request"]["state"] == "completed"
+    assert ("active", "tui", None) in observed_claims
+    assert ("handoff", "tui", None) in observed_claims
+    assert ("finish", "tui", "completed:tui_native") in observed_claims
+
+
+def test_detached_service_owner_starts_without_tmux_and_cleans_up_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detached ServiceOwner for codex_app_server_tui never invokes tmux and records failure diagnostics."""
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir(mode=0o700)
+    work.mkdir(mode=0o700)
+    plan = LaunchPlan(
+        backend="codex_app_server_tui",
+        tool="codex",
+        executable="/nonexistent/codex",
+        args=["app-server", "--listen", "unix://"],
+        working_directory=work,
+        home_path=home,
+        home_env_var="CODEX_HOME",
+        env={"CODEX_HOME": str(home)},
+        env_var_names=["CODEX_HOME"],
+        role_injection=RoleInjectionPlan(
+            method="native_developer_instructions", role_name="r", prompt="role"
+        ),
+        metadata={
+            "managed_service_identity": {
+                "agent_id": "agent",
+                "runtime_session_id": "runtime",
+                "generation": "generation",
+            },
+            "codex_app_server": {
+                "detected_version": "0.169.0",
+                "operator_prompt_mode": "unattended",
+                "multi_client": True,
+            },
+        },
+    )
+
+    def forbid_tmux(*_args: Any, **_kwargs: Any) -> Any:
+        """Fail immediately if detached owner startup touches tmux."""
+
+        raise AssertionError("Detached ServiceOwner must not invoke tmux")
+
+    monkeypatch.setattr(service_runtime, "create_tmux_session", forbid_tmux)
+    monkeypatch.setattr(service_runtime, "run_tmux", forbid_tmux)
+
+    with pytest.raises(BackendExecutionError, match="invalid executable version"):
+        ManagedServiceSession.from_launch_plan(
+            launch_plan=plan,
+            session_manifest_path=tmp_path / "manifest.json",
+            provider_start=True,
+        )
+
+    failures = list((tmp_path / "service").glob("*/startup-failure.json"))
+    assert len(failures) == 1
+    assert json.loads(failures[0].read_text(encoding="utf-8")) == {
+        "error": "ServiceStartupCompatibilityError",
+        "check": "CODEX_EXECUTABLE_VERSION",
+    }
+    assert list((tmp_path / "service").glob("*/startup-owner.json"))
+    assert not list((tmp_path / "service").glob("*/startup.json"))
+    assert not list((tmp_path / "service").glob("*/descriptor.json"))

@@ -213,6 +213,7 @@ def test_resume_reopens_with_committed_prompt_and_private_environment(
 ) -> None:
     agent_def_dir = (tmp_path / "repo").resolve()
     agent_def_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", "1")
     brain_manifest_path, session_payload = _build_session_payload(
         agent_def_dir,
         tmp_path,
@@ -225,6 +226,7 @@ def test_resume_reopens_with_committed_prompt_and_private_environment(
             "tmux_session_name": "HOUMAO-r",
         },
     )
+    monkeypatch.delenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", raising=False)
     session_payload["runtime"]["agent_def_dir"] = str(agent_def_dir)
     environment_name = write_runtime_launch_environment(
         tmp_path,

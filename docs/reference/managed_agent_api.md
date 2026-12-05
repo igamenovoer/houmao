@@ -77,7 +77,7 @@ Headless state reads the saved turn outcome independently of current admission. 
 
 ### TUI Detail
 
-The curated TUI detail includes these fields.
+The curated parser-backed TUI detail (`transport: "tui"`) includes these fields.
 
 - `terminal_id`
 - `canonical_terminal_state_route`
@@ -90,7 +90,13 @@ The curated TUI detail includes these fields.
 
 The maintained raw passive TUI inspection surface is exposed through `/houmao/agents/{agent_ref}/state/detail`. When an attached gateway owns live tracking, the exact raw gateway-owned inspection surface is exposed separately through `/houmao/agents/{agent_ref}/gateway/tui/state` and `/houmao/agents/{agent_ref}/gateway/tui/history`.
 
-A live gateway publishes tracked TUI state. Losing the listener leaves saved state available for inspection.
+A live gateway publishes tracked TUI state. Losing the listener leaves saved state available for inspection. Pre-existing legacy Codex `local_interactive` agents remain inspectable and stoppable with a deprecation warning, while ordinary Codex `tui` launches use the structured `codex_app_server_tui` backend.
+
+### Structured Native TUI Detail
+
+Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) report `transport: "native_tui"` in `/houmao/agents/{agent_ref}/managed-state/detail` and never install a terminal screen-scraping tracker. Control observations (`control`) report `source: "tui_native"`, live activity metadata (`activity_phase`, `last_activity_at_utc`, `activity_sequence`, and `active_tool_count`), `approval_pending` when an interactive `as_is` approval is awaiting human action in tmux, and `terminal_attachment` (`attached`, `detached`, or `unverified`) independently of `connection_ready`.
+
+Automated prompt control, interruption, and usage attribution travel exclusively over the native owner transport while the tmux pane remains available for human handoff. Parser-only `/gateway/tui/*` routes and `/gateway/control/send-keys` return HTTP 501 (`error_code: "unsupported_capability"`, `supported_state_route: "/v1/status"`). For `codex_app_server_tui`, prompt control binds to the current thread, rejects per-turn model overrides because the Codex app-server uses the model bound to its current thread, and accepts optional positive finite `turn_timeout_seconds` and `inactivity_timeout_seconds` overrides.
 
 ### Headless Detail
 
@@ -157,14 +163,15 @@ houmao-mgr agents single --agent-id "$AGENT_ID" state
 houmao-mgr agents single --agent-id "$AGENT_ID" relaunch
 ```
 
-`GET /houmao/agents/{agent_ref}/gateway/tui/state` proxies the raw `HoumaoTerminalStateResponse` exposed by the live gateway tracker for that managed agent.
+`GET /houmao/agents/{agent_ref}/gateway/tui/state` proxies the raw `HoumaoTerminalStateResponse` exposed by the live gateway tracker for a parser-backed TUI agent.
 
 `GET /houmao/agents/{agent_ref}/gateway/tui/history` proxies the gateway-owned bounded in-memory snapshot-history surface. This route is intentionally different from coarse managed-agent `/history` and from terminal transition `/history`: it returns recent raw tracked snapshots, capped in memory by the live gateway tracker.
 
 `POST /houmao/agents/{agent_ref}/gateway/tui/note-prompt` records explicit prompt-note provenance on the live gateway tracker without enqueueing a gateway request.
 
+Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) reject `/gateway/tui/state`, `/gateway/tui/history`, `/gateway/tui/note-prompt`, and `/gateway/control/send-keys` with HTTP 501 `unsupported_capability` and point callers to `/v1/status` (or `/houmao/agents/{agent_ref}/gateway`).
 
-`POST /houmao/agents/{agent_ref}/gateway/control/send-keys` proxies the live gateway raw control-input route. It carries the same `<[key-name]>` grammar and `escape_special_keys` behavior as the direct gateway `POST /v1/control/send-keys` contract.
+`POST /houmao/agents/{agent_ref}/gateway/control/send-keys` proxies the live gateway raw control-input route for supported terminal targets. It carries the same `<[key-name]>` grammar and `escape_special_keys` behavior as the direct gateway `POST /v1/control/send-keys` contract.
 
 `GET`, `PUT`, and `DELETE /houmao/agents/{agent_ref}/gateway/mail-notifier/{channel}` inspect, configure, and disable the channel’s notifier. Status reports the effective appendix and context policy. An empty `appendix_text` clears the appendix.
 

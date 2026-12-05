@@ -112,31 +112,27 @@ Houmao resolves `hermes` with `command -v hermes` in the selected execution cont
 
 Set `model.name` and `tool_params.base_url` to the model and its OpenAI-compatible Chat Completions endpoint. The selected credential bundle supplies `HERMES_MANAGED_API_KEY`. Houmao writes the role to `SOUL.md`, projects skills into `skills/`, and writes the route and credential reference to `config.yaml` in the private Hermes home. Choose the route at launch. To change it for a session, use a managed relaunch or start a new session.
 
-## backend_for_tool
+### Codex App-Server TUI Launch Plans
 
-```python
-def backend_for_tool(
-    tool: str,
-    prefer_cao: bool = False,
-    prefer_local_interactive: bool = False,
-) -> BackendKind
-```
+Codex `tui` mode defaults to the structured `codex_app_server_tui` backend. When `build_launch_plan()` composes a `codex_app_server_tui` plan, it validates the `CODEX_HOME` selector, resolves the Codex executable, verifies version `>=0.170.0`, and validates credential readiness before writing to the private home. Unattended plans apply the `codex-app-server-unattended-0.170-plus` launch-policy strategy to pre-seed workspace trust (`projects.<resolved_workdir>.trust_level = "trusted"`), notice and tooltip suppression (`notice.hide_full_access_warning = true`, `tui.show_tooltips = false`), and legacy model migration state in private `CODEX_HOME/config.toml`. The app-server command receives no legacy TUI CLI flags.
 
-Returns the default backend for a given tool name.
+The resulting `LaunchPlan` sets `mode="tui"`, `native_surface_kind="terminal"` (backing `TerminalNativeSurfaceV1`), `args=["app-server", "--listen", "unix://"]`, `role_injection.method="native_developer_instructions"`, and `env["CODEX_HOME"]` pointing to the resolved private home. Under `metadata["codex_app_server"]`, the plan records the verified version, `operator_prompt_mode`, private `thread_config`, resolved `permissions`, `multi_client=True`, and `listen_url="unix://"`. A companion `metadata["codex_app_server_tui"]` entry records the version, prompt mode, `listen_url`, `remote_url`, `control_socket_path` (`<CODEX_HOME>/app-server-control/app-server-control.sock`), and `tui_attach_command_template` (`[executable, "resume", "{thread_id}", "--remote", "unix://"]`). Runtime backends call `codex_app_server_tui_attach_command_for_plan()` or `build_codex_app_server_tui_attach_command()` with the bound thread identifier to launch the stock Codex TUI in the primary tmux pane.
 
-**Default mapping:**
+### Legacy Codex Local-Interactive Gating
 
-| Tool | Default Backend |
-|---|---|
-| `claude` | `claude_headless` |
-| `codex` | `codex_headless` |
-| `kimi` | `kimi_headless` |
-| `hermes` | `hermes_service` |
+Legacy parser-backed Codex TUI tracking (`tool="codex"`, `backend="local_interactive"`) is deprecated and blocked by default during launch-plan composition and permission preflight. Calling `build_launch_plan()` or `preflight_launch_permissions()` for Codex `local_interactive` fails with `LaunchPlanError` and migration guidance unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING` is truthy (`1`, `true`, `yes`, or `on`, case-insensitive). When that override is enabled, `build_launch_plan()` logs the canonical retirement warning, stores the warning text under `metadata["codex_legacy_tui_tracking_warning"]`, and enforces the `>=0.170.0` Codex version floor.
 
-**Override behavior:**
+## Run-Mode Resolution
 
-- When `prefer_local_interactive=True`, returns `local_interactive` for Claude, Codex, and Kimi. Kimi local interactive starts the Kimi Code TUI and remains distinct from the `kimi_headless` prompt-mode backend.
-- `prefer_cao=True` is legacy/internal compatibility input. New public operator workflows do not request standalone `cao_rest` launches.
+Run-mode selection lives in `houmao.agents.realm_controller.run_modes.resolve_run_mode()`. Each managed tool maps qualified modes (`headless`, `service`, `tui`, `web`) to a concrete backend before `build_launch_plan()` runs:
+
+| Tool | `headless` | `service` | `tui` | `web` |
+|---|---|---|---|---|
+| `claude` | `claude_headless` | (unsupported) | `local_interactive` | (unsupported) |
+| `codex` | `codex_headless` | `codex_app_server` | `codex_app_server_tui` (`local_interactive` only with `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1`) | (unsupported) |
+| `dsh` | `dsh_headless` | `dsh_acp` | (unsupported) | `dsh_web` |
+| `hermes` | `hermes_headless` | `hermes_service` | `hermes_tui` | (unsupported) |
+| `kimi` | `kimi_headless` | `kimi_acp` | `local_interactive` | `kimi_web` |
 
 ## See also
 

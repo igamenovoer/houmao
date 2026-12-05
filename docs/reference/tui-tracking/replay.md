@@ -37,6 +37,8 @@ The replay engine converts raw TUI pane observations into structured tracked sta
 
 The terminal recorder's `analyze` command feeds recorded pane snapshots through this replay engine. For Kimi Code captures, the recorder can analyze either the high-rate `pane_snapshots.ndjson` stream or a derived `pane_snapshots_2fps.ndjson` stream and then compare both outputs against the same labels through `source_sample_id` mapping.
 
+Frozen `0.162.1` Codex recordings remain replayable through `replay_timeline()` and `analyze_terminal_record()` using the retained deprecated `codex_tui` `0.162.x` profile. Replaying Codex recordings preserves the frozen `0.162.1` qualification behavior while emitting a Python `DeprecationWarning` and a structured `shared_tui_tracking.registry` warning log directing operators to `codex_app_server_tui`. Live ordinary Codex `tui` sessions use `codex_app_server_tui` and bypass `SingleSessionTrackingRuntime` and screen-scraped detector qualification. Active `codex_tui` tracking applies only to `HOUMAO_CODEX_LEGACY_TUI_TRACKING`-forced fallback sessions and read-only inspection or stop of pre-existing legacy Codex sessions.
+
 ## StreamStateReducer
 
 The `StreamStateReducer` processes a stream of `RecordedObservation` samples through a detector to produce `TrackedTimelineState` rows. It is the core state machine that:
@@ -78,6 +80,8 @@ The session manages:
 - Detector selection and initialization (via the `DetectorProfileRegistry`).
 - Incremental feeding of observations to the `StreamStateReducer`.
 - Emission of `TrackedStateSnapshot` instances to observers.
+
+When `TuiTrackerSession` resolves the deprecated `codex_tui` profile through `DetectorProfileRegistry`, the resolved profile retains `qualified_through_version = "0.162.1"`, `deprecated = True`, and `deprecation_warning`. Resolution also emits both a Python `DeprecationWarning` and a structured `shared_tui_tracking.registry` warning log.
 
 ## RecordedObservation
 

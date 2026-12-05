@@ -123,7 +123,11 @@ from .errors import LaunchPlanError, LaunchPolicyResolutionError
 from .loaders import RolePackage, parse_allowlisted_env, parse_env_file
 from .models import BackendKind, CaoParsingMode, LaunchPlan, RoleInjectionPlan
 from houmao.agents.realm_controller.run_modes import (
+    codex_legacy_tui_tracking_rejection_message,
+    emit_codex_legacy_tui_tracking_warning,
     human_surface_for_mode,
+    is_codex_legacy_tui_tracking_enabled,
+    is_legacy_codex_tui_backend,
     mode_for_backend,
     validate_mode_binding,
 )
@@ -154,7 +158,15 @@ _CLAUDE_PUBLIC_MODEL_ENV = frozenset(
 )
 _KIMI_MODEL_SELECTION_FLAGS: Final[frozenset[str]] = frozenset({"--model"})
 _KIMI_NO_AUTO_UPDATE_ENV_VAR: Final[str] = "KIMI_CODE_NO_AUTO_UPDATE"
+_CODEX_APP_SERVER_BACKENDS: Final[frozenset[BackendKind]] = frozenset(
+    {"codex_app_server", "codex_app_server_tui"}
+)
+_CODEX_APP_SERVER_STDIO_LISTEN_URL: Final[str] = "stdio://"
+_CODEX_APP_SERVER_UNIX_LISTEN_URL: Final[str] = "unix://"
+_CODEX_APP_SERVER_CONTROL_SOCKET_DIR: Final[str] = "app-server-control"
+_CODEX_APP_SERVER_CONTROL_SOCKET_NAME: Final[str] = "app-server-control.sock"
 _CODEX_SERVICE_ALTERNATIVES: Final[str] = "Available Codex alternatives are headless and tui."
+_CODEX_TUI_ALTERNATIVES: Final[str] = "Available Codex alternatives are headless and service."
 
 
 @dataclass(frozen=True)
@@ -198,6 +210,13 @@ def build_launch_plan(request: LaunchPlanRequest) -> LaunchPlan:
         validate_mode_binding(tool, mode, request.backend)
     except ValueError as exc:
         raise LaunchPlanError(str(exc)) from exc
+    legacy_codex_warning: str | None = None
+    if is_legacy_codex_tui_backend(tool, request.backend):
+        if not is_codex_legacy_tui_tracking_enabled():
+            raise LaunchPlanError(codex_legacy_tui_tracking_rejection_message(action="launch"))
+        legacy_codex_warning = emit_codex_legacy_tui_tracking_warning(
+            context=f"launch plan ({request.intent})"
+        )
     executable = _require_str(runtime, "launch_executable")
     home_env_var = _require_str(home_selector, "env_var")
     home_path = Path(_require_str(home_selector, "value")).resolve()
@@ -262,6 +281,8 @@ def build_launch_plan(request: LaunchPlanRequest) -> LaunchPlan:
         "env_source_file": str(env_source),
         "selected_env_vars": selected_env_names,
     }
+    if legacy_codex_warning is not None:
+        metadata["codex_legacy_tui_tracking_warning"] = legacy_codex_warning
     requested_operator_prompt_mode = _requested_operator_prompt_mode(manifest)
     resolved_launch_behavior = _resolve_launch_behavior_from_contract(
         tool=tool,
@@ -284,12 +305,18 @@ def build_launch_plan(request: LaunchPlanRequest) -> LaunchPlan:
     kimi_entrypoint = "Kimi Web" if request.backend == "kimi_web" else "Kimi ACP"
     if owned_kimi_session and home_env_var != "KIMI_CODE_HOME":
         raise LaunchPlanError(f"{kimi_entrypoint} requires the KIMI_CODE_HOME home selector")
-    if request.backend == "codex_app_server":
+    codex_app_server_backend = request.backend in _CODEX_APP_SERVER_BACKENDS
+    if codex_app_server_backend:
         if home_env_var != "CODEX_HOME":
             raise LaunchPlanError("Codex app-server requires the CODEX_HOME home selector")
     codex_service_version = None
-    if request.backend == "codex_app_server" and request.intent == "provider_start":
-        executable, codex_service_version = resolve_codex_service_executable(executable)
+    if codex_app_server_backend and request.intent == "provider_start":
+        app_server_backend = cast(
+            Literal["codex_app_server", "codex_app_server_tui"], request.backend
+        )
+        executable, codex_service_version = resolve_codex_service_executable(
+            executable, backend=app_server_backend
+        )
         try:
             validate_codex_credential_readiness(home_path=home_path, env=env_values)
         except (LaunchPolicyError, OSError) as exc:
@@ -409,16 +436,44 @@ def build_launch_plan(request: LaunchPlanRequest) -> LaunchPlan:
         args.append("acp")
     else:
         args.extend(provider_model_selection_cli_args)
-    if request.backend == "codex_app_server":
-        args.extend(["app-server", "--listen", "stdio://"])
+    if codex_app_server_backend:
+        listen_url = (
+            _CODEX_APP_SERVER_UNIX_LISTEN_URL
+            if request.backend == "codex_app_server_tui"
+            else _CODEX_APP_SERVER_STDIO_LISTEN_URL
+        )
+        args.extend(["app-server", "--listen", listen_url])
         env_values[home_env_var] = str(home_path)
         env_var_names = sorted({*env_var_names, home_env_var})
-        metadata["codex_app_server"] = {
-            "detected_version": codex_service_version,
+        detected_codex_version = codex_service_version or (
+            launch_policy_result.provenance.detected_tool_version
+            if launch_policy_result.provenance is not None
+            else None
+        )
+        codex_app_server_metadata: dict[str, Any] = {
+            "detected_version": detected_codex_version,
             "operator_prompt_mode": requested_operator_prompt_mode,
             "thread_config": _codex_service_thread_config(home_path),
             "permissions": permissions,
         }
+        if request.backend == "codex_app_server_tui":
+            codex_app_server_metadata["multi_client"] = True
+            codex_app_server_metadata["listen_url"] = listen_url
+            metadata["codex_app_server_tui"] = {
+                "detected_version": detected_codex_version,
+                "operator_prompt_mode": requested_operator_prompt_mode,
+                "listen_url": listen_url,
+                "remote_url": listen_url,
+                "control_socket_path": str(codex_app_server_control_socket_path(home_path)),
+                "tui_attach_command_template": [
+                    executable,
+                    "resume",
+                    "{thread_id}",
+                    "--remote",
+                    listen_url,
+                ],
+            }
+        metadata["codex_app_server"] = codex_app_server_metadata
     if tool == "dsh":
         assert request.backend in {"dsh_headless", "dsh_acp", "dsh_web"}
         dsh_metadata, native_env, dsh_private_names = _prepare_dsh_launch(
@@ -709,26 +764,128 @@ def _validate_native_tool_version(
         raise LaunchPlanError(str(exc)) from exc
 
 
-def resolve_codex_service_executable(executable: str) -> tuple[str, str]:
+def codex_app_server_control_socket_path(home_path: Path) -> Path:
+    """Return the canonical Codex app-server Unix control socket path for a private home.
+
+    Parameters
+    ----------
+    home_path:
+        Private ``CODEX_HOME`` directory owned by the managed agent.
+
+    Returns
+    -------
+    Path
+        Resolved path to ``<CODEX_HOME>/app-server-control/app-server-control.sock``.
+    """
+
+    return (
+        home_path.resolve()
+        / _CODEX_APP_SERVER_CONTROL_SOCKET_DIR
+        / _CODEX_APP_SERVER_CONTROL_SOCKET_NAME
+    )
+
+
+def build_codex_app_server_tui_attach_command(
+    *,
+    executable: str,
+    thread_id: str,
+    remote_url: str = _CODEX_APP_SERVER_UNIX_LISTEN_URL,
+) -> list[str]:
+    """Build the stock Codex TUI command that attaches to a managed app-server thread.
+
+    Parameters
+    ----------
+    executable:
+        Resolved Codex CLI executable path.
+    thread_id:
+        Exact Codex app-server thread identifier to resume in the TUI.
+    remote_url:
+        App-server remote endpoint URL (defaults to ``"unix://"``).
+
+    Returns
+    -------
+    list[str]
+        Argument vector ``[executable, "resume", thread_id, "--remote", remote_url]``.
+    """
+
+    cleaned_executable = executable.strip()
+    cleaned_thread_id = thread_id.strip()
+    cleaned_remote_url = remote_url.strip()
+    if not cleaned_executable:
+        raise LaunchPlanError("Codex TUI attach command requires a non-empty executable.")
+    if not cleaned_thread_id:
+        raise LaunchPlanError("Codex TUI attach command requires a non-empty thread_id.")
+    if not cleaned_remote_url:
+        raise LaunchPlanError("Codex TUI attach command requires a non-empty remote_url.")
+    return [cleaned_executable, "resume", cleaned_thread_id, "--remote", cleaned_remote_url]
+
+
+def codex_app_server_tui_attach_command_for_plan(
+    launch_plan: LaunchPlan,
+    *,
+    thread_id: str,
+) -> list[str]:
+    """Build the tmux Codex TUI attach command for a resolved ``codex_app_server_tui`` plan.
+
+    Parameters
+    ----------
+    launch_plan:
+        Resolved launch plan with ``backend == "codex_app_server_tui"``.
+    thread_id:
+        Exact bound Codex thread identifier from the detached app-server owner.
+
+    Returns
+    -------
+    list[str]
+        Concrete command vector for the primary tmux pane.
+    """
+
+    if launch_plan.backend != "codex_app_server_tui":
+        raise LaunchPlanError(
+            "Codex TUI attach commands apply only to backend='codex_app_server_tui', "
+            f"got {launch_plan.backend!r}."
+        )
+    tui_metadata = launch_plan.metadata.get("codex_app_server_tui")
+    raw_remote_url = tui_metadata.get("remote_url") if isinstance(tui_metadata, dict) else None
+    remote_url = (
+        raw_remote_url
+        if isinstance(raw_remote_url, str) and raw_remote_url.strip()
+        else _CODEX_APP_SERVER_UNIX_LISTEN_URL
+    )
+    return build_codex_app_server_tui_attach_command(
+        executable=launch_plan.executable,
+        thread_id=thread_id,
+        remote_url=remote_url,
+    )
+
+
+def resolve_codex_service_executable(
+    executable: str,
+    *,
+    backend: Literal["codex_app_server", "codex_app_server_tui"] = "codex_app_server",
+) -> tuple[str, str]:
     """Resolve the executable path and check the Codex app-server minimum."""
 
+    alternatives = (
+        _CODEX_TUI_ALTERNATIVES
+        if backend == "codex_app_server_tui"
+        else _CODEX_SERVICE_ALTERNATIVES
+    )
     resolved = shutil.which(executable)
     if resolved is None:
         raise LaunchPlanError(
-            f"The selected Codex app-server executable is unavailable. {_CODEX_SERVICE_ALTERNATIVES}"
+            f"The selected Codex app-server executable is unavailable. {alternatives}"
         )
     try:
         path = str(Path(resolved).resolve(strict=True))
     except OSError as exc:
         raise LaunchPlanError(
-            f"Could not verify the selected Codex app-server executable. {_CODEX_SERVICE_ALTERNATIVES}"
+            f"Could not verify the selected Codex app-server executable. {alternatives}"
         ) from exc
     try:
-        version = _validate_native_tool_version(
-            executable=path, tool="codex", backend="codex_app_server"
-        )
+        version = _validate_native_tool_version(executable=path, tool="codex", backend=backend)
     except LaunchPlanError as exc:
-        raise LaunchPlanError(f"{exc} {_CODEX_SERVICE_ALTERNATIVES}") from exc
+        raise LaunchPlanError(f"{exc} {alternatives}") from exc
     return path, version
 
 
@@ -1140,7 +1297,7 @@ def _native_role_injection_method(
 ):
     """Return the maintained native role-injection method for one backend/tool pair."""
 
-    if backend in {"codex_app_server", "codex_headless"}:
+    if backend in {"codex_app_server", "codex_app_server_tui", "codex_headless"}:
         return "native_developer_instructions"
     if backend == "local_interactive" and tool == "codex":
         return "native_developer_instructions"
@@ -1181,7 +1338,7 @@ def _plan_legacy_role_injection(
         return RoleInjectionPlan(
             method="native_system_prompt_section", role_name=role_name, prompt=role_prompt
         )
-    if backend in {"codex_app_server", "codex_headless"}:
+    if backend in {"codex_app_server", "codex_app_server_tui", "codex_headless"}:
         return RoleInjectionPlan(
             method="native_developer_instructions",
             role_name=role_name,
@@ -1809,6 +1966,8 @@ def preflight_launch_permissions(manifest: dict[str, Any], *, backend: BackendKi
 
     _validate_manifest_schema_version(manifest)
     tool = _require_str(_require_mapping(manifest, "inputs"), "tool")
+    if is_legacy_codex_tui_backend(tool, backend) and not is_codex_legacy_tui_tracking_enabled():
+        raise LaunchPlanError(codex_legacy_tui_tracking_rejection_message(action="launch"))
     if tool == "hermes" or _requested_operator_prompt_mode(manifest) == "as_is":
         return
     policy_backend = launch_surface_for_backend(backend)

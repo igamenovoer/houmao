@@ -273,12 +273,21 @@ def _build_manifest_native_surface(
             ) from exc
     if (
         request.launch_plan.backend
-        in {"local_interactive", "cao_rest", "houmao_server_rest", "hermes_tui"}
+        in {
+            "local_interactive",
+            "cao_rest",
+            "houmao_server_rest",
+            "hermes_tui",
+            "codex_app_server_tui",
+        }
         and tmux_session_name is not None
     ):
         return TerminalNativeSurfaceV1(
             tmux_session_name=tmux_session_name,
-            pane_id=_optional_non_empty_str(request.backend_state.get("tmux_pane_id")),
+            pane_id=(
+                _optional_non_empty_str(request.backend_state.get("tmux_pane_id"))
+                or _optional_non_empty_str(request.backend_state.get("pane_id"))
+            ),
         ).model_dump(mode="json")
     return None
 
@@ -450,6 +459,7 @@ def _preserve_headless_server_authority(current: dict[str, Any], proposed: dict[
     if current.get("backend") not in {
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "dsh_headless",
@@ -938,6 +948,7 @@ def _resolve_manifest_identity(
     if request.launch_plan.backend in {
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "dsh_headless",
@@ -1067,6 +1078,7 @@ def _build_manifest_interactive_section(
         "local_interactive",
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "dsh_headless",
@@ -1150,6 +1162,7 @@ def _build_manifest_gateway_authority(
         "local_interactive",
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "dsh_headless",

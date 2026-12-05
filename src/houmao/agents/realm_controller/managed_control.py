@@ -130,8 +130,11 @@ class ManagedControlCapabilitiesV1(BaseModel):
         """Keep operation support coherent with the verified provider mode."""
 
         validate_mode_binding(self.tool, self.mode, self.backend)
-        if "send_keys" in self.operations and self.mode != "tui":
-            raise ValueError("Raw input requires terminal mode")
+        if "send_keys" in self.operations:
+            if self.mode != "tui":
+                raise ValueError("Raw input requires terminal mode")
+            if self.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
+                raise ValueError("Raw input is unsupported for structured terminal backends")
         if "human_handoff" in self.operations and self.mode not in {"tui", "web"}:
             raise ValueError("Human handoff requires terminal or Web mode")
         return self

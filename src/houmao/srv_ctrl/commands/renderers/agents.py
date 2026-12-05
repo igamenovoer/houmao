@@ -94,6 +94,8 @@ def _agent_state_fields(
                 ("can_accept_prompt_now", _pv(control.get("can_accept_prompt_now"))),
             )
         )
+        if control.get("terminal_attachment") is not None:
+            fields.append(("terminal_attachment", _pv(control.get("terminal_attachment"))))
         if control.get("approval_pending") is True:
             fields.append(("interaction", "Awaiting native approval"))
         if control.get("activity_phase") is not None:

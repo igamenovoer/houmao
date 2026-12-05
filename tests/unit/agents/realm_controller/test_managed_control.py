@@ -13,6 +13,7 @@ from houmao.agents.realm_controller.headless_snapshots import (
     latest_headless_turn,
 )
 from houmao.agents.realm_controller.managed_control import (
+    ManagedControlCapabilitiesV1,
     ManagedControlObservationV1,
     managed_control_capabilities,
 )
@@ -38,6 +39,36 @@ from houmao.agents.realm_controller.usage_models import UsageTurnSnapshot
             True,
         ),
         ("kimi", "tui", "local_interactive", None, "owner_registry", "none", False, False),
+        (
+            "codex",
+            "tui",
+            "codex_app_server_tui",
+            TerminalNativeSurfaceV1(tmux_session_name="test", pane_id="%1"),
+            "tui_native",
+            "native_turn",
+            True,
+            False,
+        ),
+        (
+            "codex",
+            "tui",
+            "codex_app_server_tui",
+            None,
+            "tui_native",
+            "native_turn",
+            True,
+            False,
+        ),
+        (
+            "codex",
+            "tui",
+            "local_interactive",
+            TerminalNativeSurfaceV1(tmux_session_name="test", pane_id="%1"),
+            "terminal_tracker",
+            "surface",
+            True,
+            True,
+        ),
         (
             "dsh",
             "web",
@@ -82,8 +113,37 @@ def test_managed_capabilities_reflect_the_verified_surface(
     else:
         with pytest.raises(BackendExecutionError, match="send_keys.*unsupported"):
             capabilities.require("send_keys")
+    if backend == "codex_app_server_tui":
+        assert ("human_handoff" in capabilities.operations) == isinstance(
+            surface, TerminalNativeSurfaceV1
+        )
     if backend == "kimi_acp":
         assert not {"human_handoff", "native_refresh"} & set(capabilities.operations)
+
+
+def test_structured_tui_capabilities_reject_send_keys_and_accept_tui_native_observation() -> None:
+    """Reject raw key injection on structured TUI models and admit tui_native observations."""
+
+    with pytest.raises(ValidationError, match="structured terminal backends"):
+        ManagedControlCapabilitiesV1(
+            tool="codex",
+            mode="tui",
+            backend="codex_app_server_tui",
+            operations=("state", "stop", "relaunch", "send_keys"),
+            evidence_source="tui_native",
+            correlation="native_turn",
+        )
+
+    observation = ManagedControlObservationV1(
+        source="tui_native",
+        freshness="current",
+        owner_available=True,
+        connection_ready=True,
+        can_accept_prompt_now=True,
+        terminal_attachment="attached",
+    )
+    assert observation.source == "tui_native"
+    assert observation.terminal_attachment == "attached"
 
 
 @pytest.mark.parametrize(

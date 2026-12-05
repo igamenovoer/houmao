@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+import logging
+import os
 from typing import TYPE_CHECKING, Final, Literal
 
 from houmao.agents.realm_controller.errors import LaunchPlanError
@@ -12,16 +15,27 @@ if TYPE_CHECKING:
     from houmao.agents.realm_controller.models import BackendKind
 
 
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
+
 RunMode = Literal["headless", "service", "tui", "web"]
 RunModeEntrypoint = Literal["project", "runtime", "passive_headless"]
 RUN_MODES: Final[tuple[RunMode, ...]] = ("headless", "service", "tui", "web")
+
+CODEX_LEGACY_TUI_TRACKING_ENV_VAR: Final[str] = "HOUMAO_CODEX_LEGACY_TUI_TRACKING"
+_CODEX_LEGACY_TUI_TRUTHY_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+CODEX_LEGACY_TUI_TRACKING_WARNING: Final[str] = (
+    "Legacy Codex TUI tracking (`local_interactive` / `codex_tui`) is deprecated and planned "
+    "for retirement. Use the default `codex_app_server_tui` backend instead; "
+    f"`{CODEX_LEGACY_TUI_TRACKING_ENV_VAR}=1` is retained only for historical replay and "
+    "temporary fallback."
+)
 
 _TOOL_MODE_BACKENDS: Final[dict[str, dict[RunMode, BackendKind]]] = {
     "claude": {"headless": "claude_headless", "tui": "local_interactive"},
     "codex": {
         "headless": "codex_headless",
         "service": "codex_app_server",
-        "tui": "local_interactive",
+        "tui": "codex_app_server_tui",
     },
     "dsh": {"headless": "dsh_headless", "service": "dsh_acp", "web": "dsh_web"},
     "hermes": {
@@ -48,15 +62,21 @@ MANAGED_SERVICE_BACKENDS: Final[frozenset[BackendKind]] = frozenset(
 MANAGED_HEADLESS_BACKENDS: Final[frozenset[BackendKind]] = frozenset(
     backend for backend, mode in _MODE_BY_BACKEND.items() if mode == "headless"
 )
-MANAGED_STRUCTURED_TUI_BACKENDS: Final[frozenset[BackendKind]] = frozenset({"hermes_tui"})
+MANAGED_STRUCTURED_TUI_BACKENDS: Final[frozenset[BackendKind]] = frozenset(
+    {"hermes_tui", "codex_app_server_tui"}
+)
 _COMPATIBILITY_TUI_TOOLS: Final[dict[str, frozenset[str]]] = {
     "cao_rest": frozenset({"claude", "codex", "kimi"}),
     "houmao_server_rest": frozenset({"claude", "codex", "kimi", "kiro_cli", "q_cli"}),
+}
+_LEGACY_TUI_TOOLS: Final[dict[BackendKind, frozenset[str]]] = {
+    "local_interactive": frozenset({"codex"}),
 }
 RUNTIME_OWNED_TMUX_BACKENDS: Final[tuple[BackendKind, ...]] = (
     "local_interactive",
     "codex_headless",
     "codex_app_server",
+    "codex_app_server_tui",
     "claude_headless",
     "kimi_headless",
     "kimi_acp",
@@ -91,6 +111,87 @@ class GatewayBackendCapabilities:
     manager_launch_timings: bool
     runtime_launch_timings: bool
     attach_timings: bool
+
+
+def is_codex_legacy_tui_tracking_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return whether the legacy Codex TUI tracking escape hatch is enabled.
+
+    Parameters
+    ----------
+    env:
+        Optional environment mapping to inspect. Defaults to ``os.environ``.
+
+    Returns
+    -------
+    bool
+        ``True`` when ``HOUMAO_CODEX_LEGACY_TUI_TRACKING`` is set to a truthy
+        value (``1``, ``true``, ``yes``, or ``on``, case-insensitive).
+    """
+
+    source = os.environ if env is None else env
+    raw = source.get(CODEX_LEGACY_TUI_TRACKING_ENV_VAR)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _CODEX_LEGACY_TUI_TRUTHY_VALUES
+
+
+def is_legacy_codex_tui_backend(tool: str, backend: BackendKind) -> bool:
+    """Return whether the given tool/backend pair is deprecated legacy Codex TUI tracking."""
+
+    return tool == "codex" and backend == "local_interactive"
+
+
+def codex_legacy_tui_tracking_rejection_message(*, action: str = "launch") -> str:
+    """Return migration guidance when legacy Codex TUI tracking is blocked.
+
+    Parameters
+    ----------
+    action:
+        Lifecycle operation being rejected (for example ``"launch"`` or ``"relaunch"``).
+
+    Returns
+    -------
+    str
+        Operator-facing guidance referencing ``codex_app_server_tui`` and
+        ``HOUMAO_CODEX_LEGACY_TUI_TRACKING=1``.
+    """
+
+    return (
+        f"Legacy Codex TUI tracking (`local_interactive`) is deprecated and cannot "
+        f"{action} by default. Use the default `codex_app_server_tui` backend "
+        f"(launch fresh for existing legacy agents), or set "
+        f"{CODEX_LEGACY_TUI_TRACKING_ENV_VAR}=1 only as a temporary legacy fallback."
+    )
+
+
+def emit_codex_legacy_tui_tracking_warning(
+    *,
+    context: str | None = None,
+    logger: logging.Logger | None = None,
+) -> str:
+    """Log and return the canonical legacy Codex TUI tracking retirement warning.
+
+    Parameters
+    ----------
+    context:
+        Optional short operational context appended to the canonical warning text.
+    logger:
+        Optional logger instance to emit the warning on. Defaults to this module's logger.
+
+    Returns
+    -------
+    str
+        The exact warning text logged for operator surfacing.
+    """
+
+    cleaned_context = context.strip() if context is not None else ""
+    message = (
+        f"{CODEX_LEGACY_TUI_TRACKING_WARNING} ({cleaned_context})"
+        if cleaned_context
+        else CODEX_LEGACY_TUI_TRACKING_WARNING
+    )
+    (logger or _LOGGER).warning("%s", message)
+    return message
 
 
 def gateway_backend_capabilities(backend: BackendKind) -> GatewayBackendCapabilities:
@@ -134,6 +235,7 @@ def validate_mode_binding(tool: str, mode: RunMode, backend: BackendKind) -> Non
     if mode_for_backend(backend) == mode and (
         _TOOL_MODE_BACKENDS.get(tool, {}).get(mode) == backend
         or tool in _COMPATIBILITY_TUI_TOOLS.get(backend, ())
+        or tool in _LEGACY_TUI_TOOLS.get(backend, ())
     ):
         return
     raise ValueError(f"Tool {tool!r}, mode {mode!r}, and backend {backend!r} do not agree.")
@@ -145,8 +247,29 @@ def resolve_run_mode(
     mode: RunMode | None = None,
     backend: BackendKind | None = None,
     entrypoint: RunModeEntrypoint = "runtime",
+    env: Mapping[str, str] | None = None,
 ) -> RunModeSelection:
-    """Resolve a mode or explicit backend against the qualified launch matrix."""
+    """Resolve a mode or explicit backend against the qualified launch matrix.
+
+    Parameters
+    ----------
+    tool:
+        Managed tool identifier (for example ``"codex"``, ``"claude"``, ``"hermes"``).
+    mode:
+        Optional explicit run mode override.
+    backend:
+        Optional explicit backend override.
+    entrypoint:
+        Birth surface selecting the default mode when ``mode`` and ``backend`` are omitted.
+    env:
+        Optional environment mapping checked for ``HOUMAO_CODEX_LEGACY_TUI_TRACKING``.
+        Defaults to ``os.environ``.
+
+    Returns
+    -------
+    RunModeSelection
+        Qualified tool, mode, backend, and expected human surface kind.
+    """
 
     tool_modes = _TOOL_MODE_BACKENDS.get(tool)
     if tool_modes is None:
@@ -166,6 +289,10 @@ def resolve_run_mode(
                 f"Requested mode {mode!r} conflicts with backend {backend!r} "
                 f"in mode {backend_mode!r}."
             )
+        if is_legacy_codex_tui_backend(tool, backend):
+            if not is_codex_legacy_tui_tracking_enabled(env):
+                raise LaunchPlanError(codex_legacy_tui_tracking_rejection_message(action="launch"))
+            emit_codex_legacy_tui_tracking_warning(context="explicit backend selection")
         mode = backend_mode
     if mode is None:
         if tool == "dsh":
@@ -174,7 +301,13 @@ def resolve_run_mode(
             mode = "service"
         else:
             mode = "tui" if entrypoint == "project" else "headless"
-    selected_backend = backend if backend is not None else tool_modes.get(mode)
+    if backend is not None:
+        selected_backend: BackendKind | None = backend
+    elif tool == "codex" and mode == "tui" and is_codex_legacy_tui_tracking_enabled(env):
+        emit_codex_legacy_tui_tracking_warning(context="environment fallback")
+        selected_backend = "local_interactive"
+    else:
+        selected_backend = tool_modes.get(mode)
     if selected_backend is None:
         supported_modes = ", ".join(tool_modes)
         raise LaunchPlanError(

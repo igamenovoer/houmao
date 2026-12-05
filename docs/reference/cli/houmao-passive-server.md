@@ -122,18 +122,18 @@ All maintained agent routes live under `/houmao/`. Root health is available at `
 
 ### Passive Agent Observation
 
-These routes select a native observation source from the agent's recorded mode and verified surface. Headless state reads active worker and exit evidence from the owner. Web state uses the bound native browser session. Service state uses native connection and request evidence supplied by the service adapter. Only a verified terminal UI supplies terminal diagnostics.
+These routes select a native observation source from the agent's recorded mode and verified surface. Headless state reads active worker and exit evidence from the owner. Web state uses the bound native browser session. Service state uses native connection and request evidence supplied by the service adapter. Structured TUI backends (`codex_app_server_tui` and `hermes_tui`) report native control observation (`source: "tui_native"`) with independent `terminal_attachment` (`attached`, `detached`, or `unverified`) without attaching a terminal screen-scraping observer. Only parser-backed terminal UIs (such as Claude or Kimi, or a pre-existing or `HOUMAO_CODEX_LEGACY_TUI_TRACKING`-forced legacy Codex `local_interactive` agent, which emits a retirement warning) install `AgentTuiObserver` and supply terminal-parser diagnostics.
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/houmao/agents/{agent_ref}/state` | Compact observation for the recorded mode. |
-| `GET` | `/houmao/agents/{agent_ref}/state/detail` | Canonical raw TUI detail or structured headless, service, or Web detail. |
-| `GET` | `/houmao/agents/{agent_ref}/history` | Recent native Web or TUI observations. |
+| `GET` | `/houmao/agents/{agent_ref}/state/detail` | Canonical raw TUI detail or structured native TUI, headless, service, or Web detail. |
+| `GET` | `/houmao/agents/{agent_ref}/history` | Recent native Web or parser-backed TUI observations. |
 | `GET` | `/houmao/agents/{agent_ref}/managed-state` | Curated managed-agent summary with operation capabilities and available control evidence. |
-| `GET` | `/houmao/agents/{agent_ref}/managed-state/detail` | Detail discriminated by `detail.transport`. The TUI detail links to the raw route. |
+| `GET` | `/houmao/agents/{agent_ref}/managed-state/detail` | Detail discriminated by `detail.transport` (structured TUI uses `native_tui`; parser-backed TUI uses `tui` and links to the raw route). |
 | `GET` | `/houmao/agents/{agent_ref}/managed-history` | History from a supported mode-specific source. |
 
-In a managed summary, `capabilities.operations` lists the available operation kinds, while `control` reports their current evidence. A verified TUI can expose `send_keys`. Headless, Web, and service capabilities omit it. An operation can be supported while the current agent is busy or its native connection is unavailable.
+In a managed summary, `capabilities.operations` lists the available operation kinds, while `control` reports their current evidence. Only a parser-backed TUI exposes `send_keys`; structured TUI (`codex_app_server_tui`, `hermes_tui`), headless, Web, and service capabilities omit it. An operation can be supported while the current agent is busy or its native connection is unavailable.
 
 A service response can report a live owner and an unavailable native connection at the same time. The following excerpt shows a stale service observation after a connection loss. Only a fresh, available native observation can report prompt readiness.
 
@@ -172,12 +172,12 @@ Gateway routes forward operations to the selected live listener. A new launch se
 | `POST` | `/houmao/agents/{agent_ref}/gateway/work-requests` | Submit quoted, attributed work. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/interrupt` | Submit an immediate or queued interrupt. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/prompt` | Submit a prompt through live-gateway control. |
-| `POST` | `/houmao/agents/{agent_ref}/gateway/control/send-keys` | Send raw gateway control input. |
+| `POST` | `/houmao/agents/{agent_ref}/gateway/control/send-keys` | Send raw gateway control input (parser-backed TUI only; rejected on structured TUI, headless, service, and Web agents). |
 | `GET` | `/houmao/agents/{agent_ref}/gateway/control/headless/state` | Inspect live headless control posture through the gateway. |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/control/headless/next-prompt-session` | Set the next headless prompt-session selector through the gateway. |
-| `GET` | `/houmao/agents/{agent_ref}/gateway/tui/state` | Gateway-owned TUI state. |
-| `GET` | `/houmao/agents/{agent_ref}/gateway/tui/history` | Gateway-owned TUI state history. |
-| `POST` | `/houmao/agents/{agent_ref}/gateway/tui/note-prompt` | Record explicit prompt provenance on the gateway tracker. |
+| `GET` | `/houmao/agents/{agent_ref}/gateway/tui/state` | Gateway-owned parser TUI state (returns HTTP 501 on structured TUI backends such as `codex_app_server_tui` and `hermes_tui`). |
+| `GET` | `/houmao/agents/{agent_ref}/gateway/tui/history` | Gateway-owned parser TUI state history (returns HTTP 501 on structured TUI backends). |
+| `POST` | `/houmao/agents/{agent_ref}/gateway/tui/note-prompt` | Record explicit prompt provenance on the gateway parser tracker (returns HTTP 501 on structured TUI backends). |
 
 Native-home and refresh projections use the shared [native refresh contracts](../gateway/operations/native-refresh.md). GET preserves normal pending/unknown observations as HTTP 200. POST preserves typed no-op, automatic, confirmed, busy, restart-required, unsupported, partial, and uncertain outcomes, including already-applied effects and native-only diagnostics. It accepts only `schema_version` and an optional finite positive `timeout_seconds` up to 120 seconds (default 30). A missing or unreachable gateway returns HTTP 502. The passive server makes no local freshness decision, reads no native home material, and performs no automatic attachment, relaunch, replacement process, or retry.
 

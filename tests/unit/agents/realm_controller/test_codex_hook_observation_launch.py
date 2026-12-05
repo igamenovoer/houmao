@@ -25,6 +25,7 @@ from houmao.agents.realm_controller.launch_plan import (
 )
 from houmao.agents.realm_controller.loaders import load_role_package
 from houmao.agents.realm_controller.models import LaunchPlan, RoleInjectionPlan
+from houmao.agents.realm_controller.run_modes import CODEX_LEGACY_TUI_TRACKING_ENV_VAR
 from houmao.hook_observation.codex_hooks_generator import render_hooks_state_toml
 from houmao.hook_observation.install import (
     CODEX_CONFIG_FILENAME,
@@ -39,6 +40,13 @@ from houmao.hook_observation.settings_generator import TOKEN_ENV_VAR
 
 FLAG = HOOK_OBSERVATION_CODEX_ENV_FLAG
 CLAUDE_FLAG = HOOK_OBSERVATION_CLAUDE_ENV_FLAG
+
+
+@pytest.fixture(autouse=True)
+def _enable_codex_legacy_tui_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex hook observation is scoped to env-gated legacy local_interactive sessions."""
+
+    monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
 
 
 def _write(path: Path, text: str) -> None:
@@ -224,7 +232,7 @@ def test_codex_unattended_synthesis_keeps_the_pretrust_block(
         return subprocess.CompletedProcess(
             args=command,
             returncode=0,
-            stdout="codex-cli 0.162.1",
+            stdout="codex-cli 0.170.0",
             stderr="",
         )
 
@@ -269,7 +277,7 @@ def test_codex_unattended_relaunch_repairs_the_rerendered_pretrust_block(
         return subprocess.CompletedProcess(
             args=command,
             returncode=0,
-            stdout="codex-cli 0.162.1",
+            stdout="codex-cli 0.170.0",
             stderr="",
         )
 

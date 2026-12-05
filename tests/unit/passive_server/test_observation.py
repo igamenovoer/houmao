@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+import logging
 from pathlib import Path
 from unittest.mock import Mock, patch
+import warnings
 
 import pytest
 
 from houmao.agents.realm_controller.backends.tmux_runtime import TmuxCommandError, TmuxPaneRecord
 from houmao.agents.realm_controller.native_surface import TerminalNativeSurfaceV1
+from houmao.agents.realm_controller.run_modes import CODEX_LEGACY_TUI_TRACKING_WARNING
 from houmao.execution.tmux import TmuxCommandResult, TmuxServer, tmux_server_scope
 from houmao.passive_server.config import PassiveServerConfig
 from houmao.passive_server.discovery import (
@@ -31,6 +34,7 @@ from houmao.server.models import HoumaoErrorDetail, HoumaoParsedSurface
 from houmao.server.tui.parser import OfficialParseResult
 from houmao.server.tui.process import PaneProcessInspection
 from houmao.server.tui.transport import ResolvedTmuxTarget
+from houmao.shared_tui_tracking.registry import DetectorProfileRegistry
 from tests.unit.passive_server.test_discovery import _make_record
 
 
@@ -561,6 +565,132 @@ class TestObservationServiceReconciliation:
         new = svc.get_observer(record.agent_id, generation_id=agent.record.generation_id)
         assert new is not None and new is not old
         assert new.m_tmux_socket_path == "/example/new.sock"
+
+    def test_codex_app_server_tui_never_creates_or_retains_tui_observer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Skip AgentTuiObserver creation and remove any stale observer for codex_app_server_tui."""
+
+        config = PassiveServerConfig(runtime_root=tmp_path)
+        svc = TuiObservationService(discovery=RegistryDiscoveryService(config), config=config)
+        native_record = _make_record(
+            agent_id="codex-1",
+            agent_name="HOUMAO-codex",
+            session_name="HOUMAO-codex-1",
+            tool="codex",
+            backend="codex_app_server_tui",
+            native_surface=TerminalNativeSurfaceV1(
+                tmux_session_name="HOUMAO-codex-1", pane_id="%5"
+            ),
+        )
+        native_agent = DiscoveredAgent(
+            record=native_record,
+            summary=_summary_from_record(native_record),
+            observed_tool_version="0.173.0",
+        )
+        tracker = Mock(side_effect=AssertionError("codex_app_server_tui must bypass parser"))
+        monkeypatch.setattr("houmao.passive_server.observation.AgentTuiObserver", tracker)
+
+        svc._reconcile_observers([native_agent])
+        assert svc.get_observer("codex-1") is None
+        tracker.assert_not_called()
+
+        svc._reconcile_observers([])
+        assert svc.get_observer("codex-1") is None
+        tracker.assert_not_called()
+
+    @pytest.mark.parametrize("backend", ["codex_app_server_tui", "hermes_tui"])
+    def test_agent_tui_observer_rejects_structured_native_tui_backends(self, backend: str) -> None:
+        """Refuse direct AgentTuiObserver construction for structured native TUI backends."""
+
+        with (
+            warnings.catch_warnings(record=True) as caught_warnings,
+            patch.object(DetectorProfileRegistry, "resolve") as resolve_mock,
+        ):
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match=backend):
+                AgentTuiObserver(
+                    agent_id="structured-1",
+                    agent_name="HOUMAO-structured",
+                    tool="codex" if backend == "codex_app_server_tui" else "hermes",
+                    session_name="HOUMAO-structured-1",
+                    observed_version="0.173.0",
+                    backend=backend,
+                    tmux_socket_path="/example/owner.sock",
+                )
+
+        resolve_mock.assert_not_called()
+        assert not caught_warnings
+
+    def test_legacy_codex_local_interactive_logs_retirement_warning_and_serves_state(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Log a retirement warning when attaching AgentTuiObserver to legacy Codex TUI."""
+
+        config = PassiveServerConfig(runtime_root=tmp_path)
+        svc = TuiObservationService(discovery=RegistryDiscoveryService(config), config=config)
+        legacy_record = _make_record(
+            agent_id="codex-legacy-1",
+            agent_name="HOUMAO-codex-legacy",
+            session_name="HOUMAO-codex-legacy-1",
+            tool="codex",
+            backend="local_interactive",
+            native_surface=TerminalNativeSurfaceV1(
+                tmux_session_name="HOUMAO-codex-legacy-1", pane_id="%6"
+            ),
+        )
+        legacy_agent = DiscoveredAgent(
+            record=legacy_record,
+            summary=_summary_from_record(legacy_record),
+            observed_tool_version="0.173.0",
+        )
+
+        caplog.set_level(logging.WARNING, logger="houmao.passive_server.observation")
+        with pytest.warns(DeprecationWarning, match="codex_app_server_tui"):
+            svc._reconcile_observers([legacy_agent])
+
+        observer = svc.get_observer("codex-legacy-1")
+        assert observer is not None
+        observation_warnings = [
+            record
+            for record in caplog.records
+            if record.name == "houmao.passive_server.observation"
+        ]
+        assert len(observation_warnings) == 1
+        assert CODEX_LEGACY_TUI_TRACKING_WARNING in observation_warnings[0].getMessage()
+        assert "codex-legacy-1" in observation_warnings[0].getMessage()
+
+        # Subsequent reconciliation for the unchanged legacy agent reuses the observer silently.
+        caplog.clear()
+        svc._reconcile_observers([legacy_agent])
+        assert svc.get_observer("codex-legacy-1") is observer
+        assert not caplog.records
+
+        # Read-only state inspection continues working normally.
+        state = observer.current_state()
+        assert state.agent_id == "codex-legacy-1"
+        assert state.agent_name == "HOUMAO-codex-legacy"
+
+        # Replacing the legacy agent with codex_app_server_tui removes the parser observer.
+        upgraded_record = _make_record(
+            agent_id="codex-legacy-1",
+            agent_name="HOUMAO-codex-legacy",
+            session_name="HOUMAO-codex-legacy-1",
+            tool="codex",
+            backend="codex_app_server_tui",
+            native_surface=TerminalNativeSurfaceV1(
+                tmux_session_name="HOUMAO-codex-legacy-1", pane_id="%6"
+            ),
+        )
+        upgraded_agent = DiscoveredAgent(
+            record=upgraded_record,
+            summary=_summary_from_record(upgraded_record),
+            observed_tool_version="0.173.0",
+        )
+        svc._reconcile_observers([upgraded_agent])
+        assert svc.get_observer("codex-legacy-1") is None
 
 
 class TestObservationServicePollLoop:

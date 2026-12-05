@@ -63,6 +63,7 @@ _SERVICE_JOURNAL_READERS = {
     "kimi_acp": ("kimi-native-turn.json", read_kimi_service_usage),
     "kimi_web": ("kimi-native-turn.json", read_kimi_service_usage),
     "codex_app_server": ("codex-native-turn.json", read_codex_service_usage),
+    "codex_app_server_tui": ("codex-native-turn.json", read_codex_service_usage),
 }
 _TOKEN_FIELDS = (
     "input_tokens",
@@ -331,6 +332,8 @@ class UsageService:
         self.m_service_incarnation = incarnation if isinstance(incarnation, str) else None
         metadata = plan.get("metadata")
         mode_options = metadata.get(self.m_backend) if isinstance(metadata, dict) else None
+        if not isinstance(mode_options, dict) and self.m_backend == "codex_app_server_tui":
+            mode_options = metadata.get("codex_app_server") if isinstance(metadata, dict) else None
         version = mode_options.get("detected_version") if isinstance(mode_options, dict) else None
         self.m_service_tool_version = version if isinstance(version, str) else None
         workspace = payload.get("working_directory")

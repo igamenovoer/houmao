@@ -84,7 +84,7 @@ while (frame := receive()) is not None:
         if os.environ.get("HOUMAO_PEER_REJECT_INIT"):
             send({"id": frame["id"], "error": {"code": -32603, "message": "private peer detail"}})
             continue
-        agent = "houmao/" + os.environ.get("HOUMAO_PEER_VERSION", "0.169.0")
+        agent = "houmao/" + os.environ.get("HOUMAO_PEER_VERSION", "0.170.0")
         reply(frame, {"userAgent": os.environ.get("HOUMAO_PEER_AGENT", agent),
                       "codexHome": os.environ.get("HOUMAO_PEER_HOME", str(home)),
                       "platformFamily": "unix", "platformOs": "linux"})
@@ -131,7 +131,7 @@ while (frame := receive()) is not None:
         rollout.parent.mkdir(exist_ok=True)
         if not rollout.exists():
             rollout.write_text(json.dumps({"type": "session_meta", "payload": {
-                "id": thread, "cwd": os.getcwd(), "cli_version": "0.169.0",
+                "id": thread, "cwd": os.getcwd(), "cli_version": "0.170.0",
             }}) + "\\n")
         turn_index += 1
         turn = "00000000-0000-4000-8001-" + f"{turn_index:012}"
@@ -225,7 +225,7 @@ def peer_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServiceOwner
         },
         metadata={
             "codex_app_server": {
-                "detected_version": "0.169.0",
+                "detected_version": "0.170.0",
                 "operator_prompt_mode": "unattended",
                 "permissions": {
                     "approval_policy": "never",
@@ -269,7 +269,12 @@ def _operation(
 
 @pytest.mark.parametrize(
     ("detected_version", "peer_version"),
-    [("0.169.0", "0.169.0"), ("0.171.0", "0.171.0"), ("0.171.0rc1", "0.171.0-rc.1")],
+    [
+        ("0.170.0", "0.170.0"),
+        ("0.171.0", "0.171.0"),
+        ("0.171.0rc1", "0.171.0-rc.1"),
+        ("0.173.0", "0.173.0"),
+    ],
 )
 def test_app_server_correlates_early_and_late_notifications_on_one_process(
     peer_config: ServiceOwnerConfig, detected_version: str, peer_version: str
@@ -526,8 +531,8 @@ def test_app_server_pre_response_event_capacity_fails_closed(
 @pytest.mark.parametrize(
     ("env", "failed_check"),
     [
-        ({"HOUMAO_PEER_VERSION": "0.168.0"}, "peer version"),
-        ({"HOUMAO_PEER_VERSION": "0.170.0"}, "peer version"),
+        ({"HOUMAO_PEER_VERSION": "0.169.0"}, "peer version"),
+        ({"HOUMAO_PEER_VERSION": "0.171.0"}, "peer version"),
         ({"HOUMAO_PEER_AGENT": "houmao/private peer detail"}, "invalid user agent"),
         ({"HOUMAO_PEER_HOME": "/private/peer/path"}, "selected private home"),
         ({"HOUMAO_PEER_REJECT_INIT": "yes"}, "native initialize request"),
@@ -545,13 +550,16 @@ def test_app_server_incompatible_handshake_refuses_thread_traffic(
     assert not (wrong.root / "codex-app-server-binding.json").exists()
 
 
-def test_app_server_below_minimum_does_not_open_transport(peer_config: ServiceOwnerConfig) -> None:
+@pytest.mark.parametrize("detected_version", ["0.168.0", "0.169.0", "0.170.0rc1", "invalid"])
+def test_app_server_below_minimum_does_not_open_transport(
+    peer_config: ServiceOwnerConfig, detected_version: str
+) -> None:
     wrong = peer_config.model_copy(
         update={
             "metadata": {
                 "codex_app_server": {
                     **peer_config.metadata["codex_app_server"],
-                    "detected_version": "0.168.0",
+                    "detected_version": detected_version,
                 }
             }
         }

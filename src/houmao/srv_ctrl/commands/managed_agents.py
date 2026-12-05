@@ -72,6 +72,7 @@ from houmao.agents.model_selection import ModelConfig, normalize_model_config
 from houmao.agents.realm_controller.agent_identity import normalize_agent_identity_name
 from houmao.agents.realm_controller.backends.kimi_web import KimiWebSession
 from houmao.agents.realm_controller.backends.service_runtime import ManagedServiceSession
+from houmao.agents.realm_controller.backends.codex_app_server_tui import CodexAppServerTuiSession
 from houmao.agents.realm_controller.managed_control import validate_optional_service_timeout
 from houmao.agents.realm_controller.backends.hermes_tui import (
     HermesTuiSession,
@@ -126,6 +127,7 @@ from houmao.mailbox.services import (
     build_gateway_mailbox_adapter,
 )
 from houmao.agents.realm_controller.gateway_client import GatewayClient, GatewayEndpoint
+from houmao.agents.realm_controller.gateway_relaunch import ensure_legacy_codex_relaunch_allowed
 from houmao.agents.realm_controller.owner_admission import (
     OwnerAdmissionError,
     guard_owner_operation,
@@ -226,11 +228,17 @@ from houmao.agents.realm_controller.runtime import (
     resume_stopped_runtime_session,
 )
 from houmao.agents.realm_controller.models import (
+    BackendKind,
     RelaunchChatSessionSelection,
     SessionControlResult,
 )
 from houmao.agents.realm_controller.managed_control import (
     MANAGED_STRUCTURED_TUI_BACKENDS,
+)
+from houmao.agents.realm_controller.run_modes import (
+    CODEX_LEGACY_TUI_TRACKING_WARNING,
+    emit_codex_legacy_tui_tracking_warning,
+    is_legacy_codex_tui_backend,
 )
 from houmao.agents.realm_controller.manifest import (
     default_manifest_path,
@@ -2763,7 +2771,7 @@ def prompt_managed_agent(
     generation = controller.require_managed_control_owner().registry_generation_id
     request_id = uuid.uuid4().hex
     backend = controller.backend_session
-    if isinstance(backend, (ManagedServiceSession, DshWebSession)):
+    if isinstance(backend, (ManagedServiceSession, CodexAppServerTuiSession, DshWebSession)):
         pass
     elif isinstance(backend, KimiWebSession):
         if validated_inactivity_timeout is not None:
@@ -2807,7 +2815,10 @@ def prompt_managed_agent(
         )
     guarded = (
         backend
-        if isinstance(backend, (HeadlessInteractiveSession, ManagedServiceSession))
+        if isinstance(
+            backend,
+            (HeadlessInteractiveSession, ManagedServiceSession, CodexAppServerTuiSession),
+        )
         else None
     )
     if guarded is not None:
@@ -2831,6 +2842,8 @@ def prompt_managed_agent(
             turn_timeout_seconds=validated_turn_timeout,
             inactivity_timeout_seconds=validated_inactivity_timeout,
         )
+    except OwnerAdmissionError as exc:
+        raise click.ClickException(str(exc)) from None
     except BackendExecutionError:
         result = (
             backend.m_last_run_result if isinstance(backend, HeadlessInteractiveSession) else None
@@ -2930,6 +2943,8 @@ def interrupt_managed_agent(
     if isinstance(controller.backend_session, HermesTuiSession):
         with controller.execution_scope():
             result = controller.backend_session.interrupt_bare_admission()
+    elif isinstance(controller.backend_session, CodexAppServerTuiSession):
+        result = controller.interrupt()
     elif capabilities.mode == "headless" and manifest.backend != "hermes_headless":
         generation = manifest.registry_generation_id
         assert generation is not None
@@ -2953,6 +2968,98 @@ def interrupt_managed_agent(
     )
 
 
+def _target_tool_and_backend(target: ManagedAgentTarget) -> tuple[str | None, str | None]:
+    """Return the recorded tool and backend for one resolved managed-agent target."""
+
+    tool: str | None = None
+    backend: str | None = None
+    if target.controller is not None:
+        launch_plan = getattr(target.controller, "launch_plan", None)
+        if launch_plan is not None:
+            plan_tool = getattr(launch_plan, "tool", None)
+            plan_backend = getattr(launch_plan, "backend", None)
+            if isinstance(plan_tool, str) and plan_tool:
+                tool = plan_tool
+            if isinstance(plan_backend, str) and plan_backend:
+                backend = plan_backend
+    if target.record is not None:
+        record_identity = getattr(target.record, "identity", None)
+        if record_identity is not None:
+            record_tool = getattr(record_identity, "tool", None)
+            record_backend = getattr(record_identity, "backend", None)
+            if tool is None and isinstance(record_tool, str) and record_tool:
+                tool = record_tool
+            if backend is None and isinstance(record_backend, str) and record_backend:
+                backend = record_backend
+    if tool is None and target.identity.tool:
+        tool = target.identity.tool
+    if backend is None and target.identity.backend:
+        backend = target.identity.backend
+    return tool, backend
+
+
+def _dedupe_operator_warnings(warnings: Sequence[str]) -> tuple[str, ...]:
+    """Deduplicate warning lines, collapsing repeated legacy-Codex notices with context suffixes."""
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for warning in warnings:
+        text = warning.strip()
+        if not text:
+            continue
+        key = (
+            CODEX_LEGACY_TUI_TRACKING_WARNING
+            if text.startswith(CODEX_LEGACY_TUI_TRACKING_WARNING)
+            else text
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return tuple(result)
+
+
+def _collect_controller_warnings(
+    controller: object, *, extra: str | None = None
+) -> tuple[str, ...]:
+    """Collect and drain any distinct startup or operation warnings from one controller."""
+
+    warnings: list[str] = []
+    if isinstance(extra, str) and extra.strip():
+        warnings.append(extra.strip())
+    raw_startup = getattr(controller, "startup_warnings", ())
+    if isinstance(raw_startup, (tuple, list)):
+        warnings.extend(
+            item.strip() for item in raw_startup if isinstance(item, str) and item.strip()
+        )
+    consume = getattr(controller, "consume_operation_warnings", None)
+    if callable(consume):
+        raw_ops = consume()
+        if isinstance(raw_ops, (tuple, list)):
+            warnings.extend(
+                item.strip() for item in raw_ops if isinstance(item, str) and item.strip()
+            )
+    return _dedupe_operator_warnings(warnings)
+
+
+def _surface_operator_warnings(warnings: Sequence[str]) -> None:
+    """Write distinct non-empty deprecation or operational warnings to stderr."""
+
+    for text in _dedupe_operator_warnings(warnings):
+        click.echo(f"Warning: {text}", err=True)
+
+
+def _is_legacy_codex_target(target: ManagedAgentTarget) -> bool:
+    """Return whether one resolved target uses deprecated Codex `local_interactive` tracking."""
+
+    tool, backend = _target_tool_and_backend(target)
+    return (
+        tool is not None
+        and backend is not None
+        and is_legacy_codex_tui_backend(tool, cast(BackendKind, backend))
+    )
+
+
 def stop_managed_agent(target: ManagedAgentTarget) -> HoumaoManagedAgentActionResponse:
     """Stop one managed agent through the resolved control path."""
 
@@ -2961,11 +3068,20 @@ def stop_managed_agent(target: ManagedAgentTarget) -> HoumaoManagedAgentActionRe
     if target.mode == "executor":
         response = _executor_model(target, "stop", HoumaoManagedAgentActionResponse)
         assert target.executor_locator is not None
+        if _is_legacy_codex_target(target):
+            _surface_operator_warnings(
+                (emit_codex_legacy_tui_tracking_warning(context="managed agent stop"),)
+            )
         return response.model_copy(update={"execution_context": target.executor_locator.binding})
 
     if target.mode == "server":
         assert target.client is not None
-        return pair_request(target.client.stop_managed_agent, target.agent_ref)
+        response = pair_request(target.client.stop_managed_agent, target.agent_ref)
+        if _is_legacy_codex_target(target):
+            _surface_operator_warnings(
+                (emit_codex_legacy_tui_tracking_warning(context="managed agent stop"),)
+            )
+        return response
 
     if target.mode in {"local_degraded", "local_stale"}:
         assert target.record is not None
@@ -3010,6 +3126,10 @@ def stop_managed_agent(target: ManagedAgentTarget) -> HoumaoManagedAgentActionRe
             manifest_path=manifest_path,
             session_root=session_root,
         )
+    warnings = _collect_controller_warnings(controller)
+    if not warnings and _is_legacy_codex_target(target):
+        warnings = (emit_codex_legacy_tui_tracking_warning(context="managed agent stop"),)
+    _surface_operator_warnings(warnings)
     detail = result.detail
     if result.status != "ok":
         detail = _format_stop_failure_guidance(
@@ -3261,6 +3381,10 @@ def _stop_degraded_or_stale_local_managed_agent(
             manifest_path=manifest_path,
             session_root=session_root,
         )
+    if is_legacy_codex_tui_backend(record.identity.tool, record.identity.backend):
+        _surface_operator_warnings(
+            (emit_codex_legacy_tui_tracking_warning(context="managed agent stop"),)
+        )
     return HoumaoManagedAgentActionResponse(
         success=True,
         tracked_agent_id=target.identity.tracked_agent_id,
@@ -3291,6 +3415,17 @@ def relaunch_managed_agent(
         assert target.executor_locator is not None
         return response.model_copy(update={"execution_context": target.executor_locator.binding})
 
+    target_tool, target_backend = _target_tool_and_backend(target)
+    legacy_relaunch_warning: str | None = None
+    if target_tool is not None and target_backend is not None:
+        try:
+            legacy_relaunch_warning = ensure_legacy_codex_relaunch_allowed(
+                target_tool,
+                cast(BackendKind, target_backend),
+            )
+        except SessionManifestError as exc:
+            raise click.ClickException(str(exc)) from exc
+
     if target.record is not None and target.record.identity.tool == "hermes":
         try:
             saved = load_registry_mode_authority(target.record)
@@ -3308,6 +3443,7 @@ def relaunch_managed_agent(
         return _relaunch_degraded_or_stale_local_managed_agent(
             target,
             relaunch_chat_session=relaunch_chat_session,
+            extra_warning=legacy_relaunch_warning,
         )
 
     if target.mode == "server":
@@ -3353,10 +3489,15 @@ def relaunch_managed_agent(
                 else controller.relaunch()
             )
         )
+    except SessionManifestError as exc:
+        raise click.ClickException(str(exc)) from exc
     except OwnerAdmissionError as exc:
         return HoumaoManagedAgentActionResponse(
             success=False, tracked_agent_id=tracked_agent_id, detail=str(exc)
         )
+    _surface_operator_warnings(
+        _collect_controller_warnings(controller, extra=legacy_relaunch_warning)
+    )
     return HoumaoManagedAgentActionResponse(
         success=result.status == "ok",
         tracked_agent_id=tracked_agent_id,
@@ -3368,6 +3509,7 @@ def _relaunch_degraded_or_stale_local_managed_agent(
     target: ManagedAgentTarget,
     *,
     relaunch_chat_session: RelaunchChatSessionSelection | None,
+    extra_warning: str | None = None,
 ) -> HoumaoManagedAgentActionResponse:
     """Relaunch a local tmux-backed managed agent whose tmux authority is degraded or stale."""
 
@@ -3399,7 +3541,11 @@ def _relaunch_degraded_or_stale_local_managed_agent(
             "`houmao-mgr project agents launch ...` for a project-backed fresh launch."
         ) from exc
 
-    result = controller.revive_stopped_session(chat_session=relaunch_chat_session)
+    try:
+        result = controller.revive_stopped_session(chat_session=relaunch_chat_session)
+    except SessionManifestError as exc:
+        raise click.ClickException(str(exc)) from exc
+    _surface_operator_warnings(_collect_controller_warnings(controller, extra=extra_warning))
     return HoumaoManagedAgentActionResponse(
         success=result.status == "ok",
         tracked_agent_id=target.identity.tracked_agent_id,

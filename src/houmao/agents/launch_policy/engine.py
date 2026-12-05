@@ -57,6 +57,7 @@ _SUPPORTED_BACKENDS: tuple[LaunchSurface, ...] = (
     "raw_launch",
     "codex_headless",
     "codex_app_server",
+    "codex_app_server_tui",
     "claude_headless",
     "kimi_headless",
     "kimi_acp",
@@ -106,7 +107,27 @@ def resolve_launch_policy(request: LaunchPolicyRequest) -> LaunchPolicyResult:
     provenance = None
     mode = request.requested_operator_prompt_mode or "unattended"
     if mode == "unattended":
-        detected_version = detect_tool_version(executable=request.executable)
+        try:
+            detected_version = detect_tool_version(executable=request.executable)
+        except LaunchPolicyError as exc:
+            candidates = _candidate_strategies(
+                tool=request.tool,
+                backend=request.backend,
+                operator_prompt_mode=mode,
+            )
+            reason = str(exc)
+            if candidates:
+                requirements = ", ".join(
+                    item.supported_versions.to_payload() for item in candidates
+                )
+                reason = f"{reason} (requires a release or RC matching {requirements})"
+            raise LaunchPolicyCompatibilityError(
+                tool=request.tool,
+                backend=request.backend,
+                detected_version="unknown",
+                requested_operator_prompt_mode=mode,
+                reason=reason,
+            ) from exc
         strategy, selection_source = resolve_strategy(
             request=replace(request, requested_operator_prompt_mode=mode),
             detected_version=detected_version,
@@ -300,7 +321,7 @@ def _as_is_actions(
             hooks = ("claude.apply_permission_mode",)
         elif request.tool == "codex":
             hooks = ("codex.apply_runtime_permissions",)
-            if request.backend != "codex_app_server":
+            if request.backend not in {"codex_app_server", "codex_app_server_tui"}:
                 hooks += ("codex.append_unattended_cli_overrides",)
         elif request.tool == "kimi" and request.backend == "raw_launch":
             hooks = ("kimi.project_tui_permission",)
@@ -399,6 +420,22 @@ def resolve_strategy(
             reason=f"Launch policy resolution is ambiguous: {strategy_ids}",
         )
     return matches[0], "registry"
+
+
+def _candidate_strategies(
+    *,
+    tool: str,
+    backend: LaunchSurface,
+    operator_prompt_mode: OperatorPromptMode,
+) -> list[LaunchPolicyStrategy]:
+    """Return packaged strategies matching one tool, backend, and prompt mode."""
+
+    return [
+        strategy
+        for document in load_registry_documents(tool=tool)
+        for strategy in document.strategies
+        if strategy.operator_prompt_mode == operator_prompt_mode and backend in strategy.backends
+    ]
 
 
 def packaged_tool_version_requirement(*, tool: str, backend: LaunchSurface) -> SupportedVersionSpec:

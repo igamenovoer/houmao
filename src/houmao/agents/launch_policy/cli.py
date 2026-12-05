@@ -272,6 +272,7 @@ def _parse_backend(raw_value: str) -> LaunchSurface:
         "raw_launch",
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "kimi_acp",

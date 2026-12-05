@@ -302,3 +302,28 @@ def test_explicit_unknown_client_version_retains_unqualified_raw_accounting(prov
     assert all(item.measurement_scope == "unknown" for item in usage)
     assert all(item.token_semantics.cached_input_included_in_input is None for item in usage)
     assert all(item.metadata["qualification"] == "unsupported_client_version" for item in usage)
+
+
+@pytest.mark.parametrize("version", ["0.170.0", "0.173.0"])
+def test_codex_0_170_plus_versions_are_qualified_for_native_usage(version: str) -> None:
+    """Qualify Codex 0.170.0 and 0.173.0 builds for request-level native usage accounting."""
+
+    adapter = UsageAdapter.from_provider("codex", "thread-1", provider_version=version)
+    observations = adapter.parse(
+        {
+            "type": "token_usage_record",
+            "payload": {
+                "response_id": "resp-1",
+                "turn_id": "turn-1",
+                "usage": {"input_tokens": 25, "output_tokens": 5, "cached_input_tokens": 10},
+            },
+        },
+        source_ref="native",
+    )
+    assert len(observations) == 1
+    assert observations[0].provider_version == version
+    assert observations[0].profile_id == f"codex-{version}-v1"
+    assert observations[0].measurement_scope == "request"
+    assert observations[0].token_semantics.cached_input_included_in_input is True
+    assert observations[0].values["input_tokens"] == 25
+    assert observations[0].values["output_tokens"] == 5

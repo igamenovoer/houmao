@@ -92,7 +92,7 @@ def _write_fake_codex(root: Path) -> Path:
     executable.write_text(
         "#!/bin/bash\n"
         'if [ "$1" = "--version" ]; then\n'
-        "  printf 'codex-cli 0.167.2\\n'\n"
+        "  printf 'codex-cli 0.173.0\\n'\n"
         "  exit 0\n"
         "fi\n"
         f"exec -a codex {shlex.quote(sys.executable)} {shlex.quote(str(program))}\n",
@@ -152,6 +152,7 @@ def detached_peers(
         pytest.skip("tmux, git, and houmao-mgr are required for managed fixture qualification")
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.setenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", "1")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     fixture_path = Path(__file__).resolve().parents[3] / "scripts/agents/test-fixtures"
     monkeypatch.syspath_prepend(str(fixture_path))
@@ -186,6 +187,7 @@ def detached_peers(
             private_env_path = root / "private-env.json"
             private_env = json.loads(private_env_path.read_text())
             private_env[HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR] = str(registry)
+            private_env["HOUMAO_CODEX_LEGACY_TUI_TRACKING"] = "1"
             prepare.write_json(private_env_path, private_env)
             launched = launch.launch_run(root)
             identity = launched["identity"]

@@ -10,12 +10,24 @@ from pathlib import Path
 
 import pytest
 
-from houmao.agents.launch_policy import apply_launch_policy, detect_tool_version
-from houmao.agents.launch_policy.engine import load_registry_documents, resolve_strategy
+from houmao.agents.launch_policy import (
+    apply_launch_policy,
+    detect_tool_version,
+    packaged_tool_version_requirement,
+    validate_packaged_tool_version,
+)
+from houmao.agents.launch_policy.cli import _parse_backend
+from houmao.agents.launch_policy.engine import (
+    load_registry_documents,
+    resolve_launch_policy,
+    resolve_strategy,
+)
 from houmao.agents.launch_policy import provider_hooks
 from houmao.agents.launch_policy.models import (
+    LaunchPolicyCompatibilityError,
     LaunchPolicyError,
     LaunchPolicyRequest,
+    LaunchSurface,
     SupportedVersionSpec,
     ToolVersion,
 )
@@ -72,7 +84,7 @@ def test_codex_unattended_strategy_supports_auth_json_fresh_home(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     workspace = tmp_path / "workspace"
     (workspace / ".git").mkdir(parents=True)
     home = tmp_path / "codex-home"
@@ -95,7 +107,7 @@ def test_codex_unattended_strategy_supports_auth_json_fresh_home(
     payload = _load_toml(home / "config.toml")
     assert result.provenance is not None
     assert result.provenance.selection_source == "registry"
-    assert result.provenance.selected_strategy_id == "codex-unattended-0.162-plus"
+    assert result.provenance.selected_strategy_id == "codex-unattended-0.170-plus"
     assert result.args == (
         '--config=approval_policy="never"',
         '--config=sandbox_mode="danger-full-access"',
@@ -115,7 +127,7 @@ def test_codex_unattended_strategy_supports_env_only_custom_provider(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     workspace = tmp_path / "workspace"
     (workspace / ".git").mkdir(parents=True)
     home = tmp_path / "codex-home"
@@ -150,7 +162,7 @@ wire_api = "responses"
 
     payload = _load_toml(home / "config.toml")
     assert result.provenance is not None
-    assert result.provenance.selected_strategy_id == "codex-unattended-0.162-plus"
+    assert result.provenance.selected_strategy_id == "codex-unattended-0.170-plus"
     assert "sk-test" not in " ".join(result.args)
     assert payload["model_provider"] == "yunwu-openai"
     assert "model" not in payload
@@ -164,7 +176,7 @@ def test_codex_unattended_strategy_preserves_explicit_model_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
@@ -196,7 +208,7 @@ def test_codex_projects_resolved_permission_settings_above_project_config(
 ) -> None:
     """Set both native precedence boundaries while preserving unrelated TOML."""
 
-    _stub_version(monkeypatch, output="codex-cli 0.169.0")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     workspace = tmp_path / "workspace"
     project_config = workspace / ".codex" / "config.toml"
     project_config.parent.mkdir(parents=True)
@@ -251,7 +263,7 @@ def test_codex_unattended_strategy_resolves_authored_permission_aliases(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
@@ -302,8 +314,8 @@ def test_codex_unattended_strategy_resolves_authored_permission_aliases(
         "--config=tui.show_tooltips=false",
     )
     assert result.permission_sources == {
-        "approval_policy": "strategy:codex-unattended-0.162-plus",
-        "sandbox_mode": "strategy:codex-unattended-0.162-plus",
+        "approval_policy": "strategy:codex-unattended-0.170-plus",
+        "sandbox_mode": "strategy:codex-unattended-0.170-plus",
     }
 
 
@@ -312,7 +324,7 @@ def test_reused_codex_home_restores_native_permission_baseline(
 ) -> None:
     """An as-is provider start discards earlier permission projections only."""
 
-    _stub_version(monkeypatch, output="codex-cli 0.169.0")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "home"
     home.mkdir()
     config = home / "config.toml"
@@ -367,7 +379,7 @@ def test_codex_unattended_strategy_rejects_api_key_only_without_provider_contrac
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "codex-home"
     home.mkdir()
 
@@ -663,7 +675,7 @@ def test_codex_provider_start_repairs_blank_owned_toml_via_atomic_replace(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
@@ -702,15 +714,28 @@ def test_codex_registry_declares_final_cli_config_override_hook() -> None:
 
     assert len(documents) == 1
     strategies = {item.strategy_id: item for item in documents[0].strategies}
-    strategy = strategies["codex-unattended-0.162-plus"]
+    assert set(strategies) == {
+        "codex-unattended-0.170-plus",
+        "codex-app-server-unattended-0.170-plus",
+    }
+    strategy = strategies["codex-unattended-0.170-plus"]
+    assert strategy.backends == ("raw_launch", "codex_headless", "cao_rest")
+    assert strategy.supported_versions.to_payload() == ">=0.170.0"
     assert any("--config" in note for note in strategy.minimal_inputs.notes)
     assert strategy.actions[-1].kind == "provider_hook.call"
     assert strategy.actions[-1].params == {"hook_id": "codex.append_unattended_cli_overrides"}
-    service = strategies["codex-app-server-unattended-0.169.0"]
-    assert service.backends == ("codex_app_server",)
-    assert service.supported_versions.to_payload() == ">=0.169.0"
+    service = strategies["codex-app-server-unattended-0.170-plus"]
+    assert service.backends == ("codex_app_server", "codex_app_server_tui")
+    assert service.supported_versions.to_payload() == ">=0.170.0"
+    assert service.system_prompt.method == "native_developer_instructions"
     assert service.system_prompt.owned_surface == "developerInstructions"
     assert all(action.params != strategy.actions[-1].params for action in service.actions)
+    assert [action.params["hook_id"] for action in service.actions] == [
+        "codex.validate_credential_readiness",
+        "codex.apply_runtime_permissions",
+        "codex.ensure_project_trust",
+        "codex.ensure_model_migration_state",
+    ]
 
 
 def test_kimi_registry_declares_native_home_system_prompt() -> None:
@@ -1137,7 +1162,7 @@ def test_unattended_strategy_override_is_transient(
             working_directory=tmp_path / "workspace",
             home_path=home,
             env={
-                "HOUMAO_LAUNCH_POLICY_OVERRIDE_STRATEGY": "codex-unattended-0.162-plus",
+                "HOUMAO_LAUNCH_POLICY_OVERRIDE_STRATEGY": "codex-unattended-0.170-plus",
             },
         )
     )
@@ -1201,7 +1226,7 @@ def test_codex_canonicalization_preserves_hook_config_overrides(
 ) -> None:
     """The owned-surface deny-list never strips launch-owned or caller hook config."""
 
-    _stub_version(monkeypatch, output="codex-cli 0.162.1")
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
     home = tmp_path / "codex-home"
     home.mkdir()
     (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
@@ -1273,7 +1298,7 @@ def test_codex_registry_documents_hook_observation_owned_surfaces() -> None:
     strategy = next(
         item
         for item in documents[0].strategies
-        if item.strategy_id == "codex-unattended-0.162-plus"
+        if item.strategy_id == "codex-unattended-0.170-plus"
     )
     owned = {spec.path: spec.keys for spec in strategy.owned_paths}
     config_keys = owned["config.toml"]
@@ -1283,7 +1308,7 @@ def test_codex_registry_documents_hook_observation_owned_surfaces() -> None:
 
     notes = "\n".join(strategy.minimal_inputs.notes)
     assert "hooks are stable" in notes
-    assert ">=0.162.1" in notes
+    assert ">=0.170.0" in notes
     assert "HOUMAO_HOOK_OBSERVATION_CODEX=1" in notes
     assert "--dangerously-bypass-hook-trust" in notes
 
@@ -1402,3 +1427,366 @@ def test_kimi_registry_documents_hook_observation_owned_surfaces() -> None:
             for ref in evidence_refs
         )
         assert any("extern/orphan/kimi-code/" in ref for ref in evidence_refs)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["raw_launch", "codex_headless", "cao_rest", "codex_app_server", "codex_app_server_tui"],
+)
+@pytest.mark.parametrize("version_output", ["codex-cli 0.162.1", "codex-cli 0.169.0"])
+def test_codex_below_0_170_fails_compatibility_across_all_backends(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: LaunchSurface,
+    version_output: str,
+) -> None:
+    """Reject Codex builds below 0.170.0 across every live backend and report >=0.170.0."""
+
+    _stub_version(monkeypatch, output=version_output)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
+
+    with pytest.raises(LaunchPolicyCompatibilityError, match=r">=0\.170\.0"):
+        apply_launch_policy(
+            LaunchPolicyRequest(
+                tool="codex",
+                backend=backend,
+                executable="codex",
+                base_args=(),
+                requested_operator_prompt_mode="unattended",
+                working_directory=tmp_path / "workspace",
+                home_path=home,
+                env={},
+            )
+        )
+
+    assert not (home / "config.toml").exists()
+    raw_version = version_output.split()[-1]
+    with pytest.raises(LaunchPolicyError, match=r">=0\.170\.0"):
+        validate_packaged_tool_version(tool="codex", backend=backend, version=raw_version)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["raw_launch", "codex_headless", "cao_rest", "codex_app_server", "codex_app_server_tui"],
+)
+@pytest.mark.parametrize(
+    "version_output", ["codex-cli unknown", "git build", "codex-cli 0.170.0invalid"]
+)
+def test_codex_unparseable_version_fails_compatibility_reporting_floor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: LaunchSurface,
+    version_output: str,
+) -> None:
+    """Reject unparseable Codex versions before provider start and report >=0.170.0."""
+
+    _stub_version(monkeypatch, output=version_output)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
+
+    with pytest.raises(LaunchPolicyCompatibilityError, match=r">=0\.170\.0"):
+        resolve_launch_policy(
+            LaunchPolicyRequest(
+                tool="codex",
+                backend=backend,
+                executable="codex",
+                base_args=(),
+                requested_operator_prompt_mode="unattended",
+                working_directory=tmp_path / "workspace",
+                home_path=home,
+                env={},
+            )
+        )
+
+    assert not (home / "config.toml").exists()
+    with pytest.raises(LaunchPolicyError, match=r">=0\.170\.0"):
+        validate_packaged_tool_version(tool="codex", backend=backend, version=version_output)
+    with pytest.raises(LaunchPolicyError, match=r">=0\.170\.0"):
+        validate_packaged_tool_version(tool="codex", backend=backend, version=None)
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_strategy"),
+    [
+        ("raw_launch", "codex-unattended-0.170-plus"),
+        ("codex_headless", "codex-unattended-0.170-plus"),
+        ("cao_rest", "codex-unattended-0.170-plus"),
+        ("codex_app_server", "codex-app-server-unattended-0.170-plus"),
+        ("codex_app_server_tui", "codex-app-server-unattended-0.170-plus"),
+    ],
+)
+@pytest.mark.parametrize("version", ["0.170.0", "0.173.0"])
+def test_codex_0_170_plus_selects_unique_strategy_across_all_backends(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: LaunchSurface,
+    expected_strategy: str,
+    version: str,
+) -> None:
+    """Select the expected >=0.170.0 strategy for every supported Codex backend."""
+
+    _stub_version(monkeypatch, output=f"codex-cli {version}")
+    assert (
+        packaged_tool_version_requirement(tool="codex", backend=backend).to_payload() == ">=0.170.0"
+    )
+    assert (
+        validate_packaged_tool_version(tool="codex", backend=backend, version=version).raw
+        == version
+    )
+
+    result = resolve_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend=backend,
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=tmp_path / "workspace",
+            home_path=tmp_path / "codex-home",
+            env={},
+        )
+    )
+
+    assert result.provenance is not None
+    assert result.provenance.detected_tool_version == version
+    assert result.provenance.selected_strategy_id == expected_strategy
+    assert result.provenance.selection_source == "registry"
+    assert result.permissions == {
+        "approval_policy": "never",
+        "sandbox_mode": "danger-full-access",
+    }
+
+
+def test_codex_app_server_tui_unattended_seeds_trust_notice_migration_without_cli_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pre-seed untrusted workspace trust, notice suppression, and migration state in CODEX_HOME."""
+
+    _stub_version(monkeypatch, output="codex-cli 0.173.0")
+    repo_root = tmp_path / "untrusted-repo"
+    nested_workdir = repo_root / "packages" / "app"
+    (repo_root / ".git").mkdir(parents=True)
+    nested_workdir.mkdir(parents=True)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
+    (home / "config.toml").write_text(
+        'model = "gpt-5.3-codex"\n'
+        'model_provider = "custom"\n\n'
+        '[model_providers.custom]\nname = "Custom"\n\n'
+        f'[projects."{repo_root.resolve()}"]\ntrust_level = "untrusted"\n',
+        encoding="utf-8",
+    )
+
+    result = apply_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server_tui",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=nested_workdir,
+            home_path=home,
+            env={},
+        )
+    )
+
+    payload = _load_toml(home / "config.toml")
+    assert result.provenance is not None
+    assert result.provenance.selected_strategy_id == "codex-app-server-unattended-0.170-plus"
+    assert result.strategy is not None
+    assert result.strategy.system_prompt.method == "native_developer_instructions"
+    assert result.strategy.system_prompt.owned_surface == "developerInstructions"
+    assert result.args == ()
+    assert result.permissions == {
+        "approval_policy": "never",
+        "sandbox_mode": "danger-full-access",
+    }
+    assert result.permission_sources == {
+        "approval_policy": "strategy:codex-app-server-unattended-0.170-plus",
+        "sandbox_mode": "strategy:codex-app-server-unattended-0.170-plus",
+    }
+    assert payload["approval_policy"] == "never"
+    assert payload["sandbox_mode"] == "danger-full-access"
+    assert payload["notice"]["hide_full_access_warning"] is True
+    assert payload["tui"]["show_tooltips"] is False
+    assert payload["projects"][str(repo_root.resolve())]["trust_level"] == "trusted"
+    assert payload["model"] == "gpt-5.4"
+    assert payload["notice"]["model_migrations"]["gpt-5.3-codex"] == "gpt-5.4"
+    assert payload["model_provider"] == "custom"
+    assert payload["model_providers"] == {"custom": {"name": "Custom"}}
+
+
+def test_codex_app_server_tui_unattended_seeds_non_git_workspace_and_checks_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reject missing credentials before writing config and trust non-git workspaces directly."""
+
+    _stub_version(monkeypatch, output="codex-cli 0.170.0")
+    workspace = tmp_path / "plain-untrusted-dir"
+    workspace.mkdir()
+    missing_auth_home = tmp_path / "missing-auth-home"
+    missing_auth_home.mkdir()
+
+    with pytest.raises(LaunchPolicyError, match="Codex credential readiness requires"):
+        apply_launch_policy(
+            LaunchPolicyRequest(
+                tool="codex",
+                backend="codex_app_server_tui",
+                executable="codex",
+                base_args=(),
+                requested_operator_prompt_mode="unattended",
+                working_directory=workspace,
+                home_path=missing_auth_home,
+                env={},
+            )
+        )
+    assert not (missing_auth_home / "config.toml").exists()
+
+    env_home = tmp_path / "env-home"
+    env_home.mkdir()
+    (env_home / "config.toml").write_text(
+        'model_provider = "local-responses"\n\n'
+        "[model_providers.local-responses]\n"
+        'base_url = "https://api.example.test/v1"\n'
+        'env_key = "CUSTOM_CODEX_KEY"\n'
+        "requires_openai_auth = false\n"
+        'wire_api = "responses"\n',
+        encoding="utf-8",
+    )
+    result = apply_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server_tui",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=workspace,
+            home_path=env_home,
+            env={"CUSTOM_CODEX_KEY": "sk-secret"},
+        )
+    )
+
+    payload = _load_toml(env_home / "config.toml")
+    assert result.args == ()
+    assert payload["projects"][str(workspace.resolve())]["trust_level"] == "trusted"
+    assert payload["notice"]["hide_full_access_warning"] is True
+    assert payload["tui"]["show_tooltips"] is False
+
+
+def test_codex_app_server_headless_omits_tui_notice_overrides_and_cli_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Keep headless codex_app_server free of TUI notice/tooltip keys and CLI overrides."""
+
+    _stub_version(monkeypatch, output="codex-cli 0.173.0")
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
+
+    result = apply_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=workspace,
+            home_path=home,
+            env={},
+        )
+    )
+
+    payload = _load_toml(home / "config.toml")
+    assert result.args == ()
+    assert payload["approval_policy"] == "never"
+    assert payload["sandbox_mode"] == "danger-full-access"
+    assert payload["projects"][str(workspace.resolve())]["trust_level"] == "trusted"
+    assert "notice" not in payload
+    assert "tui" not in payload
+
+
+def test_codex_app_server_tui_as_is_and_resume_control_avoid_cli_flags_and_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Project authored as_is permissions into config.toml only, and leave resume_control read-only."""
+
+    _stub_version(monkeypatch, output="codex-cli 0.173.0")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "auth.json").write_text('{"session_id":"abc"}\n', encoding="utf-8")
+
+    as_is_result = apply_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server_tui",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="as_is",
+            working_directory=workspace,
+            home_path=home,
+            env={},
+            tool_params={"approval_policy": "on-request", "sandbox_mode": "workspace-write"},
+        )
+    )
+
+    payload = _load_toml(home / "config.toml")
+    assert as_is_result.args == ()
+    assert as_is_result.provenance is None
+    assert payload["approval_policy"] == "on-request"
+    assert payload["sandbox_mode"] == "workspace-write"
+    assert "notice" not in payload
+    assert "tui" not in payload
+    assert "projects" not in payload
+
+    before_resume = (home / "config.toml").read_text(encoding="utf-8")
+    resume_result = apply_launch_policy(
+        LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server_tui",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=workspace,
+            home_path=home,
+            env={},
+            application_kind="resume_control",
+        )
+    )
+
+    assert resume_result.args == ()
+    assert resume_result.permissions == {
+        "approval_policy": "never",
+        "sandbox_mode": "danger-full-access",
+    }
+    assert (home / "config.toml").read_text(encoding="utf-8") == before_resume
+
+    hook_args: list[str] = []
+    provider_hooks.run_provider_hook(
+        hook_id="codex.append_unattended_cli_overrides",
+        request=LaunchPolicyRequest(
+            tool="codex",
+            backend="codex_app_server_tui",
+            executable="codex",
+            base_args=(),
+            requested_operator_prompt_mode="unattended",
+            working_directory=workspace,
+            home_path=home,
+            env={},
+            tool_params={"approval_policy": "never", "sandbox_mode": "danger-full-access"},
+        ),
+        args=hook_args,
+    )
+    assert hook_args == []
+    assert _parse_backend("codex_app_server_tui") == "codex_app_server_tui"

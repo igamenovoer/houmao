@@ -31,6 +31,7 @@ _CLAUDE_SETTINGS_FILENAME = "settings.json"
 _CLAUDE_API_KEY_SUFFIX_LEN = 20
 _CODEX_AUTH_FILENAME = "auth.json"
 _CODEX_CONFIG_FILENAME = "config.toml"
+_CODEX_APP_SERVER_BACKENDS: frozenset[str] = frozenset({"codex_app_server", "codex_app_server_tui"})
 _CODEX_UNATTENDED_APPROVAL_POLICY = "never"
 _CODEX_UNATTENDED_SANDBOX_MODE = "danger-full-access"
 _CODEX_UNATTENDED_SHOW_TOOLTIPS = False
@@ -666,7 +667,7 @@ def _codex_append_unattended_cli_overrides(
 ) -> None:
     """Apply resolved Codex permissions over native project-local CLI layers."""
 
-    if args is not None:
+    if args is not None and request.backend not in _CODEX_APP_SERVER_BACKENDS:
         append_or_replace_codex_config_overrides(args, _codex_launch_config_overrides(request))
 
 

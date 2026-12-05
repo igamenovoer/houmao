@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from pathlib import Path
 from threading import Event
 from unittest.mock import patch
+import warnings
 
 import pytest
 
@@ -18,6 +22,7 @@ from houmao.execution.tmux import (
 from houmao.server.models import HoumaoTrackedSessionIdentity
 from houmao.server.tui.process import PaneProcessInspection
 from houmao.shared_tui_tracking import ownership
+from houmao.shared_tui_tracking.registry import DetectorProfileRegistry
 
 
 def test_background_terminal_poll_retries_unavailable_saved_socket(
@@ -169,3 +174,121 @@ def test_saved_pane_observation_requires_qualified_detector_version(
         assert state.parsed_surface is None
         capture.assert_not_called()
         parse.assert_not_called()
+
+
+def test_structured_native_backend_helpers_classify_qualification_bypass() -> None:
+    """Classify structured native TUI and non-TUI backends as bypassing TUI qualification."""
+
+    assert ownership.is_structured_native_tui_backend("codex_app_server_tui") is True
+    assert ownership.is_structured_native_tui_backend("hermes_tui") is True
+    assert ownership.is_structured_native_tui_backend("local_interactive") is False
+    assert ownership.is_structured_native_tui_backend("codex_app_server") is False
+    assert ownership.is_structured_native_tui_backend(None) is False
+
+    for backend in (
+        "codex_app_server_tui",
+        "hermes_tui",
+        "codex_app_server",
+        "codex_headless",
+        "kimi_web",
+    ):
+        assert ownership.bypasses_tui_detector_qualification(backend) is True
+
+    for backend in (None, "", "local_interactive", "cao_rest", "houmao_server_rest"):
+        assert ownership.bypasses_tui_detector_qualification(backend) is False
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["codex_app_server_tui", "hermes_tui", "codex_app_server", "codex_headless"],
+)
+def test_single_session_tracking_runtime_bypasses_codex_tui_qualification_for_structured_backends(
+    backend: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Refuse screen-scraped tracking for structured backends before detector resolution."""
+
+    caplog.set_level(logging.WARNING, logger="houmao.shared_tui_tracking.registry")
+    with (
+        warnings.catch_warnings(record=True) as caught_warnings,
+        patch.object(DetectorProfileRegistry, "resolve") as resolve_mock,
+    ):
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="bypasses screen-scraped TUI detector qualification"):
+            ownership.SingleSessionTrackingRuntime(
+                identity=HoumaoTrackedSessionIdentity(
+                    tracked_session_id="test",
+                    tool="codex",
+                    observed_tool_version="0.173.0",
+                    session_name="agent",
+                    tmux_session_name="agent",
+                ),
+                backend=backend,
+            )
+
+    resolve_mock.assert_not_called()
+    assert not caught_warnings
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("backend", ["codex_app_server_tui", "hermes_tui"])
+def test_single_session_tracking_runtime_detects_structured_backend_from_manifest(
+    backend: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Read structured backend identity from a persisted manifest before detector resolution."""
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"backend": backend}), encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger="houmao.shared_tui_tracking.registry")
+    with (
+        warnings.catch_warnings(record=True) as caught_warnings,
+        patch.object(DetectorProfileRegistry, "resolve") as resolve_mock,
+    ):
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match=backend):
+            ownership.SingleSessionTrackingRuntime(
+                identity=HoumaoTrackedSessionIdentity(
+                    tracked_session_id="test",
+                    tool="codex",
+                    observed_tool_version="0.173.0",
+                    session_name="agent",
+                    tmux_session_name="agent",
+                    manifest_path=str(manifest_path),
+                )
+            )
+
+    resolve_mock.assert_not_called()
+    assert not caught_warnings
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("observed_version", ["0.162.1", "0.173.0"])
+def test_single_session_tracking_runtime_allows_legacy_codex_local_interactive_with_warning(
+    observed_version: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keep legacy Codex local_interactive tracking working while emitting deprecation warnings."""
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"backend": "local_interactive"}), encoding="utf-8")
+    caplog.set_level(logging.WARNING, logger="houmao.shared_tui_tracking.registry")
+    with pytest.warns(DeprecationWarning, match="codex_app_server_tui"):
+        runtime = ownership.SingleSessionTrackingRuntime(
+            identity=HoumaoTrackedSessionIdentity(
+                tracked_session_id="test",
+                tool="codex",
+                observed_tool_version=observed_version,
+                session_name="agent",
+                tmux_session_name="agent",
+                manifest_path=str(manifest_path),
+            )
+        )
+
+    assert runtime.backend == "local_interactive"
+    assert runtime.m_tracker.parser_qualification.detector_version == "0.162.x"
+    assert runtime.m_tracker.parser_qualification.diagnostic is None
+    assert len(caplog.records) == 1
+    assert '"event": "deprecated_profile_resolved"' in caplog.records[0].getMessage()

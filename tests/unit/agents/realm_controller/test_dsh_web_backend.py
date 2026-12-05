@@ -1473,5 +1473,8 @@ def test_runtime_controller_forwards_dsh_web_timeouts_and_rejects_tui_headless(
         manifest_path=tmp_path / "manifest2.json",
         backend_session=Mock(),
     )
-    with pytest.raises(SessionManifestError, match="supported only for service and Web"):
+    with pytest.raises(
+        SessionManifestError,
+        match="supported only for service, structured Codex TUI, and Web",
+    ):
         headless_controller.send_prompt("hello", turn_timeout_seconds=60.0)

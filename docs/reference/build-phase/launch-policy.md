@@ -65,8 +65,8 @@ Unattended resolution matches the detected tool version against each strategy's 
 | Kimi Code | Headless and TUI | `>=2.1.1` |
 | Kimi Code | ACP service and Web | `>=2.6.0` |
 | Claude Code | Maintained unattended headless and TUI | `>=2.1.296` |
-| Codex | Maintained unattended headless and TUI | `>=0.162.1` |
-| Codex | App-server service | `>=0.169.0` |
+| Codex | Maintained unattended headless and env-gated legacy TUI (`raw_launch`, `cao_rest`) | `>=0.170.0` |
+| Codex | App-server service and structured TUI (`codex_app_server`, `codex_app_server_tui`) | `>=0.170.0` |
 
 Released builds and release candidates at or above the applicable minimum pass version validation. Alpha, beta, and development builds are ineligible. For example, DSH reports `0.2.2-rc.3` for the version written as `0.2.2rc3` in the registry.
 

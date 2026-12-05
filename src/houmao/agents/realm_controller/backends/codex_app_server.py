@@ -14,21 +14,31 @@ from pathlib import Path
 import stat
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 from uuid import UUID
 
 from packaging.version import InvalidVersion, Version
 
 from houmao.agents.launch_policy import LaunchPolicyError, validate_packaged_tool_version
+from houmao.agents.launch_policy.models import OperatorPromptMode
 from houmao.agents.model_selection import ModelConfig
 from houmao.agents.realm_controller.backends.codex_model_input import codex_trace_root
+from houmao.agents.realm_controller.backends.codex_unix_ws import CodexUnixWebSocketConnection
 from houmao.agents.realm_controller.backends.dsh_acp_connection import (
     DshAcpConnection,
     DshAcpProtocolError,
     DshAcpRequestError,
 )
+from houmao.agents.realm_controller.backends.jsonrpc_transport import (
+    SERVER_REQUEST_PENDING,
+    JsonRpcTransport,
+    JsonRpcTransportFactory,
+    ServerRequestId,
+    ServerRequestOutcome,
+)
 from houmao.agents.realm_controller.backends.service_activity import (
     DEFAULT_CANCEL_SETTLEMENT_TIMEOUT_SECONDS,
+    ServiceActivityPhase,
     ServiceActivityTracker,
     ServiceTimeoutReason,
     service_timeout_event,
@@ -38,7 +48,6 @@ from houmao.agents.realm_controller.backends.service_runtime import (
     ServiceOutcome,
     ServiceOwnerConfig,
     ServicePromptResult,
-    ServiceProvider,
     write_service_record,
 )
 from houmao.agents.realm_controller.errors import (
@@ -46,6 +55,7 @@ from houmao.agents.realm_controller.errors import (
     ServiceStartupCheck,
     ServiceStartupCompatibilityError,
 )
+from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
 from houmao.agents.realm_controller.models import SessionEvent
 from houmao.agents.realm_controller.usage_collection import complete_file_position
 from houmao.agents.realm_controller.usage_store import UsageStoreError
@@ -53,7 +63,9 @@ from houmao.agents.realm_controller.usage_support import UsageService, persist_t
 from houmao.cao.no_proxy import inject_loopback_no_proxy_env
 
 
+MIN_CODEX_APP_SERVER_VERSION = Version("0.170.0")
 _ARGUMENTS = ("app-server", "--listen", "stdio://")
+_UNIX_ARGUMENTS = ("app-server", "--listen", "unix://")
 _SETUP_TIMEOUT = 10.0
 _WRITE_TIMEOUT = 5.0
 _HANDLE_TIMEOUT = 20.0
@@ -87,6 +99,40 @@ _TURN_NOTIFICATIONS = frozenset(
 _TOOL_ITEMS = frozenset(
     {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall"}
 )
+_INTERACTIVE_SERVER_REQUESTS = frozenset(
+    {
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+        "item/tool/requestUserInput",
+    }
+)
+
+
+class _CodexSteerRaceError(DshAcpProtocolError):
+    """Signal that ``turn/start`` steered a known foreign or retired turn."""
+
+    def __init__(self, raced_turn_id: str) -> None:
+        """Capture the foreign or retired turn identity returned by Codex."""
+
+        super().__init__("Codex app-server turn/start returned a known foreign or retired turn")
+        self.m_raced_turn_id: str = raced_turn_id
+
+    @property
+    def raced_turn_id(self) -> str:
+        """Return the foreign or retired turn identifier returned by ``turn/start``."""
+
+        return self.m_raced_turn_id
+
+
+@dataclass
+class _PendingApproval:
+    """One interactive Codex server request awaiting external human resolution."""
+
+    request_id: ServerRequestId
+    method: str
+    turn_id: str
+    tracked_in_activity: bool = False
 
 
 @dataclass
@@ -116,20 +162,56 @@ class _ActiveTurn:
 class CodexAppServerProvider:
     """Own one persistent Codex child, one native thread and its managed turn."""
 
-    def __init__(self, config: ServiceOwnerConfig) -> None:
+    def __init__(
+        self,
+        config: ServiceOwnerConfig,
+        *,
+        multi_client: bool | None = None,
+        operator_prompt_mode: OperatorPromptMode | None = None,
+        transport_factory: JsonRpcTransportFactory | None = None,
+    ) -> None:
         """Bind expected owner identity before starting its child."""
 
+        metadata = config.metadata.get("codex_app_server")
+        resolved_multi_client = (
+            bool(multi_client)
+            if multi_client is not None
+            else (
+                str(config.backend) == "codex_app_server_tui"
+                or (isinstance(metadata, dict) and metadata.get("multi_client") is True)
+                or tuple(config.arguments) == _UNIX_ARGUMENTS
+            )
+        )
+        resolved_prompt_mode: OperatorPromptMode = "unattended"
+        if operator_prompt_mode is not None:
+            if operator_prompt_mode not in ("as_is", "unattended"):
+                raise BackendExecutionError("Codex app-server operator prompt mode is invalid")
+            resolved_prompt_mode = operator_prompt_mode
+        elif isinstance(metadata, dict):
+            raw_mode = metadata.get("operator_prompt_mode")
+            if raw_mode in ("as_is", "unattended"):
+                resolved_prompt_mode = raw_mode
+
         self.m_config: ServiceOwnerConfig = config
+        self.m_multi_client: bool = resolved_multi_client
+        self.m_explicit_operator_prompt_mode: OperatorPromptMode | None = operator_prompt_mode
+        self.m_operator_prompt_mode: OperatorPromptMode = resolved_prompt_mode
+        self.m_transport_factory: JsonRpcTransportFactory | None = transport_factory
         self.m_home: Path = config.home_path.resolve()
         self.m_workspace: Path = config.working_directory.resolve()
         self.m_thread_id: str = ""
         self.m_thread_status: str = "unknown"
         self.m_rollout: Path | None = None
-        self.m_connection: DshAcpConnection | None = None
+        self.m_connection: JsonRpcTransport | None = None
         self.m_stderr: TextIO | None = None
         self.m_home_lock: int | None = None
         self.m_condition: threading.Condition = threading.Condition()
         self.m_active: _ActiveTurn | None = None
+        self.m_external_turn_id: str | None = None
+        self.m_external_turns: deque[str] = deque(maxlen=256)
+        self.m_completed_external_turns: deque[str] = deque(maxlen=256)
+        self.m_pending_approvals: dict[ServerRequestId, _PendingApproval] = {}
+        self.m_resolved_server_requests: deque[ServerRequestId] = deque(maxlen=256)
         self.m_retired_turns: deque[str] = deque(maxlen=256)
         self.m_turn_index: int = 0
         self.m_available: bool = False
@@ -139,24 +221,52 @@ class CodexAppServerProvider:
         """Verify the selected executable and establish its exact native thread."""
 
         config = self.m_config
-        if tuple(config.arguments) != _ARGUMENTS or config.environment.get("CODEX_HOME") != str(
-            self.m_home
-        ):
+        if config.environment.get("CODEX_HOME") != str(self.m_home):
+            raise BackendExecutionError("Codex service requires the owned private CODEX_HOME")
+        arguments = tuple(config.arguments)
+        if self.m_transport_factory is not None:
+            if arguments not in (_ARGUMENTS, _UNIX_ARGUMENTS):
+                raise BackendExecutionError(
+                    "Codex service requires a supported private app-server launch"
+                )
+        elif self.m_multi_client:
+            if arguments != _UNIX_ARGUMENTS:
+                raise BackendExecutionError(
+                    "Codex structured TUI requires the owned private unix:// launch"
+                )
+        elif arguments != _ARGUMENTS:
             raise BackendExecutionError("Codex service requires the owned private stdio launch")
+
         metadata = config.metadata.get("codex_app_server")
         if not isinstance(metadata, dict):
             raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_EXECUTABLE_VERSION)
+        if self.m_explicit_operator_prompt_mode is None:
+            raw_mode = metadata.get("operator_prompt_mode")
+            if raw_mode is None:
+                self.m_operator_prompt_mode = "unattended"
+            elif raw_mode in ("as_is", "unattended"):
+                self.m_operator_prompt_mode = raw_mode
+            else:
+                raise BackendExecutionError("Codex app-server operator prompt mode is invalid")
+
         detected_version = metadata.get("detected_version")
+        policy_backend: Literal["codex_app_server", "codex_app_server_tui"] = (
+            "codex_app_server_tui" if self.m_multi_client else "codex_app_server"
+        )
         try:
             expected_version = validate_packaged_tool_version(
                 tool="codex",
-                backend="codex_app_server",
+                backend=policy_backend,
                 version=detected_version if isinstance(detected_version, str) else None,
             )
-        except LaunchPolicyError as exc:
+            parsed_expected = Version(expected_version.raw)
+        except (LaunchPolicyError, InvalidVersion) as exc:
             raise ServiceStartupCompatibilityError(
                 ServiceStartupCheck.CODEX_EXECUTABLE_VERSION
             ) from exc
+        if parsed_expected < MIN_CODEX_APP_SERVER_VERSION:
+            raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_EXECUTABLE_VERSION)
+
         self.m_home_lock = os.open(
             self.m_home / ".houmao-codex-service.lock",
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
@@ -174,17 +284,29 @@ class CodexAppServerProvider:
         trace_root = codex_trace_root(environment)
         trace_started_at_ms = time.time_ns() // 1_000_000
         inject_loopback_no_proxy_env(environment)
-        self.m_connection = DshAcpConnection.from_command(
-            [config.executable, *config.arguments],
-            cwd=self.m_workspace,
-            env=environment,
-            request_handler=self._answer_native_request,
-            notification_sink=self._receive,
-            stderr_sink=self._diagnostic_line,
-            retain_notifications=False,
-            write_timeout=_WRITE_TIMEOUT,
-            framing="codex",
+        transport_factory: JsonRpcTransportFactory = (
+            self.m_transport_factory
+            if self.m_transport_factory is not None
+            else (
+                CodexUnixWebSocketConnection.from_command
+                if self.m_multi_client
+                else DshAcpConnection.from_command
+            )
         )
+        try:
+            self.m_connection = transport_factory(
+                [config.executable, *config.arguments],
+                cwd=self.m_workspace,
+                env=environment,
+                server_request_handler=self._answer_native_request,
+                notification_sink=self._receive,
+                stderr_sink=self._diagnostic_line,
+                retain_notifications=False,
+                write_timeout=_WRITE_TIMEOUT,
+                framing="codex",
+            )
+        except DshAcpProtocolError as exc:
+            raise BackendExecutionError(str(exc)) from exc
         try:
             initialized = self._call(
                 "initialize",
@@ -193,7 +315,7 @@ class CodexAppServerProvider:
                     "capabilities": {"experimentalApi": False},
                 },
             )
-            version = _check_handshake(initialized, self.m_home, Version(expected_version.raw))
+            version = _check_handshake(initialized, self.m_home, parsed_expected)
             self._connection().notify("initialized", {})
         except (DshAcpProtocolError, DshAcpRequestError, TimeoutError) as exc:
             raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_INITIALIZE) from exc
@@ -244,11 +366,24 @@ class CodexAppServerProvider:
         if not isinstance(permissions, dict):
             raise BackendExecutionError("Codex app-server launch permissions are invalid")
         approval_policy = permissions.get("approval_policy")
+        sandbox_mode = permissions.get("sandbox_mode")
+        if self.m_multi_client and self.m_operator_prompt_mode == "unattended":
+            if approval_policy is None:
+                approval_policy = "never"
+            elif approval_policy != "never":
+                raise BackendExecutionError(
+                    "Codex app-server TUI unattended mode requires approvalPolicy='never'"
+                )
+            if sandbox_mode is None:
+                sandbox_mode = "danger-full-access"
+            elif sandbox_mode != "danger-full-access":
+                raise BackendExecutionError(
+                    "Codex app-server TUI unattended mode requires sandbox='danger-full-access'"
+                )
         if approval_policy is not None:
             if approval_policy not in ("never", "on-request", "untrusted"):
                 raise BackendExecutionError("Codex app-server approval policy is invalid")
             parameters["approvalPolicy"] = approval_policy
-        sandbox_mode = permissions.get("sandbox_mode")
         if sandbox_mode is not None:
             if not isinstance(sandbox_mode, str) or sandbox_mode not in _SANDBOX_POLICY_TYPES:
                 raise BackendExecutionError("Codex app-server sandbox mode is invalid")
@@ -332,14 +467,127 @@ class CodexAppServerProvider:
         return self._connection().process_birth_token
 
     @property
+    def multi_client(self) -> bool:
+        """Return whether this provider operates in multi-client structured TUI mode."""
+
+        return self.m_multi_client
+
+    @property
+    def operator_prompt_mode(self) -> OperatorPromptMode:
+        """Return the active operator prompt posture (``unattended`` or ``as_is``)."""
+
+        return self.m_operator_prompt_mode
+
+    @property
+    def thread_status(self) -> str:
+        """Return the latest observed native thread status."""
+
+        with self.m_condition:
+            return self.m_thread_status
+
+    @property
+    def external_turn_id(self) -> str | None:
+        """Return the active foreign turn identifier started outside Houmao, if any."""
+
+        with self.m_condition:
+            return self.m_external_turn_id
+
+    @property
+    def approval_pending(self) -> bool:
+        """Return whether interactive approvals are waiting for human resolution."""
+
+        with self.m_condition:
+            return bool(self.m_pending_approvals)
+
+    @property
+    def pending_approval_request_ids(self) -> tuple[ServerRequestId, ...]:
+        """Return currently unresolved interactive approval request identifiers."""
+
+        with self.m_condition:
+            return tuple(self.m_pending_approvals)
+
+    @property
+    def activity_phase(self) -> ServiceActivityPhase | None:
+        """Return the current activity phase including pending human approval waits."""
+
+        with self.m_condition:
+            if self.m_pending_approvals:
+                return "awaiting_permission"
+            snapshot = self.m_activity.snapshot if self.m_active is not None else None
+            return snapshot.phase if snapshot is not None else None
+
+    def _connection_ready_locked(self) -> bool:
+        """Evaluate connection readiness under ``m_condition`` without deadlocking."""
+
+        if not self.m_available or self.m_connection is None or not self.m_connection.healthy:
+            return False
+        if self.m_active is not None:
+            return True
+        if self.m_multi_client:
+            return self.m_thread_status in ("idle", "active")
+        return self.m_thread_status == "idle"
+
+    def _can_accept_prompt_locked(self) -> bool:
+        """Evaluate whether a fresh managed prompt may enter preflight under ``m_condition``."""
+
+        return (
+            self._connection_ready_locked()
+            and self.m_active is None
+            and self.m_external_turn_id is None
+            and self.m_thread_status == "idle"
+            and not self.m_pending_approvals
+        )
+
+    @property
     def connection_ready(self) -> bool:
         """Report a live connection and a usable native thread."""
 
-        return (
-            self.m_available
-            and self._connection().healthy
-            and (self.m_active is not None or self.m_thread_status == "idle")
-        )
+        with self.m_condition:
+            return self._connection_ready_locked()
+
+    @property
+    def can_accept_prompt_now(self) -> bool:
+        """Report whether the bound thread is connected, idle, and free of pending approvals."""
+
+        with self.m_condition:
+            return self._can_accept_prompt_locked()
+
+    def observe(self) -> ManagedControlObservationV1:
+        """Project current native connection, turn, approval, and activity state."""
+
+        with self.m_condition:
+            ready = self._connection_ready_locked()
+            active = self.m_active
+            external_turn_id = self.m_external_turn_id
+            approval_pending = bool(self.m_pending_approvals)
+            snapshot = self.m_activity.snapshot if active is not None else None
+            active_request_id = active.operation.request_id if active is not None else None
+            active_turn_id = active.native_turn_id if active is not None else external_turn_id
+            phase: ServiceActivityPhase | None = (
+                "awaiting_permission"
+                if approval_pending
+                else (snapshot.phase if snapshot is not None else None)
+            )
+            can_accept = self._can_accept_prompt_locked()
+            return ManagedControlObservationV1(
+                source="tui_native" if self.m_multi_client else "service_native",
+                freshness="current" if ready else "unknown",
+                observed_at_utc=datetime.now(UTC).isoformat(timespec="microseconds"),
+                owner_available=True,
+                connection_ready=ready,
+                can_accept_prompt_now=can_accept,
+                service_incarnation=self.m_config.service_incarnation,
+                native_session_id=self.m_thread_id or None,
+                active_request_id=active_request_id,
+                active_turn_id=active_turn_id,
+                approval_pending=approval_pending if self.m_multi_client else None,
+                activity_phase=phase,
+                last_activity_at_utc=(
+                    snapshot.last_activity_at_utc if snapshot is not None else None
+                ),
+                activity_sequence=(snapshot.activity_sequence if snapshot is not None else None),
+                active_tool_count=(snapshot.active_tool_count if snapshot is not None else None),
+            )
 
     def prompt(
         self,
@@ -357,7 +605,7 @@ class CodexAppServerProvider:
         if not prompt.strip():
             raise BackendExecutionError("Codex service requires non-empty prompt text")
         with self.m_condition:
-            if not self.connection_ready or self.m_active is not None:
+            if not self._can_accept_prompt_locked():
                 raise BackendExecutionError("Codex app-server is unavailable or busy")
             self.m_turn_index += 1
             active = _ActiveTurn(operation, self.m_turn_index)
@@ -394,10 +642,40 @@ class CodexAppServerProvider:
                 turn_id=native_turn,
                 on_flush=operation.report_activity,
             )
+            self._sync_early_pending_approvals(native_turn)
             outcome = self._await_terminal(active, began=began)
             self._persist_turn(active, outcome, birth, usage, began)
             return ServicePromptResult(
                 events=active.events, outcome=outcome, native_turn_id=native_turn
+            )
+        except _CodexSteerRaceError as exc:
+            if not active.authorized:
+                raise
+            raced_turn_id = exc.raced_turn_id
+            with self.m_condition:
+                if raced_turn_id in self.m_retired_turns or not self.m_multi_client:
+                    self.m_available = False
+                else:
+                    if raced_turn_id not in self.m_external_turns:
+                        self.m_external_turns.append(raced_turn_id)
+                    if raced_turn_id not in self.m_completed_external_turns:
+                        self.m_external_turn_id = raced_turn_id
+                        self.m_thread_status = "active"
+                self.m_condition.notify_all()
+            event = SessionEvent(
+                "error",
+                "Codex app-server turn/start raced with a foreign or retired turn",
+                active.turn_index,
+                {
+                    "native_session_id": self.m_thread_id,
+                    "raced_turn_id": raced_turn_id,
+                    "steer_race": True,
+                },
+            )
+            active.events.append(event)
+            active.operation.publish_event(event)
+            return ServicePromptResult(
+                events=active.events, outcome="uncertain", native_turn_id=None
             )
         except (
             DshAcpProtocolError,
@@ -426,6 +704,9 @@ class CodexAppServerProvider:
             with self.m_condition:
                 if active.native_turn_id is not None:
                     self.m_retired_turns.append(active.native_turn_id)
+                    self._clear_pending_approvals_for_turn_locked(active.native_turn_id)
+                if active.hinted_turn_id is not None:
+                    self._clear_pending_approvals_for_turn_locked(active.hinted_turn_id)
                 if self.m_active is active:
                     self.m_active = None
                 self.m_condition.notify_all()
@@ -435,15 +716,27 @@ class CodexAppServerProvider:
 
         response = self._call("thread/read", {"threadId": self.m_thread_id, "includeTurns": False})
         _, rollout, state = self._thread(response, expected=self.m_thread_id)
-        self.m_thread_status = state
-        if state != "idle" or rollout != self.m_rollout:
+        with self.m_condition:
+            self.m_thread_status = state
+            busy = (
+                state != "idle"
+                or rollout != self.m_rollout
+                or self.m_external_turn_id is not None
+                or bool(self.m_pending_approvals)
+            )
+        if busy:
             raise BackendExecutionError("Codex native thread cannot accept a new turn")
 
     def _authorize(self, active: _ActiveTurn) -> None:
-        """Recheck native and owner admission immediately before the pipe write."""
+        """Recheck native and owner admission immediately before the transport write."""
 
         with self.m_condition:
-            if self.m_active is not active or self.m_thread_status != "idle":
+            if (
+                self.m_active is not active
+                or self.m_thread_status != "idle"
+                or self.m_external_turn_id is not None
+                or self.m_pending_approvals
+            ):
                 raise BackendExecutionError(
                     "Codex app-server active thread changed before dispatch"
                 )
@@ -468,13 +761,88 @@ class CodexAppServerProvider:
                 turn_id is None
                 or native.get("status") != "inProgress"
                 or self.m_active is not active
-                or turn_id in self.m_retired_turns
             ):
                 raise DshAcpProtocolError(
                     "Codex app-server returned an invalid or mismatched turn handle"
                 )
+            if (
+                turn_id in self.m_retired_turns
+                or turn_id == self.m_external_turn_id
+                or turn_id in self.m_external_turns
+            ):
+                raise _CodexSteerRaceError(turn_id)
             active.native_turn_id = turn_id
             return turn_id
+
+    def _sync_early_pending_approvals(self, turn_id: str) -> None:
+        """Reflect approvals that arrived before activity binding into ``m_activity``."""
+
+        with self.m_condition:
+            candidates = [
+                req_id
+                for req_id, pending in self.m_pending_approvals.items()
+                if pending.turn_id == turn_id and not pending.tracked_in_activity
+            ]
+        for req_id in candidates:
+            self.m_activity.record_permission_started(session_id=self.m_thread_id, turn_id=turn_id)
+            already_resolved = False
+            with self.m_condition:
+                pending = self.m_pending_approvals.get(req_id)
+                if pending is not None and not pending.tracked_in_activity:
+                    pending.tracked_in_activity = True
+                else:
+                    already_resolved = True
+            if already_resolved:
+                self.m_activity.record_permission_finished(
+                    session_id=self.m_thread_id, turn_id=turn_id
+                )
+
+    def _clear_pending_approvals_for_turn_locked(self, turn_id: str) -> None:
+        """Drop any remaining pending approval records tied to a completed turn."""
+
+        stale = [
+            req_id
+            for req_id, pending in self.m_pending_approvals.items()
+            if pending.turn_id == turn_id
+        ]
+        for req_id in stale:
+            self.m_pending_approvals.pop(req_id, None)
+
+    def _drop_buffered_turn_locked(self, active: _ActiveTurn, turn_id: str) -> None:
+        """Remove buffered pre-response frames once a turn is proven foreign."""
+
+        retained: deque[tuple[dict[str, Any], int]] = deque()
+        buffered = 0
+        for item_frame, item_size in active.notifications:
+            if _notification_turn(item_frame) == turn_id:
+                continue
+            retained.append((item_frame, item_size))
+            buffered += item_size
+        active.notifications = retained
+        active.buffered = buffered
+        if active.hinted_turn_id == turn_id:
+            active.hinted_turn_id = None
+
+    def _record_external_turn_event_locked(self, method: str, turn_id: str) -> None:
+        """Update external human turn state from foreign ``turn/started`` or ``turn/completed``."""
+
+        if not self.m_multi_client or turn_id in self.m_retired_turns:
+            return
+        if turn_id not in self.m_external_turns:
+            self.m_external_turns.append(turn_id)
+        if method == "turn/started":
+            self.m_external_turn_id = turn_id
+            self.m_thread_status = "active"
+            self.m_condition.notify_all()
+        elif method == "turn/completed":
+            if turn_id not in self.m_completed_external_turns:
+                self.m_completed_external_turns.append(turn_id)
+            if self.m_external_turn_id == turn_id:
+                self.m_external_turn_id = None
+                if self.m_active is None:
+                    self.m_thread_status = "idle"
+            self._clear_pending_approvals_for_turn_locked(turn_id)
+            self.m_condition.notify_all()
 
     def _receive(self, frame: dict[str, Any], size: int) -> None:
         """Buffer only bounded notifications from the exact native thread."""
@@ -483,6 +851,7 @@ class CodexAppServerProvider:
         params = frame.get("params", {})
         if params.get("threadId") != self.m_thread_id:
             return
+        resolved_activity_turn_id: str | None = None
         with self.m_condition:
             if method == "thread/status/changed":
                 status = params.get("status")
@@ -492,35 +861,73 @@ class CodexAppServerProvider:
                     "notLoaded",
                     "systemError",
                 ):
-                    self.m_thread_status = status["type"]
+                    new_status = status["type"]
+                    self.m_thread_status = new_status
+                    if (new_status == "idle" and self.m_active is None) or new_status in (
+                        "notLoaded",
+                        "systemError",
+                    ):
+                        self.m_external_turn_id = None
+                    self.m_condition.notify_all()
                 return
-            active = self.m_active
-            if (
-                active is None
-                or not active.authorized
-                or active.terminal
-                or method not in _TURN_NOTIFICATIONS
-            ):
-                return
-            turn_id = _notification_turn(frame)
-            if (
-                turn_id is None
-                or turn_id in self.m_retired_turns
-                or active.native_turn_id not in (None, turn_id)
-            ):
-                return
-            if method == "turn/started" and active.native_turn_id is None:
-                if active.hinted_turn_id not in (None, turn_id):
-                    raise DshAcpProtocolError("Codex app-server reported two candidate turns")
-                active.hinted_turn_id = turn_id
-            if (
-                len(active.notifications) >= _MAX_QUEUED_EVENTS
-                or active.buffered + size > _MAX_EVENT_BUFFER
-            ):
-                raise DshAcpProtocolError("Codex app-server notification buffer exceeded its bound")
-            active.notifications.append((frame, size))
-            active.buffered += size
-            self.m_condition.notify_all()
+            if method == "serverRequest/resolved":
+                raw_request_id = params.get("requestId")
+                if type(raw_request_id) in (str, int):
+                    pending = self.m_pending_approvals.pop(raw_request_id, None)
+                    if pending is None:
+                        if raw_request_id not in self.m_resolved_server_requests:
+                            self.m_resolved_server_requests.append(raw_request_id)
+                    elif pending.tracked_in_activity:
+                        resolved_activity_turn_id = pending.turn_id
+                    self.m_condition.notify_all()
+            elif method in _TURN_NOTIFICATIONS:
+                turn_id = _notification_turn(frame)
+                if turn_id is None:
+                    return
+                if (
+                    turn_id in self.m_retired_turns
+                    or turn_id == self.m_external_turn_id
+                    or turn_id in self.m_external_turns
+                ):
+                    self._record_external_turn_event_locked(method, turn_id)
+                    return
+                active = self.m_active
+                if active is None or not active.authorized or active.terminal:
+                    self._record_external_turn_event_locked(method, turn_id)
+                    return
+                if active.native_turn_id not in (None, turn_id):
+                    self._record_external_turn_event_locked(method, turn_id)
+                    return
+                if (
+                    self.m_multi_client
+                    and active.native_turn_id is None
+                    and method in ("item/started", "item/completed")
+                ):
+                    item = params.get("item")
+                    if isinstance(item, dict) and item.get("type") == "userMessage":
+                        client = item.get("clientId")
+                        if client is not None and client != active.operation.request_id:
+                            self._drop_buffered_turn_locked(active, turn_id)
+                            self._record_external_turn_event_locked("turn/started", turn_id)
+                            return
+                if method == "turn/started" and active.native_turn_id is None:
+                    if active.hinted_turn_id not in (None, turn_id):
+                        raise DshAcpProtocolError("Codex app-server reported two candidate turns")
+                    active.hinted_turn_id = turn_id
+                if (
+                    len(active.notifications) >= _MAX_QUEUED_EVENTS
+                    or active.buffered + size > _MAX_EVENT_BUFFER
+                ):
+                    raise DshAcpProtocolError(
+                        "Codex app-server notification buffer exceeded its bound"
+                    )
+                active.notifications.append((frame, size))
+                active.buffered += size
+                self.m_condition.notify_all()
+        if resolved_activity_turn_id is not None:
+            self.m_activity.record_permission_finished(
+                session_id=self.m_thread_id, turn_id=resolved_activity_turn_id
+            )
 
     def _await_terminal(self, active: _ActiveTurn, *, began: float) -> ServiceOutcome:
         """Keep reading the owned turn through a typed terminal or cancel-first timeout."""
@@ -805,9 +1212,13 @@ class CodexAppServerProvider:
             if self.m_active is not active or active.terminal:
                 raise BackendExecutionError("Codex native turn settled before interruption")
 
-    def _answer_native_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Decline only supported human interactions on the verified current turn."""
+    def _answer_native_request(
+        self, request_id: ServerRequestId, method: str, params: dict[str, Any]
+    ) -> ServerRequestOutcome:
+        """Apply mode-aware policy to Codex server-initiated interactive requests."""
 
+        if self.m_multi_client and self.m_operator_prompt_mode == "as_is":
+            return self._defer_interactive_request(request_id, method, params)
         self.m_activity.record_permission_started(session_id=self.m_thread_id)
         try:
             with self.m_condition:
@@ -816,24 +1227,80 @@ class CodexAppServerProvider:
                 if (
                     params.get("threadId") != self.m_thread_id
                     or turn is None
-                    or active is None
-                    or not active.authorized
-                    or active.terminal
-                    or turn != (active.native_turn_id or active.hinted_turn_id)
+                    or method not in _INTERACTIVE_SERVER_REQUESTS
                 ):
                     raise NotImplementedError
-                if method in (
-                    "item/commandExecution/requestApproval",
-                    "item/fileChange/requestApproval",
-                ):
-                    return {"decision": "decline"}
-                if method == "item/permissions/requestApproval":
-                    return {"permissions": {}, "scope": "turn"}
-                if method == "item/tool/requestUserInput":
-                    return {"answers": {}}
-            raise NotImplementedError
+                is_managed_turn = (
+                    active is not None
+                    and active.authorized
+                    and not active.terminal
+                    and turn == (active.native_turn_id or active.hinted_turn_id)
+                )
+                is_residual_tui_turn = (
+                    self.m_multi_client
+                    and self.m_operator_prompt_mode == "unattended"
+                    and turn not in self.m_retired_turns
+                    and (turn == self.m_external_turn_id or self.m_thread_status == "active")
+                )
+                if not is_managed_turn and not is_residual_tui_turn:
+                    raise NotImplementedError
+                return _bounded_decline_response(method)
         finally:
             self.m_activity.record_permission_finished(session_id=self.m_thread_id)
+
+    def _defer_interactive_request(
+        self, request_id: ServerRequestId, method: str, params: dict[str, Any]
+    ) -> ServerRequestOutcome:
+        """Leave supported ``as_is`` TUI approvals pending until ``serverRequest/resolved``."""
+
+        notify_turn_id: str | None = None
+        with self.m_condition:
+            turn = _uuid(params.get("turnId"))
+            if (
+                params.get("threadId") != self.m_thread_id
+                or turn is None
+                or method not in _INTERACTIVE_SERVER_REQUESTS
+                or turn in self.m_retired_turns
+            ):
+                raise NotImplementedError
+            if request_id in self.m_resolved_server_requests:
+                self.m_resolved_server_requests.remove(request_id)
+                return SERVER_REQUEST_PENDING
+            active = self.m_active
+            is_managed_turn = (
+                active is not None
+                and active.authorized
+                and not active.terminal
+                and turn == (active.native_turn_id or active.hinted_turn_id)
+            )
+            if request_id not in self.m_pending_approvals:
+                if len(self.m_pending_approvals) >= _MAX_ITEMS:
+                    raise DshAcpProtocolError("Codex app-server pending approval capacity exceeded")
+                self.m_pending_approvals[request_id] = _PendingApproval(
+                    request_id=request_id,
+                    method=method,
+                    turn_id=turn,
+                    tracked_in_activity=False,
+                )
+                if is_managed_turn and active is not None and active.native_turn_id is not None:
+                    notify_turn_id = active.native_turn_id
+            self.m_condition.notify_all()
+        if notify_turn_id is not None:
+            self.m_activity.record_permission_started(
+                session_id=self.m_thread_id, turn_id=notify_turn_id
+            )
+            already_resolved = False
+            with self.m_condition:
+                pending = self.m_pending_approvals.get(request_id)
+                if pending is not None and not pending.tracked_in_activity:
+                    pending.tracked_in_activity = True
+                else:
+                    already_resolved = True
+            if already_resolved:
+                self.m_activity.record_permission_finished(
+                    session_id=self.m_thread_id, turn_id=notify_turn_id
+                )
+        return SERVER_REQUEST_PENDING
 
     def _begin_usage(self, active: _ActiveTurn) -> UsageService | None:
         """Preserve an accounting baseline before sending the prompt."""
@@ -905,15 +1372,20 @@ class CodexAppServerProvider:
                 )
 
     def close(self) -> None:
-        """Close private stdio and reap the exact owned process on explicit stop."""
+        """Close the private transport and reap the exact owned process on explicit stop."""
 
-        self.m_available = False
+        with self.m_condition:
+            self.m_available = False
+            self.m_external_turn_id = None
+            self.m_pending_approvals.clear()
+            self.m_condition.notify_all()
         try:
             if self.m_connection is not None:
                 self.m_connection.close(timeout=3.0)
         finally:
             if self.m_stderr is not None:
                 self.m_stderr.close()
+                self.m_stderr = None
             if self.m_home_lock is not None:
                 os.close(self.m_home_lock)
                 self.m_home_lock = None
@@ -923,8 +1395,8 @@ class CodexAppServerProvider:
 
         return self._connection().request(method, params).result(timeout=_SETUP_TIMEOUT)
 
-    def _connection(self) -> DshAcpConnection:
-        """Return the explicitly started private stdio transport."""
+    def _connection(self) -> JsonRpcTransport:
+        """Return the explicitly started private JSON-RPC transport."""
 
         if self.m_connection is None:
             raise BackendExecutionError("Codex app-server process has not started")
@@ -937,10 +1409,21 @@ class CodexAppServerProvider:
             self.m_stderr.write(line)
 
 
-def create_codex_service_provider(config: ServiceOwnerConfig) -> ServiceProvider:
+def create_codex_service_provider(
+    config: ServiceOwnerConfig,
+    *,
+    multi_client: bool | None = None,
+    operator_prompt_mode: OperatorPromptMode | None = None,
+    transport_factory: JsonRpcTransportFactory | None = None,
+) -> CodexAppServerProvider:
     """Create one Codex provider and clean up any partial startup."""
 
-    provider = CodexAppServerProvider(config)
+    provider = CodexAppServerProvider(
+        config,
+        multi_client=multi_client,
+        operator_prompt_mode=operator_prompt_mode,
+        transport_factory=transport_factory,
+    )
     try:
         provider.start()
     except BaseException:
@@ -948,6 +1431,18 @@ def create_codex_service_provider(config: ServiceOwnerConfig) -> ServiceProvider
             provider.close()
         raise
     return provider
+
+
+def _bounded_decline_response(method: str) -> dict[str, Any]:
+    """Return the protocol-valid bounded decline payload for one interactive Codex method."""
+
+    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+        return {"decision": "decline"}
+    if method == "item/permissions/requestApproval":
+        return {"permissions": {}, "scope": "turn"}
+    if method == "item/tool/requestUserInput":
+        return {"answers": {}}
+    raise NotImplementedError
 
 
 def _check_handshake(response: dict[str, Any], home: Path, expected_version: Version) -> str:
@@ -962,7 +1457,7 @@ def _check_handshake(response: dict[str, Any], home: Path, expected_version: Ver
         version = Version(reported_version)
     except InvalidVersion as exc:
         raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_HANDSHAKE) from exc
-    if version != expected_version:
+    if version < MIN_CODEX_APP_SERVER_VERSION or version != expected_version:
         raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_VERSION)
     if not _is_workspace(response.get("codexHome"), home):
         raise ServiceStartupCompatibilityError(ServiceStartupCheck.CODEX_HOME)

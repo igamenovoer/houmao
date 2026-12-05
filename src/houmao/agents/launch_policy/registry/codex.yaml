@@ -1,7 +1,7 @@
 schema_version: 1
 tool: codex
 strategies:
-  - strategy_id: codex-unattended-0.162-plus
+  - strategy_id: codex-unattended-0.170-plus
     operator_prompt_mode: unattended
     permission_defaults:
       approval_policy: never
@@ -10,7 +10,7 @@ strategies:
       - raw_launch
       - codex_headless
       - cao_rest
-    supported_versions: ">=0.162.1"
+    supported_versions: ">=0.170.0"
     minimal_inputs:
       credential_forms:
         - auth.json
@@ -23,8 +23,8 @@ strategies:
         - Final Codex CLI --config overrides force approval_policy, sandbox_mode, notice.hide_full_access_warning, and tui.show_tooltips over project-local config.
         - User-authored no-prompt config files are not required.
         - Codex 0.162 removed the `-a untrusted` approval flag; only `on-request` and `never` remain.
-        - Codex 0.162 renders the workspace-trust screen under full bypass in untrusted git workdirs, so the runtime-owned trust preseed stays load-bearing for unattended startup.
-        - Codex hooks are stable and default-on across the supported range (>=0.162.1); managed hook observation is limited to local_interactive sessions and is opt-in per adapter via HOUMAO_HOOK_OBSERVATION_CODEX=1.
+        - Codex renders the workspace-trust screen under full bypass in untrusted git workdirs, so the runtime-owned trust preseed stays load-bearing for unattended startup.
+        - Codex hooks are stable and default-on across the supported range (>=0.170.0); managed hook observation is limited to env-gated local_interactive sessions and is opt-in per adapter via HOUMAO_HOOK_OBSERVATION_CODEX=1.
         - Managed hook observation pre-trusts every generated handler through runtime-home config.toml `[hooks.state]` entries and never adds `--dangerously-bypass-hook-trust` to managed launch args.
     system_prompt:
       method: native_developer_instructions
@@ -95,22 +95,24 @@ strategies:
       - kind: provider_hook.call
         params:
           hook_id: codex.append_unattended_cli_overrides
-  - strategy_id: codex-app-server-unattended-0.169.0
+  - strategy_id: codex-app-server-unattended-0.170-plus
     operator_prompt_mode: unattended
     permission_defaults:
       approval_policy: never
       sandbox_mode: danger-full-access
     backends:
       - codex_app_server
-    supported_versions: ">=0.169.0"
+      - codex_app_server_tui
+    supported_versions: ">=0.170.0"
     minimal_inputs:
       credential_forms:
         - projected auth.json
         - config-backed env-only Responses provider with its declared env_key present
       requires_user_prepared_state: false
       notes:
-        - The owner binds the selected workspace and applies the unattended approval and sandbox policy through native thread parameters.
-        - The selected Codex home carries credentials and workspace trust. The owner does not start a terminal composer.
+        - The owner binds the selected workspace and applies the unattended approval and sandbox policy through native thread parameters rather than legacy TUI CLI flags.
+        - For headless codex_app_server, the selected Codex home carries credentials, runtime permissions, and workspace trust without starting a terminal composer.
+        - For codex_app_server_tui, runtime-home config.toml also pre-seeds workspace trust, notice.hide_full_access_warning, tui.show_tooltips, and legacy model migration state so the attached stock Codex TUI starts without interactive modals.
     system_prompt:
       method: native_developer_instructions
       owned_surface: developerInstructions
@@ -124,11 +126,20 @@ strategies:
       - kind: source_reference
         ref: extern/orphan/codex/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
         note: The thread methods accept native approval policy, sandbox, and model settings.
+      - kind: source_reference
+        ref: extern/orphan/codex/codex-rs/core/src/config/edit.rs
+        note: Codex source defines project trust, notice.hide_full_access_warning, model_migrations, and TUI config edit surfaces.
+      - kind: source_reference
+        ref: extern/orphan/codex/codex-rs/tui/src/onboarding/directory_trust.rs
+        note: Stock Codex TUI attached to a local app-server daemon checks project trust on startup, so pre-seeding projects.<resolved_workdir>.trust_level prevents the trust modal.
     owned_paths:
       - path: config.toml
         keys:
           - approval_policy
           - sandbox_mode
+          - notice.hide_full_access_warning
+          - tui.show_tooltips
+          - notice.model_migrations.gpt-5.3-codex
           - projects.<resolved_workdir>.trust_level
     actions:
       - kind: provider_hook.call
@@ -140,3 +151,6 @@ strategies:
       - kind: provider_hook.call
         params:
           hook_id: codex.ensure_project_trust
+      - kind: provider_hook.call
+        params:
+          hook_id: codex.ensure_model_migration_state

@@ -14,7 +14,7 @@ flowchart TD
     DPR["DetectorProfileRegistry"]
     VM["Version matching"]
     CCD["Claude >=2.1.296 profile<br/>no upper bound, no fallback"]
-    CXD["Codex >=0.162.1 profile<br/>no upper bound, no fallback"]
+    CXD["Codex >=0.162.1 profile (deprecated, replay and legacy fallback only)"]
     KMD["Kimi >=2.1.1 profile<br/>no upper bound, no fallback"]
     BEST["Best detector for<br/>observed CLI version"]
 
@@ -24,6 +24,8 @@ flowchart TD
     AID -->|"kimi → kimi_code"| KMD
     AID -->|"unrecognized"| OT --> DPR --> VM --> BEST
 ```
+
+Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) and structured service, headless, or web backends (including `codex_app_server` and `codex_headless`) do not use `DetectorProfileRegistry`. Those backends derive state from native control contracts and bypass screen-scraped TUI detector qualification.
 
 ## BaseTrackedTurnSignalDetector
 
@@ -59,11 +61,13 @@ Derives lifecycle hints from a window of recent temporal frames. These hints inf
 
 Claude has no fallback detector: an observed version below 2.1.296, or unparseable version metadata, raises `UnsupportedToolVersionError` at tracker resolution. Pre-2.1.296 Claude profiles (`FallbackClaudeDetector`, the 2.1.81-era registration) were removed; older recordings are historical evidence only.
 
-### Codex TUI Detectors
+### Codex TUI Detectors (Deprecated)
 
-- **`CodexTuiSignalDetectorV0_162_X`** (also aliased as `CodexTuiSignalDetector` / `CodexTrackedTurnSignalDetector`) — The single maintained Codex profile, selected for every observed version at or above the 0.162.1 support floor, with no upper bound. Qualified against the frozen 2026-10-12 campaign recordings of codex-cli 0.162.1 (`context/campaigns/debug/2026-10-12-codex-tui-parsing/`; session-1 0.9995/0.9984 and session-2 1.0000/1.0000 on the admission booleans). Busy evidence checks the bounded status-row label family (`Working`, `Compacting context`, …) before transcript prose; compaction rows carry a distinct `compaction_status` reason so the reducer treats provider maintenance turns as non-authoritative. Operator surfaces (workspace trust, list-selection pickers, warnings screen, approval and send-input dialogs) close input admission while mounted. Pending input is recognized from the queued-echo surface (`› <text>` above the status row); the turn dock is `Worked for Ns • HH:MM`, and temporal hints are dock-aware (undocked growth with turn content counts as active; a ≤1 s status-row blink carries active). The class carries `qualified_through_version = "0.162.1"` metadata.
+Codex TUI state tracking through `codex_tui` is deprecated and planned for retirement. Ordinary Codex `tui` launches use the structured `codex_app_server_tui` backend instead of screen scraping. Houmao retains `CodexTuiSignalDetectorV0_162_X` (also aliased as `CodexTuiSignalDetector` and `CodexTrackedTurnSignalDetector`) strictly for historical `0.162.1` recording replay and `HOUMAO_CODEX_LEGACY_TUI_TRACKING`-forced legacy fallback. Pre-existing legacy Codex `local_interactive` sessions can also invoke it during read-only inspection and stop.
 
-Codex has no fallback detector: an observed version below 0.162.1, or unparseable version metadata, raises `UnsupportedToolVersionError` at tracker resolution. Pre-0.162 Codex profiles (`0.116.x`, `0.144.x`) and the codex fallback were removed; older recordings are historical evidence only.
+The retained `0.162.x` profile matches observed Codex versions at or above `0.162.1` with no upper bound. Its registration carries `qualified_through_version = "0.162.1"`, `deprecated = True`, and an explicit `deprecation_warning` naming `codex_app_server_tui`. Resolving `codex_tui` emits both a Python `DeprecationWarning` and a structured `shared_tui_tracking.registry` warning log (`event = "deprecated_profile_resolved"`) across `0.162.1` and newer builds such as `0.173.0`. Below `0.162.1`, or when version metadata cannot be parsed, resolution raises `UnsupportedToolVersionError` because Codex registers no fallback detector.
+
+This profile was qualified against the frozen 2026-10-12 campaign recordings of codex-cli `0.162.1` (`context/campaigns/debug/2026-10-12-codex-tui-parsing/`; session-1 0.9995/0.9984 and session-2 1.0000/1.0000 on admission booleans). Busy evidence checks the bounded status-row label family (`Working`, `Compacting context`, and related labels) before transcript prose, tagging compaction rows with `compaction_status` so maintenance turns stay non-authoritative. Operator overlays (workspace trust, list-selection pickers, warnings screen, and approval or send-input dialogs) close input admission while mounted. Pending input comes from the queued-echo surface (`› <text>` above the status row), the completion dock is `Worked for Ns • HH:MM`, and temporal hints stay dock-aware across undocked streaming growth and brief status-row blinks. Pre-0.162 Codex profiles (`0.116.x`, `0.144.x`) were removed, and older recordings serve as historical evidence only.
 
 ### Kimi Code Detectors
 
@@ -90,14 +94,22 @@ A registration entry in the registry.
 | `app_id` | `str` | Application identifier (e.g., `"claude_code"`, `"codex_tui"`) |
 | `detector_name` | `str` | Human-readable detector name |
 | `detector_version` | `str` | Detector version string |
-| `minimum_supported_version` | `str` | Minimum CLI version this detector supports |
-| `maximum_supported_version` | `str \| None` | Exclusive upper bound for bounded evidence intervals, or `None` for a maintained minimum-only registration |
+| `minimum_supported_version` | `tuple[int, ...] \| None` | Minimum CLI version this detector supports, or `None` for fallback registrations |
+| `maximum_supported_version` | `tuple[int, ...] \| None` | Exclusive upper bound for bounded evidence intervals, or `None` for an open-ended floor registration |
 | `profile_factory` | callable | Factory that produces a configured detector profile |
 | `qualified_through_version` | `str \| None` | Code-side metadata recording the newest CLI version the profile was qualified against, when known |
+| `deprecated` | `bool` | Whether this profile is deprecated and planned for retirement (`False` by default; `True` for `codex_tui`) |
+| `deprecation_warning` | `str \| None` | Operator-facing retirement warning emitted when a deprecated profile resolves, or `None` |
 
 ### ResolvedDetectorProfile
 
-The resolved profile for one tracker session, selected only when the observed version lies inside a maintained bounded interval or at or above a maintained minimum-only registration. Version gaps and missing versions use the app-specific fallback when one exists; apps with a floor-gated maintained profile and no fallback (`claude_code`, floor 2.1.296; `codex_tui`, floor 0.162.1; `kimi_code`, floor 2.1.1) raise `UnsupportedToolVersionError` instead. Tests may request an exact registered detector-version override for recorded experiments.
+The resolved profile for one tracker session is selected when the observed version lies inside a bounded interval or at or above an open-ended floor registration. It copies `qualified_through_version`, `deprecated`, and `deprecation_warning` from the selected registration. Maintained profiles (`claude_code`, floor `2.1.296`; `kimi_code`, floor `2.1.1`) resolve silently. By contrast, resolving the retained deprecated `codex_tui` profile (floor `0.162.1`) emits a Python `DeprecationWarning` and a structured `shared_tui_tracking.registry` warning log on every qualifying version. Version gaps and missing versions use the app-specific fallback when one exists; floor-gated apps with no fallback (`claude_code`, `codex_tui`, and `kimi_code`) raise `UnsupportedToolVersionError` instead. Tests may request an exact registered detector-version override for recorded experiments.
+
+### Structured Native Backend Bypass
+
+Defined in `src/houmao/shared_tui_tracking/ownership.py`.
+
+`SingleSessionTrackingRuntime`, `STRUCTURED_NATIVE_TUI_BACKENDS`, `is_structured_native_tui_backend()`, and `bypasses_tui_detector_qualification()` keep structured native backends outside screen-scraped TUI qualification. Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) and structured service, headless, and web backends (`codex_app_server`, `codex_headless`, and peers) bypass `codex_tui` detector qualification. Constructing `SingleSessionTrackingRuntime` with a bypassing backend name or a manifest recording one raises `ValueError` before `LiveSessionTracker` or `DetectorProfileRegistry.resolve()` runs.
 
 ### `app_id_from_tool(tool: str) -> str`
 
@@ -111,9 +123,9 @@ Detector implementations are organized by application under `src/houmao/shared_t
 
 Claude Code signal detection. Contains the versioned detector implementations, surface parsing logic for Claude Code's TUI layout (prompt region, output region, status/footer bar), and pattern matchers for Claude Code-specific indicators (tool-use confirmations, permission dialogs, error banners).
 
-### `codex_tui/`
+### `codex_tui/` (Deprecated)
 
-Codex TUI signal detection with temporal hint logic. Includes versioned detectors, surface parsers for the Codex TUI layout, and temporal profiling that tracks output streaming velocity and idle patterns to distinguish between "still thinking" and "done."
+Deprecated Codex TUI signal detection with temporal hint logic, retained for historical `0.162.1` replay and `HOUMAO_CODEX_LEGACY_TUI_TRACKING`-forced fallback. Ordinary Codex `tui` sessions use `codex_app_server_tui` instead of these screen-scraping detectors. The package still holds the frozen `0.162.x` detector, surface parsers for the Codex TUI layout, and temporal profiling that tracks output growth and idle seams.
 
 ### `kimi_code/`
 

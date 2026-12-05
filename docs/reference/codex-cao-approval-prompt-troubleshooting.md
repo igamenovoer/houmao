@@ -69,7 +69,7 @@ The supported path is:
 
 Current builders also resolve omitted prompt mode to unattended by default. The important failure case here is an explicit `as_is` selection or a stale runtime home built before the current unattended-default semantics.
 
-For an eligible Codex CLI version at or above `0.162.1` on this launch path, Houmao resolves strategy `codex-unattended-0.162-plus`. The strategy seeds the runtime-owned `CODEX_HOME/config.toml`.
+For an eligible Codex CLI version at or above `0.170.0` on this launch path, Houmao resolves strategy `codex-unattended-0.170-plus`. The strategy seeds the runtime-owned `CODEX_HOME/config.toml`.
 
 ```toml
 approval_policy = "never"
@@ -107,7 +107,7 @@ After changing the profile, do a fresh stop/start of the affected session and ch
 Verify these points:
 
 1. The built manifest records `launch_policy.operator_prompt_mode: unattended`.
-2. The session manifest or `start-session --json` output records `launch_policy_provenance.selected_strategy_id = "codex-unattended-0.162-plus"` for the current installed version.
+2. The session manifest or `start-session --json` output records `launch_policy_provenance.selected_strategy_id = "codex-unattended-0.170-plus"` for the current installed version.
 3. The rebuilt runtime home contains the expected runtime-owned keys in `CODEX_HOME/config.toml`.
 4. The prompt turn no longer surfaces an operator approval menu.
 5. The expected side effect or output completes successfully.

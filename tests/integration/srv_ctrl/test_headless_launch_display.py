@@ -68,7 +68,7 @@ def _install_fixture_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     codex.write_text(
         """#!/bin/sh
 if [ "${1:-}" = --version ]; then
-    echo 'codex-cli 0.169.0'
+    echo 'codex-cli 0.173.0'
     exit 0
 fi
 cat <<'EVENTS'

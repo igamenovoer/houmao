@@ -23,6 +23,15 @@ _RESERVED_ARGS_BY_BACKEND: Final[dict[SupportedLaunchBackend, tuple[str, ...]]] 
     "raw_launch": (),
     "codex_headless": ("-c", "--config", "app-server", "exec", "resume", "--json", "--last"),
     "codex_app_server": ("app-server", "--listen", "--stdio"),
+    "codex_app_server_tui": (
+        "app-server",
+        "--listen",
+        "--stdio",
+        "--remote",
+        "--remote-auth-token-env",
+        "resume",
+        "--last",
+    ),
     "claude_headless": (
         "-p",
         "--print",
@@ -87,6 +96,7 @@ _TUI_IDENTITY_ARGS: Final[dict[str, tuple[str, ...]]] = {
 _OWNED_CONFIG_BACKENDS = frozenset(
     {
         "codex_app_server",
+        "codex_app_server_tui",
         "kimi_acp",
         "kimi_web",
         "dsh_headless",

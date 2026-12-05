@@ -21,12 +21,13 @@ BackendKind = Literal[
     "hermes_service",
     "hermes_tui",
     "codex_app_server",
+    "codex_app_server_tui",
     "cao_rest",
     "houmao_server_rest",
 ]
 ```
 
-## Backend dispatch
+## Backend Dispatch
 
 ```mermaid
 flowchart LR
@@ -43,6 +44,7 @@ flowchart LR
     DW["DSH Web host<br/>verified browser origin and session"]
     LEG["Legacy/internal backends<br/>cao_rest / houmao_server_rest<br/>rejected for new public launches"]
     CS["Codex app-server<br/>owned stdio service<br/>exact native thread binding"]
+    CT["CodexAppServerTuiSession<br/>owned unix:// app-server + tmux TUI<br/>native RPC control and live view"]
 
     LP -->|local_interactive| LI
     LP -->|claude_headless| CH
@@ -55,15 +57,16 @@ flowchart LR
     LP -->|dsh_web| DW
     LP -.->|legacy manifests only| LEG
     LP -->|codex_app_server| CS
+    LP -->|codex_app_server_tui| CT
 ```
 
-## Backend reference
+## Backend Reference
 
-### local_interactive (primary)
+### local_interactive (primary for Claude and Kimi; deprecated fallback for Codex)
 
 **Source:** `backends/local_interactive.py`
 
-The primary backend for interactive agent sessions. The agent runs as a real interactive CLI process inside a tmux pane, preserving the tool's native user experience (colors, interactive prompts, streaming output). Maintained local interactive tools are Claude Code, Codex, and Kimi Code.
+The primary interactive backend for Claude Code and Kimi Code. The agent runs as a real interactive CLI process inside a tmux pane, preserving the tool's native user experience (colors, interactive prompts, streaming output). Codex `tui` defaults to `codex_app_server_tui`; legacy Codex `local_interactive` tracking is deprecated and planned for retirement, requiring `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` for new launches or relaunches while continuing to allow read-only inspection and `stop` on pre-existing instances with a retirement warning.
 
 - **Session class:** `LocalInteractiveSession`
 - **Prompt delivery:** via tmux paste-buffer with bracketed paste and a separate final submit key.
@@ -163,8 +166,19 @@ Kimi Web requires Kimi Code 2.6.0 or later. It exposes one native conversation t
 
 ### codex_app_server
 
-Codex service mode requires Codex CLI 0.169.0 or later. The owner-private stdio service binds one native thread. Native handle, terminal status, and partial output use exact turn evidence. [Codex App-Server Service](codex-app-server-service.md)
-- **Role injection (historical):** native developer instructions (same as `codex_headless`).
+Codex service mode requires Codex CLI `0.170.0` or later. The owner-private stdio service binds one native thread. Native handle, terminal status, and partial output use exact turn evidence. [Codex App-Server Service and Structured TUI](codex-app-server-service.md)
+- **Role injection:** native developer instructions (same as `codex_headless`).
+
+### codex_app_server_tui
+
+**Source:** `backends/codex_app_server_tui.py`
+
+Default backend for Codex `tui` mode on Codex CLI `0.170.0` or later. A detached `ServiceOwner` spawns an owner-private `codex app-server --listen unix://` bound to the private `CODEX_HOME`, verifies the handshake and bound thread, and subscribes before launching `codex resume <thread_id> --remote unix://` in tmux window `0` with `remain-on-exit on`.
+
+- **Session class:** `CodexAppServerTuiSession` (persisted state: `CodexAppServerTuiSessionState`)
+- **Control and observation:** prompt delivery, interruption, live turn activity, and usage attribution (`codex-native-turn.json`) run exclusively over the owned app-server RPC connection (`source="tui_native"`). `terminal_attachment` (`attached`, `detached`, or `unverified`) is tracked independently of `connection_ready`. Parser-only operations (`send_keys`, `/v1/tui/*` parser routes, and parser timing overrides) are unsupported.
+- **Human coexistence and approvals:** persistent thread subscription tracks external human turns started in tmux and refuses managed `turn/start` while busy. `as_is` mode keeps supported approval and user-input requests pending for the human in tmux (`approval_pending=true`, `activity_phase="awaiting_permission"`, cleared on `serverRequest/resolved`); `unattended` mode enforces `approvalPolicy="never"` and `sandbox="danger-full-access"`.
+- **Relaunch and stop:** exact continuation verifies the saved thread, rollout, private home, and workspace before resuming in a fresh owner incarnation and tmux pane; explicit `stop` terminates both the app-server owner (with adopted descendants) and the managed tmux session. [Codex App-Server Service and Structured TUI](codex-app-server-service.md)
 
 ### cao_rest (legacy/internal)
 
@@ -209,7 +223,7 @@ Tmux-backed relaunch accepts a relaunch-only chat-session selector. It does not 
 | Kimi Code | `kimi --continue` | `kimi --session <session_id>` | `kimi --continue -p <prompt>` | `kimi --session <session_id> -p <prompt>` |
 | DSH | Unsupported | Unsupported | Unsupported | Unsupported |
 
-When the relaunch selector is omitted, the runtime uses `new` and starts a fresh provider chat. When a local interactive relaunch resumes an existing provider chat, bootstrap-message role injection is not replayed into that chat.
+When the relaunch selector is omitted, the runtime uses `new` and starts a fresh provider chat. For `codex_app_server_tui`, relaunch supports `new` and `exact` (verified thread resume on a fresh owner incarnation and tmux pane) rather than `tool_last_or_new`; legacy Codex `local_interactive` relaunch requires `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1`. When a local interactive relaunch resumes an existing provider chat, bootstrap-message role injection is not replayed into that chat.
 
 ## InteractiveSession protocol
 

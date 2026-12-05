@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+import warnings
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Final
 
 from houmao.shared_tui_tracking.detectors import (
     BaseTrackedTurnSignalDetector,
@@ -15,19 +18,26 @@ from houmao.shared_tui_tracking.detectors import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 # User-facing tool names for floor-gate error messages where the app id would
 # misname the tool (the codex tool tracks under the `codex_tui` app id, the
 # claude tool under `claude_code`).
 _APP_TOOL_NAMES = {"codex_tui": "codex", "claude_code": "claude"}
+CODEX_TUI_DEPRECATION_WARNING: Final[str] = (
+    "Codex TUI state tracking profile 'codex_tui' is deprecated and planned for retirement: "
+    "it is superseded by the default 'codex_app_server_tui' backend and is retained only for "
+    "historical 0.162.1 replay and HOUMAO_CODEX_LEGACY_TUI_TRACKING-forced fallback."
+)
 
 
 class UnsupportedToolVersionError(ValueError):
     """Raised when a tool's observed version falls below its support floor.
 
-    Apps with a maintained floor-gated profile and no fallback registration
-    (currently ``kimi_code``, ``codex_tui``, and ``claude_code``) resolve to
-    this error instead of silently scraping with an unqualified detector.
+    Apps with a floor-gated profile and no fallback registration (currently
+    ``kimi_code``, ``claude_code``, and the retained deprecated ``codex_tui``
+    profile) resolve to this error instead of silently scraping with an
+    unqualified detector.
     """
 
     def __init__(
@@ -71,6 +81,8 @@ class DetectorProfileRegistration:
     profile_factory: Callable[[], BaseTrackedTurnSignalDetector]
     maximum_supported_version: tuple[int, ...] | None = None
     qualified_through_version: str | None = None
+    deprecated: bool = False
+    deprecation_warning: str | None = None
 
     def __post_init__(self) -> None:
         """Validate one evidence-backed compatibility interval."""
@@ -97,6 +109,8 @@ class ResolvedDetectorProfile:
     maximum_supported_version: tuple[int, ...] | None
     profile: BaseTrackedTurnSignalDetector
     qualified_through_version: str | None = None
+    deprecated: bool = False
+    deprecation_warning: str | None = None
 
     @property
     def detector(self) -> BaseTrackedTurnSignalDetector:
@@ -136,6 +150,8 @@ class DetectorProfileRegistry:
                     maximum_supported_version=None,
                     profile_factory=CodexTuiSignalDetectorV0_162_X,
                     qualified_through_version="0.162.1",
+                    deprecated=True,
+                    deprecation_warning=CODEX_TUI_DEPRECATION_WARNING,
                 ),
                 DetectorProfileRegistration(
                     app_id="kimi_code",
@@ -198,6 +214,11 @@ class DetectorProfileRegistry:
                     f"for app {app_id!r}."
                 )
             selected = override_selected
+        if selected.deprecated:
+            _emit_deprecation_warning(
+                registration=selected,
+                observed_version=observed_version,
+            )
         return ResolvedDetectorProfile(
             app_id=selected.app_id,
             detector_name=selected.detector_name,
@@ -206,7 +227,40 @@ class DetectorProfileRegistry:
             maximum_supported_version=selected.maximum_supported_version,
             profile=selected.profile_factory(),
             qualified_through_version=selected.qualified_through_version,
+            deprecated=selected.deprecated,
+            deprecation_warning=selected.deprecation_warning,
         )
+
+
+def _emit_deprecation_warning(
+    *,
+    registration: DetectorProfileRegistration,
+    observed_version: str | None,
+) -> None:
+    """Emit Python and structured log warnings when resolving a deprecated profile."""
+
+    warning_message = registration.deprecation_warning or (
+        f"Detector profile {registration.app_id!r} ({registration.detector_version}) "
+        "is deprecated and planned for retirement."
+    )
+    warnings.warn(warning_message, DeprecationWarning, stacklevel=3)
+    LOGGER.warning(
+        "shared_tui_tracking.registry %s",
+        json.dumps(
+            {
+                "event": "deprecated_profile_resolved",
+                "app_id": registration.app_id,
+                "detector_name": registration.detector_name,
+                "detector_version": registration.detector_version,
+                "observed_version": observed_version,
+                "qualified_through_version": registration.qualified_through_version,
+                "deprecated": registration.deprecated,
+                "deprecation_warning": warning_message,
+            },
+            sort_keys=True,
+            default=str,
+        ),
+    )
 
 
 def app_id_from_tool(*, tool: str) -> str:

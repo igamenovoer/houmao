@@ -646,6 +646,7 @@ def _validate_native_surface(
         "cao_rest",
         "houmao_server_rest",
         "hermes_tui",
+        "codex_app_server_tui",
     }:
         raise ValueError("headless process supervision is not a native terminal surface")
     if (

@@ -54,6 +54,7 @@ from houmao.agents.realm_controller.errors import (
 from houmao.agents.realm_controller.managed_control import ManagedControlObservationV1
 from houmao.agents.realm_controller.models import SessionEvent
 from houmao.agents.realm_controller.owner_admission import OwnerPromptClaim
+from houmao.agents.realm_controller.run_modes import RunMode
 
 
 _RETAINED_EVENTS = 256
@@ -138,11 +139,19 @@ class ServiceOwner:
             return {"detail": "Service owner is shutting down"}
         return {"observation": self.observe().model_dump(mode="json")}
 
+    def _expected_mode(self) -> RunMode:
+        """Return the admitted managed run mode for this owner's configured backend."""
+
+        return "tui" if self.m_config.backend == "codex_app_server_tui" else "service"
+
     def _claim(self, request_id: str) -> OwnerPromptClaim:
         """Address the same generation-qualified reservation used by all front doors."""
 
         return OwnerPromptClaim(
-            self.m_config.manifest_path, self.m_config.generation_id, request_id, "service"
+            self.m_config.manifest_path,
+            self.m_config.generation_id,
+            request_id,
+            self._expected_mode(),
         )
 
     def _check_input(self, claim: OwnerPromptClaim, caller_pid: int, turn_dir: Path) -> bool:
@@ -174,7 +183,7 @@ class ServiceOwner:
                     (not require_claim or claim.active())
                     and authority.runtime.session_id == config.runtime_session_id
                     and authority.backend == config.backend
-                    and authority.mode == "service"
+                    and authority.mode == self._expected_mode()
                     and authority.backend_state.get("service_incarnation")
                     == config.service_incarnation
                     and authority.backend_state.get("native_session_id")
@@ -204,6 +213,7 @@ class ServiceOwner:
                 or self.m_cancelling is not None
                 or self.m_unresolved
                 or not self.m_provider.connection_ready
+                or not _provider_can_accept_prompt(self.m_provider)
             ):
                 raise BackendExecutionError("Service owner cannot admit another operation")
             if record.exists():
@@ -384,7 +394,8 @@ class ServiceOwner:
             self.m_unresolved = outcome == "uncertain"
             self.observe(persist=True)
             if require_claim:
-                claim.finish(outcome, evidence="service_native" if outcome != "uncertain" else None)
+                evidence = "tui_native" if self._expected_mode() == "tui" else "service_native"
+                claim.finish(outcome, evidence=evidence if outcome != "uncertain" else None)
         return terminal
 
     def _require_active(self, request_id: str) -> ServiceRequestSnapshot:
@@ -431,22 +442,48 @@ class ServiceOwner:
             if active is None and self.m_unresolved:
                 active = last
             ready = not self.m_stopping.is_set() and self.m_provider.connection_ready
+            provider_obs = _provider_observation(self.m_provider)
             live_activity = active.activity if active is not None else None
+            approval_pending = provider_obs.approval_pending if provider_obs is not None else None
+            external_turn_id = provider_obs.active_turn_id if provider_obs is not None else None
+            active_turn_id = active.native_turn_id if active is not None else external_turn_id
+            activity_phase = (
+                "awaiting_permission"
+                if approval_pending is True
+                else (
+                    live_activity.phase
+                    if live_activity is not None
+                    else (provider_obs.activity_phase if provider_obs is not None else None)
+                )
+            )
+            provider_can_accept = (
+                provider_obs.can_accept_prompt_now is not False
+                if provider_obs is not None
+                else _provider_can_accept_prompt(self.m_provider)
+            )
             observation = ManagedControlObservationV1(
-                source="service_native",
+                source="tui_native" if self._expected_mode() == "tui" else "service_native",
                 freshness="current",
                 observed_at_utc=service_now(),
                 owner_available=True,
                 connection_ready=ready,
-                can_accept_prompt_now=ready and active is None and self.m_cancelling is None,
+                can_accept_prompt_now=(
+                    ready
+                    and active is None
+                    and self.m_cancelling is None
+                    and provider_can_accept
+                    and active_turn_id is None
+                    and approval_pending is not True
+                ),
                 service_incarnation=self.m_config.service_incarnation,
                 native_session_id=self.m_provider.native_session_id,
                 active_request_id=active.request_id if active is not None else None,
-                active_turn_id=active.native_turn_id if active is not None else None,
+                active_turn_id=active_turn_id,
                 last_request_id=last.request_id if last is not None else None,
                 last_turn_id=last.native_turn_id if last is not None else None,
                 last_outcome=_outcome(last),
-                activity_phase=live_activity.phase if live_activity is not None else None,
+                approval_pending=approval_pending,
+                activity_phase=activity_phase,
                 last_activity_at_utc=(
                     live_activity.last_activity_at_utc if live_activity is not None else None
                 ),
@@ -465,6 +502,28 @@ class ServiceOwner:
         """Refuse future input before beginning bounded native cleanup."""
 
         self.m_stopping.set()
+
+
+def _provider_observation(provider: ServiceProvider) -> ManagedControlObservationV1 | None:
+    """Read optional structured provider-level observation without coupling ServiceProvider."""
+
+    observe_fn = getattr(provider, "observe", None)
+    if not callable(observe_fn):
+        return None
+    observed = observe_fn()
+    return observed if isinstance(observed, ManagedControlObservationV1) else None
+
+
+def _provider_can_accept_prompt(provider: ServiceProvider) -> bool:
+    """Consult optional provider-level prompt admission readiness (e.g. external human turns)."""
+
+    can_accept = getattr(provider, "can_accept_prompt_now", None)
+    if isinstance(can_accept, bool):
+        return can_accept
+    observed = _provider_observation(provider)
+    if observed is not None and observed.can_accept_prompt_now is not None:
+        return observed.can_accept_prompt_now
+    return True
 
 
 def _outcome(snapshot: ServiceRequestSnapshot | None) -> ServiceOutcome | None:
@@ -556,7 +615,7 @@ def _provider(config: ServiceOwnerConfig) -> ServiceProvider:
         )
 
         return create_kimi_service_provider(config)
-    if config.backend == "codex_app_server":
+    if config.backend in {"codex_app_server", "codex_app_server_tui"}:
         from houmao.agents.realm_controller.backends.codex_app_server import (
             create_codex_service_provider,
         )

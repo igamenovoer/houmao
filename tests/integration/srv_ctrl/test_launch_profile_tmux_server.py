@@ -41,7 +41,7 @@ def _invoke(*args: str) -> dict[str, Any]:
 
     result = CliRunner().invoke(cli, ["--print-json", *args])
     assert result.exit_code == 0, (result.output, result.exception)
-    payload, _ = json.JSONDecoder().raw_decode(result.output.lstrip())
+    payload, _ = json.JSONDecoder().raw_decode(result.stdout.lstrip())
     assert isinstance(payload, dict)
     return payload
 
@@ -80,7 +80,7 @@ def socket_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pat
     monkeypatch.setenv("HOUMAO_GLOBAL_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.chdir(tmp_path)
     executable = tmp_path / "codex"
-    executable.write_text("#!/bin/sh\nprintf '%s\\n' 'codex-cli 0.167.2'\n", encoding="utf-8")
+    executable.write_text("#!/bin/sh\nprintf '%s\\n' 'codex-cli 0.173.0'\n", encoding="utf-8")
     executable.chmod(0o700)
     auth = tmp_path / "auth.json"
     auth.write_text('{"logged_in": true}\n', encoding="utf-8")
@@ -142,14 +142,18 @@ def _start_sibling(socket: Path, name: str) -> TmuxServer:
 
 
 @pytest.mark.parametrize("mode", ("tui", "headless"))
-def test_native_birth_is_discoverable_until_stop(socket_root: Path, mode: str) -> None:
+def test_native_birth_is_discoverable_until_stop(
+    socket_root: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     """Discover a real isolated tmux launch and drop it after manager stop."""
 
+    if mode == "tui":
+        monkeypatch.setenv("HOUMAO_CODEX_LEGACY_TUI_TRACKING", "1")
     project = Path.cwd()
     (project / "codex").write_text(
         "#!/bin/bash\n"
         'case "$1" in\n'
-        "  --version|-V) printf '%s\\n' 'codex-cli 0.167.2';;\n"
+        "  --version|-V) printf '%s\\n' 'codex-cli 0.173.0';;\n"
         "  *) exec -a codex sleep 30;;\n"
         "esac\n",
         encoding="utf-8",
@@ -351,7 +355,7 @@ def test_bare_headless_interrupt_and_saved_artifacts(socket_root: Path) -> None:
 
     (Path.cwd() / "codex").write_text(
         "#!/bin/sh\n"
-        'if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then echo "codex-cli 0.167.2"; exit 0; fi\n'
+        'if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then echo "codex-cli 0.173.0"; exit 0; fi\n'
         """echo '{"type":"thread.started","thread_id":"synthetic-thread"}'\n"""
         'case "$*" in *finish_token*) exit 0;; esac\n'
         "exec sleep 40\n",

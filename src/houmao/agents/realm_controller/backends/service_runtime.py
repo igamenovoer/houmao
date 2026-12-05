@@ -15,6 +15,7 @@ import shlex
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 from typing import Any, Literal, Protocol
@@ -431,6 +432,7 @@ class ManagedServiceSession:
         self.m_dispatch_control: HeadlessDispatchControl | None = None
         self.m_force_cleanup: bool = False
         self.m_prompt_request_id: str | None = None
+        self.m_detached_process: subprocess.Popen[bytes] | None = None
 
     @classmethod
     def from_launch_plan(
@@ -484,6 +486,18 @@ class ManagedServiceSession:
         if self.m_state is None:
             raise BackendExecutionError("Service owner identity is unavailable")
         return self.m_state
+
+    def set_state(self, state: ManagedServiceSessionState) -> None:
+        """Update the persisted service coordinates after validating workspace binding."""
+
+        if Path(state.working_directory) != self.plan.working_directory.resolve():
+            raise BackendExecutionError("Service state must match the recorded workspace")
+        self.m_state = state
+
+    def _is_detached_owner(self) -> bool:
+        """Return whether this backend runs ServiceOwner detached outside tmux window 0."""
+
+        return self.backend == "codex_app_server_tui"
 
     @property
     def manifest_path(self) -> Path:
@@ -575,21 +589,18 @@ class ManagedServiceSession:
             raise BackendExecutionError("Service tmux owner identity changed")
         return candidates[0]
 
-    def _start_owner(self, *, tmux_session_name: str | None, session_id: str | None) -> None:
-        """Launch a fresh owner in the recorded tmux server and await native readiness."""
+    def _build_owner_config(
+        self,
+        *,
+        incarnation: str,
+        root: Path,
+        environment: dict[str, str],
+        session_id: str | None,
+    ) -> ServiceOwnerConfig:
+        """Assemble the private owner configuration written to ``startup.json``."""
 
         identity = self._managed_identity()
-        incarnation = uuid4().hex
-        root = self._owner_root(incarnation)
-        root.mkdir(parents=True, mode=0o700)
-        root.parent.chmod(0o700)
-        shared = self._shared_hermes(root)
-        if shared is not None:
-            shared.ensure_shared_host()
-        name = tmux_session_name or f"HOUMAO-service-{incarnation[:12]}"
-        with self._socket_scope():
-            environment = detached_tool_environment(self.plan.env, session_name=name)
-        config = ServiceOwnerConfig(
+        return ServiceOwnerConfig(
             backend=self.backend,
             executable=self.plan.executable,
             arguments=list(self.plan.args),
@@ -609,6 +620,30 @@ class ManagedServiceSession:
             hermes_profile=self.plan.hermes_profile,
             turn_timeout_seconds=self.plan.metadata.get("service_turn_timeout_seconds"),
             inactivity_timeout_seconds=self.plan.metadata.get("service_inactivity_timeout_seconds"),
+        )
+
+    def _start_owner(self, *, tmux_session_name: str | None, session_id: str | None) -> None:
+        """Launch a fresh owner in tmux or as a detached process and await readiness."""
+
+        if self._is_detached_owner():
+            self._start_detached_owner(tmux_session_name=tmux_session_name, session_id=session_id)
+            return
+        identity = self._managed_identity()
+        incarnation = uuid4().hex
+        root = self._owner_root(incarnation)
+        root.mkdir(parents=True, mode=0o700)
+        root.parent.chmod(0o700)
+        shared = self._shared_hermes(root)
+        if shared is not None:
+            shared.ensure_shared_host()
+        name = tmux_session_name or f"HOUMAO-service-{incarnation[:12]}"
+        with self._socket_scope():
+            environment = detached_tool_environment(self.plan.env, session_name=name)
+        config = self._build_owner_config(
+            incarnation=incarnation,
+            root=root,
+            environment=environment,
+            session_id=session_id,
         )
         path = root / "startup.json"
         write_service_record(path, config)
@@ -685,7 +720,106 @@ class ManagedServiceSession:
         finally:
             path.unlink(missing_ok=True)
 
-    def _wait_for_service_startup(self, config: ServiceOwnerConfig) -> ServiceDescriptor:
+    def _start_detached_owner(
+        self, *, tmux_session_name: str | None, session_id: str | None
+    ) -> None:
+        """Start ``service_owner`` as a detached OS session outside tmux window 0."""
+
+        identity = self._managed_identity()
+        incarnation = uuid4().hex
+        root = self._owner_root(incarnation)
+        root.mkdir(parents=True, mode=0o700)
+        root.parent.chmod(0o700)
+        name = tmux_session_name or f"HOUMAO-codex-tui-{incarnation[:12]}"
+        recorded_socket = self.plan.metadata.get("tmux_socket_path")
+        binding = self.plan.execution_binding
+        socket_path = (binding.tmux_socket if binding is not None else None) or recorded_socket
+        if isinstance(socket_path, str) and socket_path:
+            with tmux_server_scope(socket_path):
+                environment = detached_tool_environment(self.plan.env, session_name=name)
+        else:
+            environment = {
+                key: value
+                for key, value in self.plan.env.items()
+                if key not in {"TMUX", "TMUX_PANE"}
+            }
+        config = self._build_owner_config(
+            incarnation=incarnation,
+            root=root,
+            environment=environment,
+            session_id=session_id,
+        )
+        path = root / "startup.json"
+        write_service_record(path, config)
+        owner_env = {
+            key: value for key, value in os.environ.items() if key not in {"TMUX", "TMUX_PANE"}
+        }
+        startup = current_runtime_startup()
+        process: subprocess.Popen[bytes] | None = None
+        fallback_owner: tuple[int, str | None] | None = None
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "houmao.agents.realm_controller.backends.service_owner",
+                    "--input",
+                    str(path),
+                ],
+                cwd=config.working_directory,
+                env=owner_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            fallback_owner = (process.pid, _dispatch_origin_birth_token(process.pid))
+            if startup is not None:
+                captured_fallback = fallback_owner
+                captured_process = process
+                startup.add(
+                    "new detached service owner process",
+                    lambda: self._rollback_owner_startup(
+                        root,
+                        incarnation,
+                        identity["generation"],
+                        fallback_owner=captured_fallback,
+                        detached_process=captured_process,
+                    ),
+                )
+            descriptor = self._wait_for_service_startup(config, detached_process=process)
+            self.m_detached_process = process
+            self.m_state = ManagedServiceSessionState(
+                runtime_session_id=descriptor.runtime_session_id,
+                generation_id=descriptor.generation_id,
+                service_incarnation=incarnation,
+                native_session_id=descriptor.native_session_id,
+                tmux_session_name=name,
+                tmux_pane_id="",
+                tmux_window_id=None,
+                working_directory=str(config.working_directory),
+            )
+        except BaseException:
+            if startup is None:
+                with suppress(OSError, ValueError, BackendExecutionError):
+                    self._rollback_owner_startup(
+                        root,
+                        incarnation,
+                        identity["generation"],
+                        fallback_owner=fallback_owner,
+                        detached_process=process,
+                    )
+            raise
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _wait_for_service_startup(
+        self,
+        config: ServiceOwnerConfig,
+        *,
+        detached_process: subprocess.Popen[bytes] | None = None,
+    ) -> ServiceDescriptor:
         """Wait for an explicit failure or the verified binding of this service."""
 
         deadline = time.monotonic() + _SERVICE_STARTUP_TIMEOUT
@@ -709,34 +843,60 @@ class ManagedServiceSession:
                         "Service startup did not establish native session authority"
                     )
                 return descriptor
+            if detached_process is not None and detached_process.poll() is not None:
+                if failure.is_file():
+                    raise _service_startup_failure(failure)
+                raise BackendExecutionError(
+                    "Detached native service owner exited before publishing readiness"
+                )
             if remaining <= 0:
                 raise _hermes_startup_timeout(config)
             time.sleep(min(0.05, remaining))
 
-    def _rollback_owner_startup(self, root: Path, incarnation: str, generation: str) -> None:
+    def _rollback_owner_startup(
+        self,
+        root: Path,
+        incarnation: str,
+        generation: str,
+        *,
+        fallback_owner: tuple[int, str | None] | None = None,
+        detached_process: subprocess.Popen[bytes] | None = None,
+    ) -> None:
         """Stop the exact captured service owner and detached provider."""
 
-        if (root / "descriptor.json").is_file():
-            descriptor = self._read_descriptor(incarnation, generation=generation)
-            _stop_service_process(descriptor.owner_pid, descriptor.owner_birth_token)
-            _stop_service_process(descriptor.native_pid, descriptor.native_birth_token)
-            _remove_retired_service_socket(descriptor)
+        try:
+            if (root / "descriptor.json").is_file():
+                descriptor = self._read_descriptor(incarnation, generation=generation)
+                _stop_service_process(descriptor.owner_pid, descriptor.owner_birth_token)
+                _stop_service_process(descriptor.native_pid, descriptor.native_birth_token)
+                _remove_retired_service_socket(descriptor)
+                self._park_shared_hermes(root)
+                return
+            startup_path = root / "startup-owner.json"
+            if startup_path.is_file():
+                startup = json.loads(read_service_record(startup_path))
+                if (
+                    not isinstance(startup, dict)
+                    or startup.get("service_incarnation") != incarnation
+                    or startup.get("generation_id") != generation
+                    or type(startup.get("pid")) is not int
+                    or not isinstance(startup.get("birth_token"), str)
+                ):
+                    raise BackendExecutionError(
+                        "Managed service startup owner could not be verified"
+                    )
+                _stop_service_process(startup["pid"], startup["birth_token"])
+                self._park_shared_hermes(root)
+                return
+            if fallback_owner is not None:
+                pid, birth = fallback_owner
+                if birth is not None:
+                    _stop_service_process(pid, birth)
             self._park_shared_hermes(root)
-            return
-        startup_path = root / "startup-owner.json"
-        if not startup_path.is_file():
-            return
-        startup = json.loads(read_service_record(startup_path))
-        if (
-            not isinstance(startup, dict)
-            or startup.get("service_incarnation") != incarnation
-            or startup.get("generation_id") != generation
-            or type(startup.get("pid")) is not int
-            or not isinstance(startup.get("birth_token"), str)
-        ):
-            raise BackendExecutionError("Managed service startup owner could not be verified")
-        _stop_service_process(startup["pid"], startup["birth_token"])
-        self._park_shared_hermes(root)
+        finally:
+            if detached_process is not None:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    detached_process.wait(timeout=1.0)
 
     def _shared_hermes(self, root: Path) -> HermesDaemon | None:
         """Bind this managed profile independently of the per-agent supervisor process."""
@@ -787,7 +947,7 @@ class ManagedServiceSession:
     def model_input_observations(self, digests: frozenset[str]) -> dict[str, str]:
         """Read opt-in Codex model evidence for the private service incarnation."""
 
-        if self.backend != "codex_app_server" or not digests:
+        if self.backend not in {"codex_app_server", "codex_app_server_tui"} or not digests:
             return {}
         from houmao.agents.realm_controller.backends.codex_model_input import (
             observe_codex_model_input,
@@ -916,7 +1076,7 @@ class ManagedServiceSession:
                 )
             except (OSError, ValueError):
                 saved = ManagedControlObservationV1(
-                    source="service_native",
+                    source="tui_native" if self._is_detached_owner() else "service_native",
                     freshness="unknown",
                     native_session_id=state.native_session_id,
                     service_incarnation=state.service_incarnation,
@@ -1123,28 +1283,34 @@ class ManagedServiceSession:
                 except BackendExecutionError:
                     _stop_service_process(descriptor.owner_pid, descriptor.owner_birth_token)
             deadline = time.monotonic() + 10.0
-            while any(
-                (
+            while True:
+                if self.m_detached_process is not None:
+                    self.m_detached_process.poll()
+                owner_alive = (
                     _dispatch_origin_birth_token(descriptor.owner_pid)
-                    == descriptor.owner_birth_token,
-                    _dispatch_origin_birth_token(descriptor.native_pid)
-                    == descriptor.native_birth_token,
+                    == descriptor.owner_birth_token
                 )
-            ):
+                native_alive = (
+                    _dispatch_origin_birth_token(descriptor.native_pid)
+                    == descriptor.native_birth_token
+                )
+                if not owner_alive and not native_alive:
+                    break
                 if time.monotonic() >= deadline:
                     _stop_service_process(descriptor.owner_pid, descriptor.owner_birth_token)
                     _stop_service_process(descriptor.native_pid, descriptor.native_birth_token)
                     break
-                if (
-                    _dispatch_origin_birth_token(descriptor.owner_pid)
-                    != descriptor.owner_birth_token
-                ):
+                if not owner_alive:
                     _stop_service_process(descriptor.native_pid, descriptor.native_birth_token)
                     break
                 time.sleep(0.05)
             _remove_retired_service_socket(descriptor)
             self._park_shared_hermes(self._owner_root(state.service_incarnation))
-            if self.m_force_cleanup:
+            if self.m_detached_process is not None:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    self.m_detached_process.wait(timeout=1.0)
+                self.m_detached_process = None
+            if self.m_force_cleanup and not self._is_detached_owner():
                 with self._socket_scope():
                     if tmux_session_exists(
                         session_name=state.tmux_session_name, allow_missing_server=True

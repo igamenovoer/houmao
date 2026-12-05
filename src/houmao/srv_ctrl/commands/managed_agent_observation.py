@@ -26,6 +26,10 @@ from houmao.agents.realm_controller.managed_control import (
 )
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
 from houmao.agents.realm_controller.registry_storage import is_live_agent_record_fresh
+from houmao.agents.realm_controller.run_modes import (
+    emit_codex_legacy_tui_tracking_warning,
+    is_legacy_codex_tui_backend,
+)
 from houmao.agents.realm_controller.runtime import RuntimeSessionController, resume_runtime_session
 from houmao.agents.realm_controller.web_observation import (
     WebObservation,
@@ -169,6 +173,19 @@ def observe_selected_agent(
         )
     liveness = record.liveness
     memory = manifest.runtime if manifest is not None else None
+    diagnostics = list(detail.summary_state.diagnostics)
+    legacy_codex = is_legacy_codex_tui_backend(record.identity.tool, record.identity.backend) or (
+        manifest is not None and is_legacy_codex_tui_backend(manifest.tool, manifest.backend)
+    )
+    if legacy_codex:
+        warning = emit_codex_legacy_tui_tracking_warning(context="managed agent state inspection")
+        if not any(item.kind == "codex_legacy_tui_tracking_deprecated" for item in diagnostics):
+            diagnostics.append(
+                HoumaoErrorDetail(
+                    kind="codex_legacy_tui_tracking_deprecated",
+                    message=warning,
+                )
+            )
     summary = detail.summary_state.model_copy(
         update={
             "publication": HoumaoManagedAgentPublicationView(
@@ -181,6 +198,7 @@ def observe_selected_agent(
                     else None
                 ),
             ),
+            "diagnostics": diagnostics,
             "memory_root": memory.memory_root if memory is not None else None,
             "memo_file": memory.memo_file if memory is not None else None,
             "pages_dir": memory.pages_dir if memory is not None else None,

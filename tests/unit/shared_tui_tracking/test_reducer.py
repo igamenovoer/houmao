@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from houmao.shared_tui_tracking.models import (
     RecordedInputEvent,
     RecordedObservation,
@@ -147,9 +149,12 @@ def test_shared_replay_maps_runtime_loss_to_tui_down() -> None:
     assert timeline[0].last_turn_result == "none"
 
 
-def test_codex_replay_restart_waits_for_fresh_provider_surface() -> None:
+def test_codex_replay_restart_waits_for_fresh_provider_surface(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A new live process cannot inherit the exited generation's ready prompt."""
 
+    caplog.set_level(logging.WARNING, logger="houmao.shared_tui_tracking.registry")
     up = RuntimeObservation(
         ts_utc="2026-03-20T00:00:00+00:00",
         elapsed_seconds=0.0,
@@ -192,12 +197,13 @@ def test_codex_replay_restart_waits_for_fresh_provider_surface() -> None:
         _observation(sample_id="s000004", elapsed_seconds=3.0, output_text=fresh_ready, runtime=up),
     ]
 
-    timeline, _events = replay_timeline(
-        observations=observations,
-        tool="codex",
-        observed_version="0.162.1",
-        settle_seconds=1.0,
-    )
+    with pytest.warns(DeprecationWarning, match="codex_app_server_tui"):
+        timeline, _events = replay_timeline(
+            observations=observations,
+            tool="codex",
+            observed_version="0.162.1",
+            settle_seconds=1.0,
+        )
 
     assert timeline[0].surface_ready_posture == "yes"
     assert timeline[1].diagnostics_availability == "tui_down"
@@ -206,6 +212,8 @@ def test_codex_replay_restart_waits_for_fresh_provider_surface() -> None:
     assert "provider_surface_not_fresh" in timeline[2].notes
     assert timeline[3].surface_ready_posture == "yes"
     assert timeline[3].turn_phase == "ready"
+    assert len(caplog.records) == 1
+    assert '"event": "deprecated_profile_resolved"' in caplog.records[0].getMessage()
 
 
 def test_shared_replay_debug_logs_snapshot_processing_without_raw_prompt_text(caplog) -> None:

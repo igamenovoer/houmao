@@ -709,3 +709,100 @@ def test_late_headless_request_reports_conflict_without_native_second_charge(
     service.collect()
     assert service.get_usage().records == [original]
     assert "late_accounting_evidence_conflict" in service.get_usage().collection.diagnostics
+
+
+@pytest.mark.parametrize(
+    ("metadata_key", "version", "qualified"),
+    [
+        ("codex_app_server_tui", "0.170.0", True),
+        ("codex_app_server_tui", "0.173.0", True),
+        ("codex_app_server", "0.173.0", True),
+        ("codex_app_server_tui", "0.171.0", False),
+    ],
+)
+def test_codex_app_server_tui_recovers_native_service_journal_usage(
+    tmp_path: Path, metadata_key: str, version: str, qualified: bool
+) -> None:
+    """Settle codex_app_server_tui turns from codex-native-turn.json receipts."""
+
+    manifest = _manifest(tmp_path, backend="codex_app_server_tui")
+    workspace = str(tmp_path / "workspace")
+    payload = json.loads(manifest.read_text())
+    payload["working_directory"] = workspace
+    payload["backend_state"]["service_incarnation"] = "codex-tui-incarnation"
+    payload["launch_plan"]["metadata"] = {metadata_key: {"detected_version": version}}
+    manifest.write_text(json.dumps(payload))
+
+    service = UsageService.from_manifest(manifest)
+    turn_dir = manifest.parent / "manifest.turn-artifacts" / "request-tui"
+    service.begin_headless_turn(
+        turn_id="request-tui", turn_dir=turn_dir, turn_index=1, new_session=False
+    )
+    rollout = tmp_path / "home" / "sessions" / "2026" / "rollout-thread-a.jsonl"
+    _append(
+        rollout,
+        {
+            "type": "session_meta",
+            "payload": {"id": "thread-a", "cwd": workspace, "cli_version": version},
+        },
+    )
+    _append(rollout, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-1"}})
+    _append(
+        rollout,
+        {"type": "turn_context", "payload": {"turn_id": "t-1", "model": "test-model"}},
+    )
+    _append(
+        rollout,
+        {
+            "type": "token_usage_record",
+            "payload": {
+                "thread_id": "thread-a",
+                "turn_id": "t-1",
+                "root_turn_id": "t-1",
+                "response_id": "resp-tui",
+                "usage": {"input_tokens": 18, "output_tokens": 6},
+            },
+        },
+    )
+    _append(rollout, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-1"}})
+    (turn_dir / "process.json").write_text(
+        json.dumps({"child_pid": 9, "child_birth_token": "proc:9"})
+    )
+    (turn_dir / "codex-native-turn.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "agent_id": "agent-a",
+                "runtime_session_id": "runtime-a",
+                "generation_id": "generation-1",
+                "service_incarnation": "codex-tui-incarnation",
+                "request_id": "request-tui",
+                "native_session_id": "thread-a",
+                "native_turn_id": "t-1",
+                "rollout_path": str(rollout),
+                "terminal": "completed",
+                "process_id": 9,
+                "process_birth_token": "proc:9",
+                "settled_at_utc": "2026-12-04T00:00:00+00:00",
+            }
+        )
+    )
+
+    usage = UsageService.from_manifest(manifest)
+    usage.collect()
+    page = usage.get_usage()
+    assert len(page.records) == 1
+    record = page.records[0]
+    assert record.backend == "codex_app_server_tui"
+    assert record.turn_id == "request-tui"
+    assert record.provider_turn_id == "t-1"
+    [source] = [item for item in record.sources if item.accounting]
+    assert source.provider_version == version
+    if qualified:
+        assert source.measurement_scope == "request"
+        assert record.token_usage.input_tokens.value == 18
+        assert record.token_usage.output_tokens.value == 6
+    else:
+        assert source.measurement_scope == "unknown"
+        assert record.token_usage.input_tokens.value is None
+        assert record.token_usage.output_tokens.value is None

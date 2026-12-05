@@ -687,3 +687,283 @@ def test_resolve_manifest_session_authority_rejects_missing_gateway_authority(
             manifest_path=manifest_path,
             payload=parse_session_manifest_payload(payload, source=str(manifest_path)),
         )
+
+
+def test_codex_app_server_tui_manifest_registry_locator_round_trip_and_schemas(
+    tmp_path: Path,
+) -> None:
+    """Validate codex_app_server_tui across manifest, launch plan, registry, locator, and schemas."""
+
+    from importlib import resources
+    import jsonschema
+
+    from houmao.agents.realm_controller.registry_models import (
+        ExternalManagedAgentRegistryRecordV1,
+        LiveAgentRegistryRecordV2,
+        ManagedAgentRegistryRecordV3,
+    )
+    from houmao.execution.locators import ExecutorAgentLocatorV1
+
+    binding = observed_local_binding(
+        working_directory=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        registry_root=tmp_path / "registry",
+        tmux_socket=str(tmp_path / "tmux.sock"),
+    )
+    plan = replace(
+        _sample_plan(tmp_path),
+        backend="codex_app_server_tui",
+        tool="codex",
+        executable="/selected/codex",
+        args=["app-server", "--listen", "unix://"],
+        home_env_var="CODEX_HOME",
+        native_surface_kind="terminal",
+        execution_binding=binding,
+        role_injection=RoleInjectionPlan(
+            method="native_developer_instructions",
+            role_name="gpu-kernel-coder",
+            prompt="Be precise",
+        ),
+        metadata={"tmux_socket_path": binding.tmux_socket},
+    )
+    launch_payload = plan.redacted_payload()
+    schemas_dir = resources.files("houmao.agents.realm_controller.schemas")
+    jsonschema.validate(
+        launch_payload,
+        json.loads((schemas_dir / "launch_plan.v3.schema.json").read_text(encoding="utf-8")),
+    )
+
+    payload = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=plan,
+            role_name="gpu-kernel-coder",
+            brain_manifest_path=tmp_path / "brain.yaml",
+            **_identity_fields("HOUMAO-codex-tui"),
+            session_id="runtime-id",
+            registry_generation_id="generation",
+            backend_state={
+                "runtime_session_id": "runtime-id",
+                "generation_id": "generation",
+                "service_incarnation": "incarnation",
+                "native_session_id": "codex-thread",
+                "working_directory": str(tmp_path),
+                "tmux_session_name": "HOUMAO-codex-tui",
+                "tmux_window_id": "@7",
+                "tmux_pane_id": "%7",
+                "pane_pid": 4321,
+                "pane_birth_token": "birth-token",
+            },
+        )
+    )
+    manifest_schema = json.loads(
+        (schemas_dir / "session_manifest.v6.schema.json").read_text(encoding="utf-8")
+    )
+    assert "codex_app_server_tui" in manifest_schema["properties"]["backend"]["enum"]
+    assert (
+        "codex_app_server_tui"
+        in manifest_schema["$defs"]["LaunchPlanPayloadV1"]["properties"]["backend"]["enum"]
+    )
+    assert (
+        "codex_app_server_tui"
+        in manifest_schema["$defs"]["SessionManifestAgentLaunchAuthorityV1"]["properties"][
+            "backend"
+        ]["enum"]
+    )
+    schema_payload = deepcopy(payload)
+    schema_payload["runtime"].pop("launch_environment_file", None)
+    jsonschema.validate(schema_payload, manifest_schema)
+
+    manifest_path = tmp_path / "codex-app-server-tui.json"
+    write_session_manifest(manifest_path, payload)
+    loaded = load_session_manifest(manifest_path)
+    parsed = parse_session_manifest_payload(loaded.payload, source=str(manifest_path))
+    assert parsed.mode == "tui"
+    assert parsed.backend == "codex_app_server_tui"
+    assert parsed.native_surface is not None
+    assert parsed.native_surface.kind == "terminal"
+    assert parsed.native_surface.tmux_session_name == "HOUMAO-codex-tui"
+    assert parsed.native_surface.pane_id == "%7"
+    assert parsed.tmux is not None and parsed.tmux.primary_window_role == "managed_agent_surface"
+    assert parsed.interactive is not None and parsed.interactive.role_bootstrap_applied is None
+    assert (
+        parsed.headless is None
+        and parsed.local_interactive is None
+        and parsed.cao is None
+        and parsed.houmao_server is None
+        and parsed.codex is None
+    )
+
+    invalid_section = deepcopy(payload)
+    invalid_section["local_interactive"] = {
+        "turn_index": 0,
+        "role_bootstrap_applied": False,
+        "working_directory": str(tmp_path),
+    }
+    with pytest.raises(SessionManifestError, match="Structured TUI manifests omit"):
+        parse_session_manifest_payload(invalid_section, source="invalid-section")
+
+    invalid_role = deepcopy(payload)
+    invalid_role["tmux"]["primary_window_role"] = "supervisor_logs"
+    with pytest.raises(SessionManifestError, match="managed_agent_surface"):
+        parse_session_manifest_payload(invalid_role, source="invalid-role")
+
+    managed_record = ManagedAgentRegistryRecordV3.model_validate(
+        {
+            "schema_version": 5,
+            "execution_binding": binding.model_dump(mode="json"),
+            "agent_name": "HOUMAO-codex-tui",
+            "agent_id": payload["agent_id"],
+            "generation_id": "generation",
+            "lifecycle": {
+                "state": "active",
+                "relaunchable": True,
+                "state_updated_at": "2026-12-04T00:00:00Z",
+            },
+            "identity": {"backend": "codex_app_server_tui", "tool": "codex"},
+            "mode": "tui",
+            "native_surface": {
+                "kind": "terminal",
+                "tmux_session_name": "HOUMAO-codex-tui",
+                "pane_id": "%7",
+            },
+            "runtime": {
+                "manifest_path": str(manifest_path),
+                "session_root": str(tmp_path),
+            },
+            "terminal": {
+                "kind": "tmux",
+                "current_session_name": "HOUMAO-codex-tui",
+                "last_session_name": "HOUMAO-codex-tui",
+                "socket_path": binding.tmux_socket,
+            },
+            "liveness": {
+                "published_at": "2026-12-04T00:00:00Z",
+                "lease_expires_at": "2026-12-04T00:10:00Z",
+            },
+            "mailboxes": {
+                "offline": {"revision": "offline-empty", "binding": None},
+                "online": {"revision": "online-empty", "binding": None},
+            },
+            "canonical_mail_identity": None,
+        }
+    )
+    jsonschema.validate(
+        managed_record.model_dump(mode="json"),
+        json.loads(
+            (schemas_dir / "managed_agent_registry_record.v5.schema.json").read_text(
+                encoding="utf-8"
+            )
+        ),
+    )
+
+    live_record = LiveAgentRegistryRecordV2.model_validate(
+        {
+            "schema_version": 2,
+            "agent_name": "HOUMAO-codex-tui",
+            "agent_id": payload["agent_id"],
+            "generation_id": "generation",
+            "published_at": "2026-12-04T00:00:00Z",
+            "lease_expires_at": "2026-12-04T00:10:00Z",
+            "identity": {"backend": "codex_app_server_tui", "tool": "codex"},
+            "native_surface": {
+                "kind": "terminal",
+                "tmux_session_name": "HOUMAO-codex-tui",
+                "pane_id": "%7",
+            },
+            "runtime": {"manifest_path": str(manifest_path)},
+            "terminal": {"kind": "tmux", "session_name": "HOUMAO-codex-tui"},
+        }
+    )
+    jsonschema.validate(
+        live_record.model_dump(mode="json"),
+        json.loads(
+            (schemas_dir / "live_agent_registry_record.v2.schema.json").read_text(encoding="utf-8")
+        ),
+    )
+
+    external_record = ExternalManagedAgentRegistryRecordV1.model_validate(
+        {
+            "schema_version": 1,
+            "kind": "external_communication_only",
+            "local_name": "codex-remote",
+            "external_agent_id": "codex-remote-1",
+            "generation_id": "generation",
+            "pair_api_base_url": "http://127.0.0.1:9889",
+            "remote_agent_ref": "codex-remote-ref",
+            "created_at_utc": "2026-12-04T00:00:00Z",
+            "updated_at_utc": "2026-12-04T00:00:00Z",
+            "cached_identity": {
+                "tracked_agent_id": "codex-remote-1",
+                "transport": "tui",
+                "mode": "tui",
+                "backend": "codex_app_server_tui",
+                "tool": "codex",
+            },
+        }
+    )
+    jsonschema.validate(
+        external_record.model_dump(mode="json"),
+        json.loads(
+            (schemas_dir / "external_managed_agent_registry_record.v1.schema.json").read_text(
+                encoding="utf-8"
+            )
+        ),
+    )
+
+    locator = ExecutorAgentLocatorV1(
+        agent_id=payload["agent_id"],
+        agent_name="HOUMAO-codex-tui",
+        tool="codex",
+        mode="tui",
+        backend="codex_app_server_tui",
+        profile_name=binding.profile_name,
+        binding=binding,
+    )
+    locator_schema = json.loads(
+        resources.files("houmao.execution")
+        .joinpath("schemas/executor_agent_locator.v2.schema.json")
+        .read_text(encoding="utf-8")
+    )
+    jsonschema.validate(locator.model_dump(mode="json"), locator_schema)
+
+
+def test_persisted_legacy_codex_local_interactive_manifest_decodes_without_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep pre-existing Codex local_interactive manifests readable when legacy env is unset."""
+
+    from houmao.agents.realm_controller.run_modes import CODEX_LEGACY_TUI_TRACKING_ENV_VAR
+
+    monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
+    plan = replace(
+        _sample_local_interactive_plan(tmp_path),
+        tool="codex",
+        executable="codex",
+        home_env_var="CODEX_HOME",
+        role_injection=RoleInjectionPlan(
+            method="native_developer_instructions",
+            role_name="gpu-kernel-coder",
+            prompt="Be precise",
+        ),
+    )
+    payload = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=plan,
+            role_name="gpu-kernel-coder",
+            brain_manifest_path=tmp_path / "brain.yaml",
+            **_identity_fields("HOUMAO-codex-legacy"),
+            backend_state={
+                "turn_index": 1,
+                "role_bootstrap_applied": False,
+                "working_directory": str(tmp_path),
+                "tmux_session_name": "HOUMAO-codex-legacy",
+                "tmux_pane_id": "%2",
+            },
+        )
+    )
+    path = tmp_path / "legacy-codex.json"
+    write_session_manifest(path, payload)
+    parsed = parse_session_manifest_payload(load_session_manifest(path).payload, source=str(path))
+    assert parsed.tool == "codex"
+    assert parsed.mode == "tui"
+    assert parsed.backend == "local_interactive"

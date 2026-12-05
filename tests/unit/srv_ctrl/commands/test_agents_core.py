@@ -232,7 +232,12 @@ def _install_basic_launch_patches(
 @pytest.mark.parametrize(
     ("tool", "mode", "refusal"),
     [
-        ("codex", "tui", None),
+        ("claude", "tui", None),
+        (
+            "codex",
+            "tui",
+            "Structured TUI backend `codex_app_server_tui` uses native readiness",
+        ),
         ("codex", "headless", "require a terminal native surface"),
         ("codex", "service", "require a terminal native surface"),
         ("dsh", "web", "require a terminal native surface"),
@@ -568,7 +573,7 @@ def test_launch_managed_agent_locally_forwards_gateway_args_to_runtime(
             agent_def_dir=source_agent_def_dir,
             preset=SimpleNamespace(
                 tool_params={},
-                tool="codex",
+                tool="claude",
                 skills=(),
                 setup="default",
                 auth="work",
@@ -578,10 +583,10 @@ def test_launch_managed_agent_locally_forwards_gateway_args_to_runtime(
                 mailboxes=None,
                 extra=None,
             ),
-            preset_path=source_agent_def_dir / "presets" / "researcher-codex-default.yaml",
+            preset_path=source_agent_def_dir / "presets" / "researcher-claude-default.yaml",
             role_name="researcher",
             role_prompt="You are a precise repo researcher.",
-            tool="codex",
+            tool="claude",
         ),
     )
     monkeypatch.setattr(
@@ -618,7 +623,7 @@ def test_launch_managed_agent_locally_forwards_gateway_args_to_runtime(
         auth=None,
         session_name="HOUMAO-repo-research-1",
         mode="tui",
-        provider="codex",
+        provider="claude_code",
         working_directory=working_directory,
         source_working_directory=repo_root,
         source_agent_def_dir=source_agent_def_dir,
@@ -2641,10 +2646,14 @@ def test_invalid_kimi_config_leaves_force_predecessor_intact(
     assert list(runtime.iterdir()) == [previous]
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_backend"),
+    [("service", "codex_app_server"), ("tui", "codex_app_server_tui")],
+)
 def test_codex_service_below_minimum_leaves_force_predecessor_intact(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, expected_backend: str
 ) -> None:
-    """Native service preflight still runs before forced takeover in as-is mode."""
+    """Native Codex app-server preflight runs before forced takeover in as-is mode."""
 
     from houmao.srv_ctrl.commands.agents import core
 
@@ -2679,15 +2688,17 @@ def test_codex_service_below_minimum_leaves_force_predecessor_intact(
     monkeypatch.setattr(
         core,
         "_perform_managed_force_takeover",
-        lambda *args, **kwargs: pytest.fail("Below-minimum service reached force takeover"),
+        lambda *args, **kwargs: pytest.fail("Below-minimum Codex backend reached force takeover"),
     )
     monkeypatch.setattr(
         core,
         "build_brain_home",
-        lambda *args, **kwargs: pytest.fail("Below-minimum service reached home construction"),
+        lambda *args, **kwargs: pytest.fail(
+            "Below-minimum Codex backend reached home construction"
+        ),
     )
 
-    with pytest.raises(click.ClickException, match=r"codex_app_server.*>=0\.169\.0.*0\.168\.0"):
+    with pytest.raises(click.ClickException, match=rf"{expected_backend}.*>=0\.170\.0.*0\.168\.0"):
         launch_managed_agent_locally(
             agents="researcher",
             agent_name="worker-a",
@@ -2695,11 +2706,12 @@ def test_codex_service_below_minimum_leaves_force_predecessor_intact(
             agent_id_mode="name-hash",
             auth=None,
             session_name=None,
-            mode="service",
+            mode=mode,
             provider="codex",
             operator_prompt_mode="as_is",
             working_directory=tmp_path,
             source_agent_def_dir=source,
+            source_env={},
             headless_display_style="plain",
             headless_display_detail="concise",
             force_mode="clean",

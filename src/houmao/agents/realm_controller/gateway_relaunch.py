@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import asyncio
 import hashlib
 import json
@@ -13,15 +14,62 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from houmao.agents.realm_controller.backends.dispatch_control import _dispatch_origin_birth_token
+from houmao.agents.realm_controller.errors import SessionManifestError
 from houmao.agents.realm_controller.gateway_access_runtime import gateway_access_for_manifest
 from houmao.agents.realm_controller.gateway_plugin_host import _CredentialReader, _checkout_root
 from houmao.agents.realm_controller.gateway_storage import GatewayPaths, load_gateway_desired_config
 from houmao.agents.realm_controller.managed_terminal import observe_primary_tmux
+from houmao.agents.realm_controller.models import BackendKind
+from houmao.agents.realm_controller.run_modes import (
+    MANAGED_STRUCTURED_TUI_BACKENDS,
+    codex_legacy_tui_tracking_rejection_message,
+    emit_codex_legacy_tui_tracking_warning,
+    is_codex_legacy_tui_tracking_enabled,
+    is_legacy_codex_tui_backend,
+)
 from houmao.gateway._access_storage import read_private_access_file
 from houmao.gateway.plugins import GatewayPluginConfiguration, load_plugin_definition
 
 if TYPE_CHECKING:
     from houmao.agents.realm_controller.runtime import RuntimeSessionController
+
+
+def ensure_legacy_codex_relaunch_allowed(
+    tool: str,
+    backend: BackendKind,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Enforce the ``HOUMAO_CODEX_LEGACY_TUI_TRACKING`` gate on persisted legacy Codex relaunches.
+
+    Parameters
+    ----------
+    tool:
+        Persisted managed tool identifier.
+    backend:
+        Persisted runtime backend kind.
+    env:
+        Optional environment mapping inspected for the legacy escape hatch.
+
+    Returns
+    -------
+    str | None
+        Emitted retirement warning when legacy Codex ``local_interactive`` relaunch is
+        explicitly forced via ``HOUMAO_CODEX_LEGACY_TUI_TRACKING``; ``None`` for non-legacy
+        backends.
+
+    Raises
+    ------
+    SessionManifestError
+        Raised before mutating runtime state when relaunching a persisted Codex
+        ``local_interactive`` agent without ``HOUMAO_CODEX_LEGACY_TUI_TRACKING`` enabled.
+    """
+
+    if not is_legacy_codex_tui_backend(tool, backend):
+        return None
+    if not is_codex_legacy_tui_tracking_enabled(env):
+        raise SessionManifestError(codex_legacy_tui_tracking_rejection_message(action="relaunch"))
+    return emit_codex_legacy_tui_tracking_warning(context="relaunch")
 
 
 class _RecoveryEvidence(BaseModel):
@@ -56,7 +104,7 @@ def _body_evidence(
     native = getattr(controller.backend_session, "plugin_execution_identity", None)
     if callable(native):
         identity = native()
-    elif manifest.backend == "hermes_tui":
+    elif manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
         state = controller.observe_managed_tui()
         if not (state.connection_ready and state.native_session_id and state.service_incarnation):
             raise ValueError("Missing native session identity")
@@ -190,6 +238,11 @@ async def _verify_registrations(
 def verify_gateway_recovery(controller: RuntimeSessionController, paths: GatewayPaths) -> bool:
     """Require the saved body, same managed key, and current provider registrations."""
 
+    if (
+        is_legacy_codex_tui_backend(controller.launch_plan.tool, controller.launch_plan.backend)
+        and not is_codex_legacy_tui_tracking_enabled()
+    ):
+        return False
     try:
         stamp = _RecoveryEvidence.model_validate_json(
             read_private_access_file(paths.gateway_root / "relaunch-continuity.json")

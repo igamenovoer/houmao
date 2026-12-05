@@ -496,6 +496,62 @@ class TestRegistryDiscoveryScan:
         tmux.assert_not_called()
         assert svc.index.get_by_id("hermes-agent") is not None
 
+    def test_codex_app_server_tui_discovery_does_not_require_a_live_tmux_view(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep codex_app_server_tui discoverable and preserve its non-secret terminal handoff."""
+
+        surface = TerminalNativeSurfaceV1(tmux_session_name="HOUMAO-codex-pane", pane_id="%7")
+        record = _make_record(
+            agent_id="codex-native-agent",
+            agent_name="HOUMAO-codex",
+            session_name="HOUMAO-codex-pane",
+            tool="codex",
+            backend="codex_app_server_tui",
+            native_surface=surface,
+        )
+        _write_record(tmp_path / "registry", record, observed_tool_version="0.173.0")
+        svc = self._make_service(tmp_path)
+        with patch("houmao.passive_server.discovery._get_live_tmux_session_names") as tmux:
+            svc.scan_once()
+
+        tmux.assert_not_called()
+        discovered = svc.index.get_by_id("codex-native-agent")
+        assert discovered is not None
+        assert discovered.summary.mode == "tui"
+        assert discovered.summary.backend == "codex_app_server_tui"
+        assert discovered.summary.native_surface_kind == "terminal"
+        assert discovered.summary.native_surface == surface
+        assert discovered.observed_tool_version == "0.173.0"
+
+    def test_legacy_codex_local_interactive_remains_discoverable_for_read_only_observation(
+        self, tmp_path: Path
+    ) -> None:
+        """Discover pre-existing legacy Codex local_interactive agents without env opt-in."""
+
+        surface = TerminalNativeSurfaceV1(tmux_session_name="HOUMAO-codex-legacy", pane_id="%3")
+        record = _make_record(
+            agent_id="codex-legacy-agent",
+            agent_name="HOUMAO-codex-legacy",
+            session_name="HOUMAO-codex-legacy",
+            tool="codex",
+            backend="local_interactive",
+            native_surface=surface,
+        )
+        _write_record(tmp_path / "registry", record, observed_tool_version="0.173.0")
+        svc = self._make_service(tmp_path)
+        with patch(
+            "houmao.passive_server.discovery._get_live_tmux_session_names",
+            return_value={"HOUMAO-codex-legacy"},
+        ):
+            svc.scan_once()
+
+        discovered = svc.index.get_by_id("codex-legacy-agent")
+        assert discovered is not None
+        assert discovered.summary.mode == "tui"
+        assert discovered.summary.backend == "local_interactive"
+        assert discovered.observed_tool_version == "0.173.0"
+
     def test_malformed_record_excluded(self, tmp_path: Path) -> None:
         registry_root = tmp_path / "registry"
         agent_dir = registry_root / "live_agents" / "bad1"

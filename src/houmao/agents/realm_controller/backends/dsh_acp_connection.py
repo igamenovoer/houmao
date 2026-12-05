@@ -19,12 +19,21 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Literal
+from typing import Any
 
 from houmao.agents.realm_controller.backends.dispatch_control import _dispatch_origin_birth_token
 from houmao.agents.realm_controller.backends.dsh_diagnostics import (
     dsh_diagnostic_secrets,
     sanitize_dsh_diagnostic,
+)
+from houmao.agents.realm_controller.backends.jsonrpc_transport import (
+    SERVER_REQUEST_PENDING as SERVER_REQUEST_PENDING,
+    JsonRpcFraming as JsonRpcFraming,
+    JsonRpcTransport as JsonRpcTransport,
+    RequestHandler as RequestHandler,
+    ServerRequestHandler as ServerRequestHandler,
+    ServerRequestId as ServerRequestId,
+    ServerRequestOutcome as ServerRequestOutcome,
 )
 
 
@@ -86,11 +95,12 @@ class DshAcpConnection:
         self.m_notifications: queue.Queue[dict[str, Any]] = queue.Queue()
         self.m_retain_notifications: bool = True
         self.m_notification_sink: Callable[[dict[str, Any], int], None] | None = None
-        self.m_framing: Literal["acp", "codex"] = "acp"
+        self.m_framing: JsonRpcFraming = "acp"
         self.m_write_timeout: float | None = None
         self.m_diagnostics: deque[str] = deque(maxlen=128)
         self.m_failure: DshAcpProtocolError | None = None
-        self.m_request_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None
+        self.m_request_handler: RequestHandler | None = None
+        self.m_server_request_handler: ServerRequestHandler | None = None
         self.m_frame_sink: Callable[[str], None] | None = None
         self.m_stderr_sink: Callable[[str], None] | None = None
         self.m_secret_values: tuple[str, ...] = ()
@@ -106,13 +116,14 @@ class DshAcpConnection:
         *,
         cwd: Path,
         env: Mapping[str, str],
-        request_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        request_handler: RequestHandler | None = None,
+        server_request_handler: ServerRequestHandler | None = None,
         frame_sink: Callable[[str], None] | None = None,
         stderr_sink: Callable[[str], None] | None = None,
         secret_values: Sequence[str] = (),
         retain_notifications: bool = True,
         write_timeout: float | None = None,
-        framing: Literal["acp", "codex"] = "acp",
+        framing: JsonRpcFraming = "acp",
         notification_sink: Callable[[dict[str, Any], int], None] | None = None,
     ) -> DshAcpConnection:
         """Start an explicitly configured worker and its independent readers.
@@ -125,6 +136,9 @@ class DshAcpConnection:
             Resolved workspace and complete isolated process environment.
         request_handler:
             Qualified permission handler. Missing handlers reject requests.
+        server_request_handler:
+            Optional request-ID-aware server request handler that may return
+            ``SERVER_REQUEST_PENDING`` to leave a request unresolved.
         frame_sink:
             Private raw-provider artifact writer, separate from rendered output.
         stderr_sink:
@@ -141,8 +155,11 @@ class DshAcpConnection:
             Nonblocking notification handler with its own bounded retention.
         """
 
+        if request_handler is not None and server_request_handler is not None:
+            raise ValueError("Specify at most one of request_handler or server_request_handler")
         instance = cls()
         instance.m_request_handler = request_handler
+        instance.m_server_request_handler = server_request_handler
         instance.m_frame_sink = frame_sink
         instance.m_stderr_sink = stderr_sink
         instance.m_secret_values = (*dsh_diagnostic_secrets(env), *secret_values)
@@ -518,18 +535,27 @@ class DshAcpConnection:
     def _answer_request(self, frame: dict[str, Any]) -> None:
         """Answer supported requests without occupying the protocol reader."""
 
-        response: dict[str, Any] = {"jsonrpc": "2.0", "id": frame["id"]}
-        if self.m_request_handler is None:
+        request_id: ServerRequestId = frame["id"]
+        response: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+        if self.m_server_request_handler is None and self.m_request_handler is None:
             response["error"] = {"code": -32601, "message": "Unsupported ACP client request"}
         else:
             try:
-                response["result"] = self.m_request_handler(
-                    frame["method"], frame.get("params", {})
-                )
+                if self.m_server_request_handler is not None:
+                    outcome = self.m_server_request_handler(
+                        request_id, frame["method"], frame.get("params", {})
+                    )
+                else:
+                    assert self.m_request_handler is not None
+                    outcome = self.m_request_handler(frame["method"], frame.get("params", {}))
             except NotImplementedError:
                 response["error"] = {"code": -32601, "message": "Unsupported ACP client request"}
             except Exception:
                 response["error"] = {"code": -32603, "message": "ACP client request refused"}
+            else:
+                if outcome is SERVER_REQUEST_PENDING:
+                    return
+                response["result"] = outcome
         try:
             self._write(response)
         except (OSError, ValueError, DshAcpProtocolError):

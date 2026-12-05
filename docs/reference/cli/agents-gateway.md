@@ -65,11 +65,11 @@ The command prints `url`, `mode`, and `expires_at_utc`. Keep the URL private as 
 
 ### Control Prompt and Interrupt
 
-Use `agents single --agent-id ID control prompt --text TEXT` for verbatim input and `control interrupt` to interrupt execution. Immediate dispatch is the default. Choose `--dispatch queued` for supported durable queue admissions. A bare target supports same-host immediate control. Service-mode targets default to unbounded turn budgets while the owner and native pipe stay healthy; pass `--turn-timeout-seconds <seconds>` or `--inactivity-timeout-seconds <seconds>` when a hard wall-clock or idle-model cap is desired (inactivity pauses during active tools, and expiration sends native cancellation before uncertainty). Non-service targets reject those flags with HTTP 422. Live service progress appears on `agents single --agent-id ID state` and `gateway status` through `activity_phase`, `last_activity_at_utc`, `activity_sequence`, and `active_tool_count`. A queued receipt identifies the accepted operation. Use the saved turn ID for headless status, events, stdout and stderr.
+Use `agents single --agent-id ID control prompt --text TEXT` for verbatim input and `control interrupt` to interrupt execution. Immediate dispatch is the default. Choose `--dispatch queued` for supported durable queue admissions. A bare target supports same-host immediate control. Service-mode targets and structured `codex_app_server_tui` targets default to unbounded turn budgets while the owner and native transport stay healthy; pass `--turn-timeout-seconds <seconds>` or `--inactivity-timeout-seconds <seconds>` when a hard wall-clock or idle-model cap is desired (inactivity pauses during active tools, and expiration sends native cancellation before uncertainty). Other non-Web targets reject those flags with HTTP 422. Live native progress appears on `agents single --agent-id ID state` and `gateway status` through `activity_phase`, `last_activity_at_utc`, `activity_sequence`, `active_tool_count`, and (for structured native TUIs) `approval_pending` and independent `terminal_attachment`. A queued receipt identifies the accepted operation. Use the saved turn ID for headless status, events, stdout and stderr.
 
 ### `send-keys`
 
-Submit the explicit gateway raw control-input path for one managed agent.
+Submit the explicit gateway raw control-input path for one managed agent. Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`), persistent services, and Web targets reject `send-keys` with HTTP 501 `unsupported_capability`; use `control prompt` and `control interrupt` for semantic control, and `gateway terminal-entry` or tmux attachment for human terminal handoff.
 
 ```
 houmao-mgr agents single --agent-id <id> gateway send-keys [OPTIONS]
@@ -196,7 +196,7 @@ houmao-mgr agents single --agent-id <id> gateway reminders remove [OPTIONS]
 
 ### `tui`
 
-Raw gateway-owned TUI tracking commands. These commands inspect the gateway's internal TUI state tracker, which captures terminal snapshots, readiness signals, and turn boundaries for the managed agent's TUI surface.
+Raw gateway-owned TUI tracking commands for parser-backed terminal targets (`local_interactive`, `cao_rest`, and `houmao_server_rest`). These commands inspect the gateway's internal TUI state tracker, which captures terminal snapshots, readiness signals, and turn boundaries for the managed agent's TUI surface. Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) reject every `gateway tui` subcommand with HTTP 501 `unsupported_capability` and point callers to `gateway status` (`/v1/status`). Pre-existing or `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1`-forced legacy Codex `local_interactive` agents continue to allow read-only inspection while emitting a deprecation warning.
 
 ```
 houmao-mgr agents single --agent-id <id> gateway tui [OPTIONS] COMMAND [ARGS]...
@@ -287,7 +287,7 @@ houmao-mgr agents single --agent-id <id> gateway mail-notifier status --channel 
 
 #### `mail-notifier enable`
 
-Enable or reconfigure the gateway mail-notifier for one managed agent. When enabled, the gateway polls the agent's mailbox at the specified interval and submits notification prompts for mail that matches the selected mode. The default `any_inbox` mode notifies for any unarchived inbox mail, including read or answered mail. The opt-in `unread_only` mode notifies only for unread unarchived inbox mail. `--appendix-text` replaces the runtime appendix appended to future notifier prompts; omit it to preserve the current appendix, or pass an empty value to clear it. `--context-error-policy` defaults to `continue_current`, so degraded context remains diagnostic and does not force reset. `--context-error-policy clear_context` is opt-in and clears context only when the live degraded diagnostic is recognized for the owning CLI tool. `--pre-notification-context-action compact` runs a supported compaction action before each notification prompt; v1 supports Codex TUI through `/compact` and rejects unsupported tool/backend combinations.
+Enable or reconfigure the gateway mail-notifier for one managed agent. When enabled, the gateway polls the agent's mailbox at the specified interval and submits notification prompts for mail that matches the selected mode. The default `any_inbox` mode notifies for any unarchived inbox mail, including read or answered mail. The opt-in `unread_only` mode notifies only for unread unarchived inbox mail. `--appendix-text` replaces the runtime appendix appended to future notifier prompts; omit it to preserve the current appendix, or pass an empty value to clear it. `--context-error-policy` defaults to `continue_current`, so degraded context remains diagnostic and does not force reset. `--context-error-policy clear_context` is opt-in and clears context only when the live degraded diagnostic is recognized for the owning CLI tool. `--pre-notification-context-action compact` runs a supported compaction action before each notification prompt; v1 supports parser-backed legacy Codex TUI (`local_interactive`) through `/compact` and rejects structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) as well as other unsupported tool or backend combinations.
 
 ```
 houmao-mgr agents single --agent-id <id> gateway mail-notifier enable --channel <offline|online> [OPTIONS]
@@ -299,7 +299,7 @@ houmao-mgr agents single --agent-id <id> gateway mail-notifier enable --channel 
 | `--mode [any_inbox\|unread_only]` | Notification mode. Defaults to `any_inbox`. |
 | `--appendix-text TEXT` | Runtime guidance appended to each generated notifier prompt. Empty string clears the stored appendix. |
 | `--context-error-policy [continue_current\|clear_context]` | Degraded-context policy. Defaults to `continue_current`; `clear_context` is opt-in and applies only to recognized tool-owned degraded diagnostics. |
-| `--pre-notification-context-action [none\|compact]` | Context action to run before each notification prompt. Defaults to `none`; `compact` is supported for live Codex TUI gateways. |
+| `--pre-notification-context-action [none\|compact]` | Context action to run before each notification prompt. Defaults to `none`; `compact` is supported only for parser-backed legacy Codex TUI gateways. |
 | `--pair-port INTEGER` | Houmao pair authority port override for explicit notifier enable. |
 
 #### `mail-notifier disable`
@@ -320,7 +320,7 @@ houmao-mgr agents single --agent-id <id> gateway mail-notifier disable --channel
 - `agents single --target-tmux-session <session> gateway ...` selects a fresh local registry record by its exact tmux session alias. Use `--agent-id` if the alias is ambiguous. Pair selection and Web entry require an agent ID or friendly name.
 - `agents self gateway ...` targets the caller's verified runtime manifest and uses its current gateway binding. It accepts no explicit selectors, `--current-session`, or `--pair-port`.
 - `--pair-port` is only supported on selected-agent `agents single ... gateway` commands. It selects the Houmao pair authority, not the live gateway listener port. Lower-level gateway listener overrides use runtime-facing flags such as `--gateway-port`.
-- Gateway TUI timing overrides take positive seconds and apply to the tracker created at launch.
+- Gateway TUI timing overrides take positive seconds and apply only to parser-backed trackers created at launch. Structured native TUI backends (`codex_app_server_tui` and `hermes_tui`) reject parser timing overrides at gateway startup.
 - An external communication-only record can address its remote gateway through the authenticated passive proxy. Use scoped `control prompt`, `control interrupt`, or `gateway status` for supported operations.
 - External targets are rejected for local gateway ownership commands such as `gateway web-entry`, `gateway terminal-entry`, `gateway send-keys`, self/current-session targeting, TUI snapshot helpers, reminders, and mail-notifier mutation.
 

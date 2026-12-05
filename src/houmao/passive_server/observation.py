@@ -22,6 +22,9 @@ from houmao.agents.realm_controller.native_surface import (
     TerminalNativeSurfaceV1,
     WebNativeSurfaceV1,
 )
+from houmao.agents.realm_controller.run_modes import (
+    emit_codex_legacy_tui_tracking_warning,
+)
 from houmao.execution.tmux import (
     TmuxCommandError,
     TmuxObservationUnavailable,
@@ -141,6 +144,17 @@ class AgentTuiObserver:
         generation_id: str | None = None,
     ) -> None:
         """Initialize one observer for a discovered agent."""
+
+        if backend is not None and backend in MANAGED_STRUCTURED_TUI_BACKENDS:
+            raise ValueError(
+                f"Backend {backend!r} uses structured native TUI observation and does not use "
+                "AgentTuiObserver."
+            )
+        if tool == "codex" and backend == "local_interactive":
+            emit_codex_legacy_tui_tracking_warning(
+                context=f"passive observer for agent {agent_id}",
+                logger=logger,
+            )
 
         self.m_agent_id: str = agent_id
         self.m_agent_name: str = agent_name

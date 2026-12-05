@@ -6,6 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
+
+from houmao.ag_ui.runtime import ag_ui_target_transport_family_for_backend
 from houmao.agents.realm_controller.gateway_models import GatewayServiceRequestSnapshotV1
 from houmao.agents.realm_controller.gateway_service import (
     GatewayServiceRuntime,
@@ -176,3 +179,26 @@ def test_gateway_runtime_reports_unavailable_artifact_and_tui_cases(tmp_path: Pa
     assert tui_observation.final_text is None
     assert tui_observation.status["backend"] == "local_interactive"
     assert tui_observation.status["targetTransportFamily"] == "tui"
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_family"),
+    [
+        ("codex_app_server_tui", "native_tui"),
+        ("hermes_tui", "native_tui"),
+        ("codex_app_server", "service"),
+        ("codex_headless", "headless"),
+        ("local_interactive", "tui"),
+        ("cao_rest", "tui"),
+        ("houmao_server_rest", "http_rest"),
+        ("dsh_web", "web"),
+        ("kimi_web", "web"),
+        ("unknown_backend", "unknown"),
+    ],
+)
+def test_ag_ui_target_transport_family_for_backend_maps_structured_native_tui(
+    backend: str, expected_family: str
+) -> None:
+    """Map codex_app_server_tui and hermes_tui to native_tui alongside existing families."""
+
+    assert ag_ui_target_transport_family_for_backend(backend) == expected_family

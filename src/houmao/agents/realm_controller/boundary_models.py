@@ -54,6 +54,7 @@ _TMUX_BACKED_BACKENDS: frozenset[BackendKind] = frozenset(
         "local_interactive",
         "codex_headless",
         "codex_app_server",
+        "codex_app_server_tui",
         "claude_headless",
         "kimi_headless",
         "kimi_acp",
@@ -832,6 +833,7 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
         if isinstance(self.native_surface, TerminalNativeSurfaceV1) and self.backend not in {
             "local_interactive",
             "hermes_tui",
+            "codex_app_server_tui",
             "cao_rest",
             "houmao_server_rest",
         }:
@@ -915,6 +917,19 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
                 )
             if self.backend == "codex_app_server":
                 self._validate_codex_service_state()
+        elif self.backend == "codex_app_server_tui":
+            if any(
+                section is not None
+                for section in (
+                    self.headless,
+                    self.local_interactive,
+                    self.cao,
+                    self.houmao_server,
+                )
+            ):
+                raise ValueError("Structured TUI manifests omit terminal/headless backend sections")
+            if self.tmux is not None and self.tmux.primary_window_role != "managed_agent_surface":
+                raise ValueError("Structured TUI tmux metadata must identify managed_agent_surface")
         elif self.backend in {
             "codex_headless",
             "claude_headless",

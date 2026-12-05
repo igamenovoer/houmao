@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import tomllib
 from typing import Any, Literal
@@ -21,12 +22,17 @@ from houmao.agents.mailbox_runtime_models import (
     MailboxesResolvedConfig,
     MailboxSlotConfig,
 )
+from houmao.agents.realm_controller.boundary_models import LaunchPlanPayloadV1
 from houmao.agents.realm_controller.launch_plan import (
     LaunchPlanRequest,
+    build_codex_app_server_tui_attach_command,
     build_launch_plan,
+    codex_app_server_control_socket_path,
+    codex_app_server_tui_attach_command_for_plan,
     configured_cao_parsing_mode,
     configured_cao_shadow_policy,
     plan_role_injection,
+    preflight_launch_permissions,
     resolve_cao_parsing_mode,
     tool_supports_cao_shadow_parser,
 )
@@ -38,6 +44,10 @@ from houmao.agents.realm_controller.loaders import (
 from houmao.agents.realm_controller.runtime import _launch_plan_with_transient_env_overrides
 from houmao.agents.realm_controller.errors import SessionManifestError
 from houmao.agents.realm_controller.models import BackendKind
+from houmao.agents.realm_controller.run_modes import (
+    CODEX_LEGACY_TUI_TRACKING_ENV_VAR,
+    CODEX_LEGACY_TUI_TRACKING_WARNING,
+)
 
 
 @pytest.mark.parametrize(
@@ -52,9 +62,17 @@ from houmao.agents.realm_controller.models import BackendKind
             "plan",
         ),
         ("claude", "claude_headless", "2.1.296", "CLAUDE_CONFIG_DIR", "bypassPermissions", "plan"),
-        ("codex", "local_interactive", "0.169.0", "CODEX_HOME", "danger-full-access", "read-only"),
-        ("codex", "codex_headless", "0.169.0", "CODEX_HOME", "danger-full-access", "read-only"),
-        ("codex", "codex_app_server", "0.169.0", "CODEX_HOME", "danger-full-access", "read-only"),
+        ("codex", "local_interactive", "0.170.0", "CODEX_HOME", "danger-full-access", "read-only"),
+        ("codex", "codex_headless", "0.170.0", "CODEX_HOME", "danger-full-access", "read-only"),
+        ("codex", "codex_app_server", "0.170.0", "CODEX_HOME", "danger-full-access", "read-only"),
+        (
+            "codex",
+            "codex_app_server_tui",
+            "0.170.0",
+            "CODEX_HOME",
+            "danger-full-access",
+            "read-only",
+        ),
         ("kimi", "local_interactive", "2.1.1", "KIMI_CODE_HOME", "auto", "manual"),
         ("kimi", "kimi_headless", "2.1.1", "KIMI_CODE_HOME", "auto", "manual"),
         ("kimi", "kimi_acp", "2.6.0", "KIMI_CODE_HOME", "auto", "manual"),
@@ -74,6 +92,10 @@ def test_provider_start_requires_qualified_unattended_permissions(
     """Omissions and matches converge while a conflicting new start leaves the home intact."""
 
     _stub_tool_version(monkeypatch, version)
+    if tool == "codex" and backend == "local_interactive":
+        monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
+    else:
+        monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
     executable = tmp_path / tool
     _write(executable, "#!/bin/sh\nexit 1\n")
     executable.chmod(0o700)
@@ -118,9 +140,11 @@ def test_provider_start_requires_qualified_unattended_permissions(
     assert relaunch.args == initial.args
     if tool == "claude":
         assert "--dangerously-skip-permissions" in relaunch.args
-    if tool == "codex" and backend != "codex_app_server":
+    if tool == "codex" and backend not in {"codex_app_server", "codex_app_server_tui"}:
         assert '--config=approval_policy="never"' in relaunch.args
         assert '--config=sandbox_mode="danger-full-access"' in relaunch.args
+    if backend == "codex_app_server_tui":
+        assert relaunch.args == ["app-server", "--listen", "unix://"]
     if tool == "kimi" and backend == "local_interactive":
         assert relaunch.args.count("--auto") == 1
     if backend == "kimi_headless":
@@ -423,7 +447,7 @@ def test_build_launch_plan_uses_allowlisted_env_and_redacts_values(
 
 
 @pytest.mark.parametrize("policy", ["unattended", "as_is"])
-@pytest.mark.parametrize("version", ["0.169.0", "0.171.0"])
+@pytest.mark.parametrize("version", ["0.170.0", "0.173.0"])
 def test_build_codex_service_launch_owns_stdio_and_private_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, version: str
 ) -> None:
@@ -487,7 +511,7 @@ def test_build_codex_service_launch_owns_stdio_and_private_config(
 @pytest.mark.parametrize(
     ("raw_args", "error"),
     [
-        ([], r"codex_app_server.*requires version >=0\.169\.0.*headless and tui"),
+        ([], r"codex_app_server.*requires version >=0\.170\.0.*headless and tui"),
         (["--listen", "ws://127.0.0.1:9000"], "backend-reserved.*--listen"),
         (["daemon"], "rejects raw launch arguments"),
     ],
@@ -497,7 +521,7 @@ def test_codex_service_rejects_other_builds_and_transport_overrides(
 ) -> None:
     """Fail before starting a worker or mutating the home."""
 
-    _stub_tool_version(monkeypatch, "0.168.0")
+    _stub_tool_version(monkeypatch, "0.169.0")
     _write(tmp_path / "roles/r/system-prompt.md", "role")
     env_file = tmp_path / "vars.env"
     _write(env_file, "")
@@ -641,7 +665,7 @@ def test_build_launch_plan_resolves_launch_policy_provenance(
         return type(
             "_Completed",
             (),
-            {"stdout": "codex-cli 0.162.1", "stderr": "", "args": command},
+            {"stdout": "codex-cli 0.170.0", "stderr": "", "args": command},
         )()
 
     monkeypatch.setattr(
@@ -670,13 +694,15 @@ def test_build_launch_plan_resolves_launch_policy_provenance(
     )
 
     assert plan.launch_policy_provenance is not None
-    assert plan.launch_policy_provenance.selected_strategy_id == "codex-unattended-0.162-plus"
+    assert plan.launch_policy_provenance.selected_strategy_id == "codex-unattended-0.170-plus"
     assert plan.redacted_payload()["launch_policy_provenance"]["selection_source"] == "registry"
 
 
 def test_build_launch_plan_local_interactive_codex_as_is_preserves_startup_state(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     env_file = tmp_path / "vars.env"
     env_file.write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
     _write(tmp_path / "repo/roles/r/system-prompt.md", "prompt")
@@ -704,12 +730,14 @@ def test_build_launch_plan_local_interactive_codex_as_is_preserves_startup_state
 
     assert plan.launch_policy_provenance is None
     assert not (home_path / "config.toml").exists()
+    assert CODEX_LEGACY_TUI_TRACKING_WARNING in plan.metadata["codex_legacy_tui_tracking_warning"]
 
 
 def test_build_launch_plan_local_interactive_codex_unattended_pretrusts_project(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     env_file = tmp_path / "vars.env"
     env_file.write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
     repo = tmp_path / "repo"
@@ -730,7 +758,7 @@ def test_build_launch_plan_local_interactive_codex_unattended_pretrusts_project(
         return type(
             "_Completed",
             (),
-            {"stdout": "codex-cli 0.162.1", "stderr": "", "args": command},
+            {"stdout": "codex-cli 0.170.0", "stderr": "", "args": command},
         )()
 
     monkeypatch.setattr(
@@ -760,10 +788,11 @@ def test_build_launch_plan_local_interactive_codex_unattended_pretrusts_project(
     payload = tomllib.loads((home_path / "config.toml").read_text(encoding="utf-8"))
 
     assert plan.launch_policy_provenance is not None
-    assert plan.launch_policy_provenance.selected_strategy_id == "codex-unattended-0.162-plus"
+    assert plan.launch_policy_provenance.selected_strategy_id == "codex-unattended-0.170-plus"
     assert payload["projects"][str(repo.resolve())]["trust_level"] == "trusted"
     assert payload["notice"]["hide_full_access_warning"] is True
     assert payload["tui"]["show_tooltips"] is False
+    assert CODEX_LEGACY_TUI_TRACKING_WARNING in plan.metadata["codex_legacy_tui_tracking_warning"]
 
 
 def test_build_launch_plan_honors_process_env_strategy_override_without_projection(
@@ -794,7 +823,7 @@ def test_build_launch_plan_honors_process_env_strategy_override_without_projecti
     )
     monkeypatch.setenv(
         "HOUMAO_LAUNCH_POLICY_OVERRIDE_STRATEGY",
-        "codex-unattended-0.162-plus",
+        "codex-unattended-0.170-plus",
     )
 
     manifest = _manifest(
@@ -1009,9 +1038,12 @@ def test_build_launch_plan_codex_headless_sets_cli_mode_metadata(
 
 @pytest.mark.parametrize("backend", ["local_interactive", "codex_headless"])
 def test_build_launch_plan_adds_codex_cli_preference_overrides(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     backend: str,
 ) -> None:
+    if backend == "local_interactive":
+        monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     env_file = tmp_path / "vars.env"
     env_file.write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
     _write(tmp_path / ".codex/config.toml", 'model_reasoning_effort = "xhigh"\n')
@@ -2196,6 +2228,352 @@ def test_build_launch_plan_rejects_schema_version_1_manifest(tmp_path: Path) -> 
                 brain_manifest=manifest,
                 role_package=role,
                 backend="codex_headless",
+                working_directory=tmp_path,
+            )
+        )
+
+
+@pytest.mark.parametrize("policy", ["unattended", "as_is"])
+@pytest.mark.parametrize("version", ["0.170.0", "0.173.0"])
+def test_build_codex_app_server_tui_launch_plan_owns_unix_socket_and_tui_attach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    version: str,
+) -> None:
+    """Compose a structured Codex TUI plan with private CODEX_HOME, unix:// app-server, and TUI attach metadata."""
+
+    monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
+    _stub_tool_version(monkeypatch, version)
+    executable = tmp_path / "bin/codex-selected"
+    _write(executable, "#!/bin/sh\n")
+    executable.chmod(0o700)
+    repo_root = tmp_path / "untrusted-repo"
+    (repo_root / ".git").mkdir(parents=True)
+    nested_workdir = repo_root / "src/pkg"
+    nested_workdir.mkdir(parents=True)
+    home = tmp_path / "home"
+    _write(
+        home / "config.toml",
+        'model = "gpt-5.3-codex"\n'
+        'model_reasoning_effort = "low"\n'
+        'model_provider = "selected"\n\n'
+        "[model_providers.selected]\n"
+        'base_url = "https://provider.example/v1"\n'
+        'env_key = "OPENAI_API_KEY"\n'
+        "requires_openai_auth = false\n"
+        'wire_api = "responses"\n',
+    )
+    env_file = tmp_path / "vars.env"
+    _write(env_file, "OPENAI_API_KEY=sk-test-private\n")
+    _write(tmp_path / "roles/test-role/system-prompt.md", "native role")
+    manifest = _manifest(
+        tool="codex",
+        executable=str(executable),
+        home_env_var="CODEX_HOME",
+        home_path=home,
+        env_file=env_file,
+        allowlisted_env_vars=["OPENAI_API_KEY", "CODEX_HOME"],
+        launch_policy={"operator_prompt_mode": policy},
+    )
+    manifest["runtime"]["launch_contract"]["model_selection"] = {
+        "codex_cli_config_overrides": {
+            "args": ['--config=model="gpt-5.4"'],
+            "overrides": [],
+        }
+    }
+    (home / "auth.json").unlink()
+
+    plan = build_launch_plan(
+        LaunchPlanRequest(
+            brain_manifest=manifest,
+            role_package=load_role_package(tmp_path, "test-role"),
+            backend="codex_app_server_tui",
+            working_directory=nested_workdir,
+        )
+    )
+
+    assert plan.mode == "tui"
+    assert plan.backend == "codex_app_server_tui"
+    assert plan.native_surface_kind == "terminal"
+    assert plan.executable == str(executable.resolve())
+    assert plan.args == ["app-server", "--listen", "unix://"]
+    assert plan.home_env_var == "CODEX_HOME"
+    assert plan.home_path == home.resolve()
+    assert plan.env["CODEX_HOME"] == str(home.resolve())
+    assert plan.env["OPENAI_API_KEY"] == "sk-test-private"
+    redacted = plan.redacted_payload()
+    assert "sk-test-private" not in str(redacted)
+    validated_payload = LaunchPlanPayloadV1.model_validate(redacted)
+    assert validated_payload.mode == "tui"
+    assert validated_payload.native_surface_kind == "terminal"
+    assert validated_payload.backend == "codex_app_server_tui"
+    assert plan.role_injection.method == "native_developer_instructions"
+    assert plan.role_injection.prompt == "native role"
+
+    app_server_meta = plan.metadata["codex_app_server"]
+    assert app_server_meta["detected_version"] == version
+    assert app_server_meta["operator_prompt_mode"] == policy
+    assert app_server_meta["multi_client"] is True
+    assert app_server_meta["listen_url"] == "unix://"
+    assert app_server_meta["thread_config"]["model_reasoning_effort"] == "low"
+    assert app_server_meta["thread_config"]["model_providers.selected.wire_api"] == "responses"
+    expected_model = "gpt-5.4" if policy == "unattended" else "gpt-5.3-codex"
+    assert app_server_meta["thread_config"]["model"] == expected_model
+
+    tui_meta = plan.metadata["codex_app_server_tui"]
+    assert tui_meta["detected_version"] == version
+    assert tui_meta["operator_prompt_mode"] == policy
+    assert tui_meta["listen_url"] == "unix://"
+    assert tui_meta["remote_url"] == "unix://"
+    assert tui_meta["control_socket_path"] == str(codex_app_server_control_socket_path(home))
+    assert tui_meta["tui_attach_command_template"] == [
+        str(executable.resolve()),
+        "resume",
+        "{thread_id}",
+        "--remote",
+        "unix://",
+    ]
+    assert codex_app_server_tui_attach_command_for_plan(plan, thread_id="thread-abc") == [
+        str(executable.resolve()),
+        "resume",
+        "thread-abc",
+        "--remote",
+        "unix://",
+    ]
+
+    home_config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    if policy == "unattended":
+        assert plan.launch_policy_provenance is not None
+        assert (
+            plan.launch_policy_provenance.selected_strategy_id
+            == "codex-app-server-unattended-0.170-plus"
+        )
+        assert home_config["approval_policy"] == "never"
+        assert home_config["sandbox_mode"] == "danger-full-access"
+        assert home_config["notice"]["hide_full_access_warning"] is True
+        assert home_config["tui"]["show_tooltips"] is False
+        assert home_config["projects"][str(repo_root.resolve())]["trust_level"] == "trusted"
+        assert home_config["model"] == "gpt-5.4"
+        assert home_config["notice"]["model_migrations"]["gpt-5.3-codex"] == "gpt-5.4"
+    else:
+        assert plan.launch_policy_provenance is None
+        assert "projects" not in home_config
+        assert "notice" not in home_config
+        assert "tui" not in home_config
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "error"),
+    [
+        ([], r"codex_app_server_tui.*requires version >=0\.170\.0.*headless and service"),
+        (["--remote", "unix://"], "backend-reserved.*--remote"),
+        (["--listen", "stdio://"], "backend-reserved.*--listen"),
+        (["resume", "thread-1"], "backend-reserved.*resume"),
+        (["--model", "gpt-5.4"], "rejects raw launch arguments"),
+    ],
+)
+def test_codex_app_server_tui_rejects_below_floor_and_reserved_or_raw_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_args: list[str],
+    error: str,
+) -> None:
+    """Reject below-0.170.0 binaries, reserved protocol flags, and raw args before touching home."""
+
+    _stub_tool_version(monkeypatch, "0.169.0")
+    _write(tmp_path / "roles/r/system-prompt.md", "role")
+    env_file = tmp_path / "vars.env"
+    _write(env_file, "")
+    executable = tmp_path / "codex"
+    _write(executable, "#!/bin/sh\n")
+    executable.chmod(0o700)
+    home = tmp_path / "home"
+    manifest = _manifest(
+        tool="codex",
+        executable=str(executable),
+        home_env_var="CODEX_HOME",
+        home_path=home,
+        env_file=env_file,
+        allowlisted_env_vars=[],
+        launch_args=raw_args,
+    )
+    with pytest.raises(LaunchPlanError, match=error):
+        build_launch_plan(
+            LaunchPlanRequest(
+                brain_manifest=manifest,
+                role_package=load_role_package(tmp_path, "r"),
+                backend="codex_app_server_tui",
+                working_directory=tmp_path,
+            )
+        )
+    assert not (home / "config.toml").exists()
+
+
+def test_codex_app_server_tui_requires_codex_home_and_validates_attach_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Require CODEX_HOME isolation and validate TUI attach command helpers."""
+
+    _stub_tool_version(monkeypatch, "0.173.0")
+    _write(tmp_path / "roles/r/system-prompt.md", "role")
+    env_file = tmp_path / "vars.env"
+    _write(env_file, "")
+    executable = tmp_path / "codex"
+    _write(executable, "#!/bin/sh\n")
+    executable.chmod(0o700)
+    manifest = _manifest(
+        tool="codex",
+        executable=str(executable),
+        home_env_var="OTHER_HOME",
+        home_path=tmp_path / "home",
+        env_file=env_file,
+        allowlisted_env_vars=[],
+    )
+    with pytest.raises(LaunchPlanError, match="CODEX_HOME"):
+        build_launch_plan(
+            LaunchPlanRequest(
+                brain_manifest=manifest,
+                role_package=load_role_package(tmp_path, "r"),
+                backend="codex_app_server_tui",
+                working_directory=tmp_path,
+            )
+        )
+
+    assert build_codex_app_server_tui_attach_command(
+        executable="/usr/bin/codex", thread_id="thread-42"
+    ) == ["/usr/bin/codex", "resume", "thread-42", "--remote", "unix://"]
+    with pytest.raises(LaunchPlanError, match="thread_id"):
+        build_codex_app_server_tui_attach_command(executable="/usr/bin/codex", thread_id="  ")
+    with pytest.raises(LaunchPlanError, match="executable"):
+        build_codex_app_server_tui_attach_command(executable=" ", thread_id="thread-42")
+    with pytest.raises(LaunchPlanError, match="remote_url"):
+        build_codex_app_server_tui_attach_command(
+            executable="/usr/bin/codex", thread_id="thread-42", remote_url=""
+        )
+
+    headless_manifest = _manifest(
+        tool="codex",
+        executable=str(executable),
+        home_env_var="CODEX_HOME",
+        home_path=tmp_path / "headless-home",
+        env_file=env_file,
+        allowlisted_env_vars=[],
+    )
+    headless_plan = build_launch_plan(
+        LaunchPlanRequest(
+            brain_manifest=headless_manifest,
+            role_package=load_role_package(tmp_path, "r"),
+            backend="codex_headless",
+            working_directory=tmp_path,
+        )
+    )
+    with pytest.raises(LaunchPlanError, match="codex_app_server_tui"):
+        codex_app_server_tui_attach_command_for_plan(headless_plan, thread_id="thread-42")
+
+
+@pytest.mark.parametrize("policy", ["unattended", "as_is"])
+@pytest.mark.parametrize("env_value", [None, "", "0", "false", "no"])
+def test_build_launch_plan_rejects_legacy_codex_local_interactive_without_env_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    env_value: str | None,
+) -> None:
+    """Block legacy Codex local_interactive plans and preflight when the env gate is off."""
+
+    if env_value is None:
+        monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, env_value)
+    _write(tmp_path / "roles/r/system-prompt.md", "role")
+    env_file = tmp_path / "vars.env"
+    _write(env_file, "OPENAI_API_KEY=sk-test\n")
+    home = tmp_path / "home"
+    manifest = _manifest(
+        tool="codex",
+        executable="codex",
+        home_env_var="CODEX_HOME",
+        home_path=home,
+        env_file=env_file,
+        allowlisted_env_vars=["OPENAI_API_KEY"],
+        launch_policy={"operator_prompt_mode": policy},
+    )
+
+    with pytest.raises(
+        LaunchPlanError,
+        match=r"codex_app_server_tui.*HOUMAO_CODEX_LEGACY_TUI_TRACKING=1",
+    ):
+        preflight_launch_permissions(manifest, backend="local_interactive")
+
+    with pytest.raises(
+        LaunchPlanError,
+        match=r"codex_app_server_tui.*HOUMAO_CODEX_LEGACY_TUI_TRACKING=1",
+    ):
+        build_launch_plan(
+            LaunchPlanRequest(
+                brain_manifest=manifest,
+                role_package=load_role_package(tmp_path, "r"),
+                backend="local_interactive",
+                working_directory=tmp_path,
+            )
+        )
+    assert not (home / "config.toml").exists()
+
+
+@pytest.mark.parametrize("env_value", ["1", "true", "YES", "on"])
+def test_build_launch_plan_allows_legacy_codex_local_interactive_with_env_gate_and_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_value: str,
+) -> None:
+    """Emit the retirement warning and enforce >=0.170.0 when legacy Codex TUI is forced."""
+
+    monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, env_value)
+    _stub_tool_version(monkeypatch, "0.170.0")
+    _write(tmp_path / "roles/r/system-prompt.md", "role")
+    env_file = tmp_path / "vars.env"
+    _write(env_file, "OPENAI_API_KEY=sk-test\n")
+    home = tmp_path / "home"
+    manifest = _manifest(
+        tool="codex",
+        executable="codex",
+        home_env_var="CODEX_HOME",
+        home_path=home,
+        env_file=env_file,
+        allowlisted_env_vars=["OPENAI_API_KEY"],
+        launch_policy={"operator_prompt_mode": "unattended"},
+    )
+
+    preflight_launch_permissions(manifest, backend="local_interactive")
+    with caplog.at_level(logging.WARNING):
+        plan = build_launch_plan(
+            LaunchPlanRequest(
+                brain_manifest=manifest,
+                role_package=load_role_package(tmp_path, "r"),
+                backend="local_interactive",
+                working_directory=tmp_path,
+            )
+        )
+
+    assert plan.backend == "local_interactive"
+    assert plan.mode == "tui"
+    assert plan.launch_policy_provenance is not None
+    assert plan.launch_policy_provenance.selected_strategy_id == "codex-unattended-0.170-plus"
+    assert CODEX_LEGACY_TUI_TRACKING_WARNING in plan.metadata["codex_legacy_tui_tracking_warning"]
+    assert any(
+        CODEX_LEGACY_TUI_TRACKING_WARNING in record.getMessage() for record in caplog.records
+    )
+
+    _stub_tool_version(monkeypatch, "0.169.0")
+    with pytest.raises(LaunchPlanError, match=r">=0\.170\.0"):
+        build_launch_plan(
+            LaunchPlanRequest(
+                brain_manifest=manifest,
+                role_package=load_role_package(tmp_path, "r"),
+                backend="local_interactive",
                 working_directory=tmp_path,
             )
         )

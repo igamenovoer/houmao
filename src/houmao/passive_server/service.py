@@ -1052,7 +1052,12 @@ class PassiveServerService:
         if isinstance(resolved, tuple):
             return resolved
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-            return (501, {"detail": "Terminal parser state is unsupported for Hermes TUI"})
+            return (
+                501,
+                {
+                    "detail": "Terminal parser state is unsupported for structured native TUI backends"
+                },
+            )
         client = self._gateway_client_for_agent(resolved)
         if client is None:
             return self._gateway_unavailable(resolved)
@@ -1087,7 +1092,12 @@ class PassiveServerService:
         if isinstance(resolved, tuple):
             return resolved
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-            return (501, {"detail": "Terminal tracker history is unsupported for Hermes TUI"})
+            return (
+                501,
+                {
+                    "detail": "Terminal tracker history is unsupported for structured native TUI backends"
+                },
+            )
         client = self._gateway_client_for_agent(resolved)
         if client is None:
             return self._gateway_unavailable(resolved)
@@ -1108,7 +1118,15 @@ class PassiveServerService:
         if isinstance(resolved, tuple):
             return resolved
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-            return (501, {"detail": "Terminal tracker prompt notes are unsupported for Hermes TUI"})
+            return (
+                501,
+                {
+                    "detail": (
+                        "Terminal tracker prompt notes are unsupported for structured native TUI "
+                        "backends"
+                    )
+                },
+            )
         client = self._gateway_client_for_agent(resolved)
         if client is None:
             return self._gateway_unavailable(resolved)
@@ -2056,7 +2074,12 @@ class PassiveServerService:
         if resolved.record.mode == "service":
             return (501, {"detail": "Native service history is unavailable"})
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-            return (501, {"detail": "Terminal tracker history is unsupported for Hermes TUI"})
+            return (
+                501,
+                {
+                    "detail": "Terminal tracker history is unsupported for structured native TUI backends"
+                },
+            )
         if resolved.record.mode == "web":
             web_observer = self.m_observation.get_web_observer(resolved.record.agent_id)
             if web_observer is None:
@@ -2340,7 +2363,12 @@ class PassiveServerService:
                 },
             )
         if resolved.record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS:
-            return (501, {"detail": "Terminal tracker history is unsupported for Hermes TUI"})
+            return (
+                501,
+                {
+                    "detail": "Terminal tracker history is unsupported for structured native TUI backends"
+                },
+            )
         if resolved.record.mode == "web":
             web_observer = self.m_observation.get_web_observer(resolved.record.agent_id)
             if web_observer is None:

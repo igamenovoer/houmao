@@ -24,6 +24,7 @@ from houmao.agents.realm_controller.launch_plan import (
 )
 from houmao.agents.realm_controller.loaders import load_role_package
 from houmao.agents.realm_controller.models import LaunchPlan, RoleInjectionPlan
+from houmao.agents.realm_controller.run_modes import CODEX_LEGACY_TUI_TRACKING_ENV_VAR
 from houmao.hook_observation.install import (
     HOOK_OBSERVATION_CLAUDE_ENV_FLAG,
     HOOK_OBSERVATION_CODEX_ENV_FLAG,
@@ -232,6 +233,7 @@ def test_non_claude_or_non_local_backend_is_a_noop(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     session_root = tmp_path / "session"
 
     codex_plan = _build(

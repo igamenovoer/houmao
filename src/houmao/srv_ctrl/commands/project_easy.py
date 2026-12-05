@@ -19,7 +19,14 @@ from houmao.gateway.plugins.configuration import (
     apply_plugin_config_overrides,
     parse_plugin_config_overrides,
 )
-from houmao.agents.realm_controller.run_modes import RUN_MODES, RunMode, resolve_run_mode
+from houmao.agents.realm_controller.models import BackendKind
+from houmao.agents.realm_controller.run_modes import (
+    RUN_MODES,
+    RunMode,
+    emit_codex_legacy_tui_tracking_warning,
+    is_legacy_codex_tui_backend,
+    resolve_run_mode,
+)
 from houmao.execution.tmux_selection import TMUX_SERVER_MODES, TmuxServerMode
 from houmao.project.launch_request import ProjectLaunchRequest
 from houmao.project.launch_profiles import (
@@ -2475,18 +2482,30 @@ def get_easy_instance_command(name: str) -> None:
         raise click.ClickException(
             f"Managed agent `{name}` does not belong to the selected project overlay."
         )
-    emit(
-        {
-            **_instance_payload(
-                overlay=overlay,
-                identity_payload=identity.model_dump(mode="json"),
-                manifest_payload=manifest_payload,
-                specialists_by_name=specialists_by_name,
-            ),
-            "selected_overlay_root": str(roots.overlay_root),
-            "selected_overlay_detail": _selected_overlay_detail(roots),
-        }
+    payload: dict[str, Any] = {
+        **_instance_payload(
+            overlay=overlay,
+            identity_payload=identity.model_dump(mode="json"),
+            manifest_payload=manifest_payload,
+            specialists_by_name=specialists_by_name,
+        ),
+        "selected_overlay_root": str(roots.overlay_root),
+        "selected_overlay_detail": _selected_overlay_detail(roots),
+    }
+    launch_plan = manifest_payload.get("launch_plan")
+    manifest_tool = launch_plan.get("tool") if isinstance(launch_plan, dict) else identity.tool
+    manifest_backend = (
+        launch_plan.get("backend") if isinstance(launch_plan, dict) else identity.backend
     )
+    if (
+        isinstance(manifest_tool, str)
+        and isinstance(manifest_backend, str)
+        and is_legacy_codex_tui_backend(manifest_tool, cast(BackendKind, manifest_backend))
+    ):
+        warning = emit_codex_legacy_tui_tracking_warning(context="project agent inspection")
+        click.echo(f"Warning: {warning}", err=True)
+        payload["warnings"] = [warning]
+    emit(payload)
 
 
 @easy_instance_group.command(name="stop")

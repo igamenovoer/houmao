@@ -29,7 +29,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayJsonObject,
     GatewayWebExecutionIdentityV1,
 )
-from houmao.agents.realm_controller.run_modes import RunMode
+from houmao.agents.realm_controller.run_modes import MANAGED_STRUCTURED_TUI_BACKENDS, RunMode
 from houmao.execution.context import current_execution_deadline
 
 
@@ -740,14 +740,14 @@ def _reconcile_active(
     for row in rows:
         attempt = _row_attempt(row)
         assert attempt is not None
-        if attempt.mode in {"tui", "headless"} and manifest.backend in {
-            "hermes_tui",
-            "hermes_headless",
-        }:
+        if attempt.mode in {"tui", "headless"} and (
+            manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS
+            or manifest.backend == "hermes_headless"
+        ):
             terminal = _read_native_terminal(attempt, manifest=manifest)
             if (
                 terminal is None
-                and manifest.backend == "hermes_tui"
+                and manifest.backend in MANAGED_STRUCTURED_TUI_BACKENDS
                 and reconcile_tui is not None
                 and reconcile_tui(attempt)
             ):
@@ -758,7 +758,7 @@ def _reconcile_active(
                 continue
         if (
             attempt.mode == "tui"
-            and manifest.backend != "hermes_tui"
+            and manifest.backend not in MANAGED_STRUCTURED_TUI_BACKENDS
             and attempt.handoff_at_utc is not None
             and (
                 (reconcile_tui is not None and reconcile_tui(attempt))
@@ -918,7 +918,7 @@ def _read_native_terminal(
             )
             if result is not None and result.get("identity") == expected.model_dump(mode="json"):
                 return (cast(OwnerPromptTerminal, result["outcome"]), "web_native")
-        if attempt.mode == "service":
+        if attempt.mode == "service" or manifest.backend == "codex_app_server_tui":
             from houmao.agents.realm_controller.backends.service_runtime import (
                 ServiceRequestSnapshot,
                 read_service_record,
@@ -935,9 +935,12 @@ def _read_native_terminal(
                 and request.completed_at_utc is not None
                 and (request.state == "failed" or request.handoff_at_utc is not None)
             ):
+                evidence = (
+                    "tui_native" if manifest.backend == "codex_app_server_tui" else "service_native"
+                )
                 match request.state:
                     case "completed" | "failed" | "interrupted" as outcome:
-                        return outcome, "service_native"
+                        return outcome, evidence
     except (OSError, ValueError, AttributeError, BackendExecutionError, SessionManifestError):
         return None
     return None

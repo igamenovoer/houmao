@@ -9,12 +9,21 @@ directly as its runtime boundary.
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
+from pathlib import Path
+from typing import Final
 
 from houmao.agents.realm_controller.backends.tmux_runtime import tmux_session_exists
 from houmao.agents.realm_controller.boundary_models import SessionManifestTmuxSectionV1
 from houmao.agents.realm_controller.managed_terminal import observe_primary_tmux
+from houmao.agents.realm_controller.run_modes import (
+    MANAGED_HEADLESS_BACKENDS,
+    MANAGED_SERVICE_BACKENDS,
+    MANAGED_STRUCTURED_TUI_BACKENDS,
+    MANAGED_WEB_BACKENDS,
+)
 from houmao.execution.tmux import (
     TmuxCommandError,
     TmuxObservationUnavailable,
@@ -41,6 +50,60 @@ _DEFAULT_SUPPORTED_TUI_PROCESSES: dict[str, tuple[str, ...]] = {
     "codex": ("codex",),
     "kimi": ("kimi-code", "kimi"),
 }
+STRUCTURED_NATIVE_TUI_BACKENDS: Final[frozenset[str]] = frozenset(
+    {*MANAGED_STRUCTURED_TUI_BACKENDS, "codex_app_server_tui", "hermes_tui"}
+)
+_QUALIFICATION_BYPASS_BACKENDS: Final[frozenset[str]] = frozenset(
+    {
+        *STRUCTURED_NATIVE_TUI_BACKENDS,
+        *MANAGED_SERVICE_BACKENDS,
+        *MANAGED_HEADLESS_BACKENDS,
+        *MANAGED_WEB_BACKENDS,
+    }
+)
+
+
+def _normalize_backend(backend: str | None) -> str | None:
+    """Return one trimmed backend identifier or ``None`` when absent."""
+
+    if backend is None:
+        return None
+    stripped = backend.strip()
+    return stripped or None
+
+
+def _backend_from_manifest_path(manifest_path: str | None) -> str | None:
+    """Read the persisted backend name from a manifest file when present."""
+
+    if manifest_path is None:
+        return None
+    path = Path(manifest_path)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw_backend = payload.get("backend")
+    if not isinstance(raw_backend, str):
+        return None
+    return _normalize_backend(raw_backend)
+
+
+def is_structured_native_tui_backend(backend: str | None) -> bool:
+    """Return whether one backend uses structured native TUI observation."""
+
+    normalized = _normalize_backend(backend)
+    return normalized is not None and normalized in STRUCTURED_NATIVE_TUI_BACKENDS
+
+
+def bypasses_tui_detector_qualification(backend: str | None) -> bool:
+    """Return whether one backend bypasses screen-scraped TUI detector qualification."""
+
+    normalized = _normalize_backend(backend)
+    return normalized is not None and normalized in _QUALIFICATION_BYPASS_BACKENDS
 
 
 class SingleSessionTrackingRuntime:
@@ -50,6 +113,7 @@ class SingleSessionTrackingRuntime:
         self,
         *,
         identity: HoumaoTrackedSessionIdentity,
+        backend: str | None = None,
         tmux_socket_path: str | None = None,
         primary_binding: SessionManifestTmuxSectionV1 | None = None,
         watch_poll_interval_seconds: float = 0.5,
@@ -64,12 +128,21 @@ class SingleSessionTrackingRuntime:
     ) -> None:
         """Initialize the single-session tracking runtime."""
 
+        resolved_backend = _normalize_backend(backend) or _backend_from_manifest_path(
+            identity.manifest_path
+        )
+        if bypasses_tui_detector_qualification(resolved_backend):
+            raise ValueError(
+                f"Backend {resolved_backend!r} uses structured native observation and "
+                "bypasses screen-scraped TUI detector qualification."
+            )
         if primary_binding is not None:
             if tmux_socket_path is not None and tmux_socket_path != primary_binding.socket_path:
                 raise ValueError("Tracker socket differs from the primary tmux binding")
             if identity.tmux_session_name != primary_binding.session_name:
                 raise ValueError("Tracker session differs from the primary tmux binding")
             tmux_socket_path = primary_binding.socket_path
+        self.m_backend: str | None = resolved_backend
         self.m_primary_binding: SessionManifestTmuxSectionV1 | None = primary_binding
         self.m_tmux_socket_path: str | None = (
             validate_tmux_socket_path(tmux_socket_path) if tmux_socket_path is not None else None
@@ -102,6 +175,12 @@ class SingleSessionTrackingRuntime:
             daemon=True,
         )
         self.m_started = False
+
+    @property
+    def backend(self) -> str | None:
+        """Return the resolved runtime backend when known."""
+
+        return self.m_backend
 
     @property
     def identity(self) -> HoumaoTrackedSessionIdentity:

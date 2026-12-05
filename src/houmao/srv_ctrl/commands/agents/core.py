@@ -136,11 +136,15 @@ from houmao.agents.realm_controller.native_surface import (
     WebNativeSurfaceV1,
 )
 from houmao.agents.realm_controller.run_modes import (
+    CODEX_LEGACY_TUI_TRACKING_WARNING,
     RUN_MODES,
     RunMode,
+    emit_codex_legacy_tui_tracking_warning,
     gateway_backend_capabilities,
+    is_legacy_codex_tui_backend,
     resolve_run_mode,
 )
+from houmao.agents.realm_controller.gateway_relaunch import ensure_legacy_codex_relaunch_allowed
 from houmao.agents.realm_controller.loaders import load_brain_manifest
 from houmao.agents.realm_controller.manifest import (
     load_session_manifest,
@@ -161,6 +165,7 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayPromptAdmissionPolicy,
 )
 from houmao.agents.realm_controller.models import (
+    BackendKind,
     RelaunchChatSessionSelection,
 )
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
@@ -169,6 +174,7 @@ from houmao.agents.realm_controller.registry_storage import (
     resolve_relaunchable_managed_agent_record_by_agent_id,
 )
 from houmao.agents.realm_controller.self_manifest import resolve_self_manifest
+from houmao.server.models import HoumaoErrorDetail, HoumaoManagedAgentStateResponse
 from houmao.execution.context import current_execution_binding, observed_local_binding
 from houmao.owned_paths import (
     HOUMAO_GLOBAL_MAILBOX_DIR_ENV_VAR,
@@ -1162,7 +1168,7 @@ def launch_managed_agent_locally(
             or owner_env.get(HOUMAO_GLOBAL_MAILBOX_DIR_ENV_VAR, "").strip()
             else None
         )
-        selection = resolve_run_mode(target.tool, mode=mode, entrypoint="project")
+        selection = resolve_run_mode(target.tool, mode=mode, entrypoint="project", env=owner_env)
         prepared_hermes = None
         if selection.tool == "hermes":
             try:
@@ -1244,6 +1250,11 @@ def launch_managed_agent_locally(
         ):
             raise click.ClickException(
                 "Hermes TUI uses native readiness and does not support parser timing overrides."
+                if resolved_backend == "hermes_tui"
+                else (
+                    f"Structured TUI backend `{resolved_backend}` uses native readiness "
+                    "and does not support parser timing overrides."
+                )
                 if gateway_capabilities.structured_tui
                 else "Gateway TUI timing overrides require a terminal native surface."
             )
@@ -1304,7 +1315,15 @@ def launch_managed_agent_locally(
             raise ManagedTmuxPreflightError(str(exc)) from None
         if predecessor_context is not None and predecessor_context.target is not None:
             if resolved_backend == "codex_app_server":
-                resolve_codex_service_executable(validated_inputs.adapter.launch_executable)
+                resolve_codex_service_executable(
+                    validated_inputs.adapter.launch_executable,
+                    backend="codex_app_server",
+                )
+            elif resolved_backend == "codex_app_server_tui":
+                resolve_codex_service_executable(
+                    validated_inputs.adapter.launch_executable,
+                    backend="codex_app_server_tui",
+                )
             elif resolved_backend == "kimi_acp":
                 validate_kimi_service_launch_version(
                     executable=validated_inputs.adapter.launch_executable
@@ -1612,6 +1631,17 @@ def build_local_launch_completion(
     else:
         payload["control_command"] = f"houmao-mgr agents single --agent-id {manifest.agent_id}"
 
+    raw_warnings = getattr(controller, "startup_warnings", ())
+    warnings = [
+        item.strip()
+        for item in (raw_warnings if isinstance(raw_warnings, (tuple, list)) else ())
+        if isinstance(item, str) and item.strip()
+    ]
+    if not warnings and is_legacy_codex_tui_backend(manifest.tool, manifest.backend):
+        warnings.append(CODEX_LEGACY_TUI_TRACKING_WARNING)
+    if warnings:
+        payload["warnings"] = list(dict.fromkeys(warnings))
+
     return LocalManagedAgentLaunchCompletion(manifest=manifest, payload=payload)
 
 
@@ -1620,6 +1650,11 @@ def render_local_launch_completion(*, completion: LocalManagedAgentLaunchComplet
 
     manifest = completion.manifest
     payload = dict(completion.payload)
+    raw_warnings = payload.get("warnings")
+    if isinstance(raw_warnings, list):
+        for warning in raw_warnings:
+            if isinstance(warning, str) and warning.strip():
+                click.echo(f"Warning: {warning.strip()}", err=True)
     surface = manifest.native_surface
     terminal_handoff = (
         isinstance(surface, TerminalNativeSurfaceV1) and _caller_has_interactive_terminal()
@@ -1793,13 +1828,82 @@ def self_identity_agent_command() -> None:
     emit(identity_from_manifest(manifest.path, manifest.payload))
 
 
+def _surface_state_legacy_codex_warning(payload: Any) -> Any:
+    """Surface legacy Codex deprecation diagnostics to stderr without duplicating logs."""
+
+    if not isinstance(payload, HoumaoManagedAgentStateResponse):
+        return payload
+    backend = payload.identity.backend
+    if backend is None or not is_legacy_codex_tui_backend(payload.identity.tool, backend):
+        return payload
+    existing = next(
+        (
+            item.message.strip()
+            for item in payload.diagnostics
+            if item.kind == "codex_legacy_tui_tracking_deprecated" and item.message.strip()
+        ),
+        None,
+    )
+    if existing is not None:
+        click.echo(f"Warning: {existing}", err=True)
+        return payload
+    warning = emit_codex_legacy_tui_tracking_warning(context="managed agent state inspection")
+    click.echo(f"Warning: {warning}", err=True)
+    return payload.model_copy(
+        update={
+            "diagnostics": [
+                *payload.diagnostics,
+                HoumaoErrorDetail(
+                    kind="codex_legacy_tui_tracking_deprecated",
+                    message=warning,
+                ),
+            ]
+        }
+    )
+
+
+def _collect_core_controller_warnings(
+    controller: object, *, extra: str | None = None
+) -> tuple[str, ...]:
+    """Collect and drain distinct startup and operation warnings from one controller."""
+
+    warnings: list[str] = []
+    if isinstance(extra, str) and extra.strip():
+        warnings.append(extra.strip())
+    raw_startup = getattr(controller, "startup_warnings", ())
+    if isinstance(raw_startup, (tuple, list)):
+        warnings.extend(
+            item.strip() for item in raw_startup if isinstance(item, str) and item.strip()
+        )
+    consume = getattr(controller, "consume_operation_warnings", None)
+    if callable(consume):
+        raw_ops = consume()
+        if isinstance(raw_ops, (tuple, list)):
+            warnings.extend(
+                item.strip() for item in raw_ops if isinstance(item, str) and item.strip()
+            )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for text in warnings:
+        key = (
+            CODEX_LEGACY_TUI_TRACKING_WARNING
+            if text.startswith(CODEX_LEGACY_TUI_TRACKING_WARNING)
+            else text
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(text)
+    return tuple(deduped)
+
+
 @agents_self_group.command(name="state")
 def self_state_agent_command() -> None:
     """Show current agent state. After gateway loss, inspect recorded evidence. Bare sessions report local state."""
 
     target = resolve_current_session_managed_agent_target()
     emit(
-        managed_agent_state_payload(target),
+        _surface_state_legacy_codex_warning(managed_agent_state_payload(target)),
         plain_renderer=render_agent_state_plain,
         fancy_renderer=render_agent_state_fancy,
     )
@@ -1898,22 +2002,39 @@ def _emit_current_session_relaunch(
 
     target = resolve_current_session_managed_agent_target()
     controller = _require_live_local_controller(target, operation="relaunch the current agent")
-    result = (
-        controller.relaunch(chat_session=selection, full=full)
-        if selection is not None or full
-        else controller.relaunch()
-    )
-    emit(
-        {
-            "success": result.status == "ok",
-            "tracked_agent_id": (
-                controller.agent_id
-                or controller.agent_identity
-                or controller.manifest_path.parent.name
-            ),
-            "detail": result.detail,
-        }
-    )
+    legacy_warning: str | None = None
+    launch_plan = getattr(controller, "launch_plan", None)
+    plan_tool = getattr(launch_plan, "tool", None)
+    plan_backend = getattr(launch_plan, "backend", None)
+    if isinstance(plan_tool, str) and isinstance(plan_backend, str):
+        try:
+            legacy_warning = ensure_legacy_codex_relaunch_allowed(
+                plan_tool,
+                cast(BackendKind, plan_backend),
+            )
+        except SessionManifestError as exc:
+            raise click.ClickException(str(exc)) from exc
+    try:
+        result = (
+            controller.relaunch(chat_session=selection, full=full)
+            if selection is not None or full
+            else controller.relaunch()
+        )
+    except SessionManifestError as exc:
+        raise click.ClickException(str(exc)) from exc
+    warnings = _collect_core_controller_warnings(controller, extra=legacy_warning)
+    for warning in warnings:
+        click.echo(f"Warning: {warning}", err=True)
+    payload: dict[str, Any] = {
+        "success": result.status == "ok",
+        "tracked_agent_id": (
+            controller.agent_id or controller.agent_identity or controller.manifest_path.parent.name
+        ),
+        "detail": result.detail,
+    }
+    if warnings:
+        payload["warnings"] = list(warnings)
+    emit(payload)
 
 
 @agents_group.command(name="launch")
@@ -2316,7 +2437,7 @@ def state_agent_command(port: int | None, agent_id: str | None, agent_name: str 
         agent_id=agent_id, agent_name=agent_name, port=port, include_inactive=True
     )
     emit(
-        managed_agent_state_payload(target),
+        _surface_state_legacy_codex_warning(managed_agent_state_payload(target)),
         plain_renderer=lambda payload: render_agent_state_plain(
             payload, owner_policy=managed_agent_state_policy_summary(target)
         ),
@@ -2658,15 +2779,18 @@ def control_group() -> None:
     "--turn-timeout-seconds",
     type=float,
     default=None,
-    help="Optional wall-clock timeout in seconds for a service or Web turn (default: unbounded).",
+    help=(
+        "Optional wall-clock timeout in seconds for a service, codex_app_server_tui, "
+        "or Web turn (default: unbounded)."
+    ),
 )
 @click.option(
     "--inactivity-timeout-seconds",
     type=float,
     default=None,
     help=(
-        "Optional idle-model timeout in seconds for a service or DSH Web turn "
-        "(pauses during active tools; default: unbounded)."
+        "Optional idle-model timeout in seconds for a service, codex_app_server_tui, "
+        "or DSH Web turn (pauses during active tools; default: unbounded)."
     ),
 )
 @pair_port_option()
