@@ -4,6 +4,23 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.2.4] - 2026-12-06
+
+### Changed
+
+- **Structured app-server backend is now the default for Codex TUI (`codex_app_server_tui`).** Managed Codex `tui` sessions now run a detached owner-private `codex app-server --listen unix://` connected over WebSocket-on-UDS (`ws://localhost/rpc`) while launching the stock Codex TUI in tmux window 0 via `codex resume <thread_id> --remote unix://`. Prompt submission, interruption, live turn activity, usage attribution (`codex-native-turn.json`), and human-TUI coexistence now use exact JSON-RPC (`evidence_source="tui_native"`, `correlation="native_turn"`) instead of screen scraping, with independent `terminal_attachment` tracking (`attached`, `detached`, or `unverified`), `as_is` human-resolvable approval tracking (`approval_pending` cleared on `serverRequest/resolved`), exact `continue` and `fresh` relaunch, and dual teardown on explicit `stop`. Gateway, passive server, manager CLI, and AG-UI (`native_tui`) project `codex_app_server_tui` alongside `hermes_tui` and reject parser-only `/v1/tui/*`, `send_keys`, and parser timing override operations. [Codex App-Server Service and TUI](https://igamenovoer.github.io/houmao/reference/run-phase/codex-app-server-service/) · [Backends](https://igamenovoer.github.io/houmao/reference/run-phase/backends/) · [Managed Agent API](https://igamenovoer.github.io/houmao/reference/managed_agent_api/)
+- **Breaking: minimum Codex version raised to `>=0.170.0` across all live Codex backends.** All live Codex launch strategies (`codex_app_server_tui`, `codex_app_server`, `codex_headless`, and env-gated legacy `local_interactive`) and the app-server handshake now require Codex `>=0.170.0`, failing preflight cleanly for older or unparseable builds. Unattended `codex_app_server_tui` launches pre-seed private `CODEX_HOME/config.toml` workspace trust and notice suppression for modal-free TUI startup while passing permissions and `developerInstructions` through native thread parameters. [Session Lifecycle](https://igamenovoer.github.io/houmao/reference/run-phase/session-lifecycle/) · [Manager CLI](https://igamenovoer.github.io/houmao/reference/cli/houmao-mgr/)
+- **Breaking: legacy Codex TUI state tracking retired from ordinary UX.** Screen-scraped Codex `local_interactive` / `codex_tui` tracking is deprecated and planned for retirement. Ordinary Codex `tui` launches and explicit `local_interactive` requests or relaunches reject legacy tracking unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (`1`, `true`, `yes`, or `on`) is set, emitting explicit retirement warnings whenever forced. Pre-existing persisted legacy Codex `local_interactive` agents remain inspectable (`state`, `project agents get`) and stoppable (`stop`) without setting the environment variable while emitting retirement warnings, and the frozen `0.162.1` `codex_tui` detector remains available in `shared_tui_tracking` for historical recording replay with `DeprecationWarning` and structured warning logs. [TUI Detectors](https://igamenovoer.github.io/houmao/reference/tui-tracking/detectors/)
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.2.4'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.2.4
+```
+
+[Compare v3.2.3 and v3.2.4](https://github.com/igamenovoer/houmao/compare/v3.2.3...v3.2.4)
+
 ## [3.2.3] - 2026-12-04
 
 ### Fixed
