@@ -8,12 +8,17 @@ Define Houmao's managed Codex app-server adapter, including protocol negotiation
 
 ### Requirement: Codex service completes the native handshake
 
-The adapter SHALL admit eligible Codex versions at or above 0.169.0 and start an owner-private app-server over stdio. It SHALL complete `initialize` and `initialized`, verify the selected private home, protocol, and executable identity, and record the actual peer version before reporting ready. A managed agent SHALL own its provider instance and logical thread.
+The adapter SHALL admit Codex versions at or above `0.170.0` and start an owner-private app-server over stdio (`codex_app_server`) or Unix-socket WebSocket (`--listen unix://` for `codex_app_server_tui`). It SHALL complete `initialize` and `initialized`, verify private home, protocol, and executable identity, and record the peer version before reporting ready. A managed agent SHALL own its provider instance and logical thread.
 
 #### Scenario: The peer fails initialization
 
 - **WHEN** a Codex build rejects the handshake or lacks the required protocol shape
 - **THEN** launch identifies the failed check and cleans up owned resources without submitting application traffic
+
+#### Scenario: Below-floor Codex version is rejected
+
+- **WHEN** a Codex build below `0.170.0` (including `0.169.0`) attempts to start an app-server service or app-server TUI
+- **THEN** launch fails compatibility verification before starting the provider or submitting application traffic
 
 #### Scenario: Another app-server is already running
 
@@ -22,8 +27,8 @@ The adapter SHALL admit eligible Codex versions at or above 0.169.0 and start an
 
 #### Scenario: A newer Codex peer passes startup verification
 
-- **WHEN** a Codex version above 0.169.0 completes the required handshake and verifies its home and thread binding
-- **THEN** the service becomes ready and records the newer version
+- **WHEN** a Codex version at or above 0.170.0 completes the required handshake and verifies its home and thread binding
+- **THEN** the service becomes ready and records the actual version
 
 #### Scenario: An eligible peer reports a different home or build
 
@@ -56,12 +61,17 @@ The adapter SHALL verify a saved thread in the private home and workspace before
 
 ### Requirement: Provider requests and uncertain outcomes are bounded
 
-Codex server-initiated requests SHALL be handled according to the selected approval policy and qualified methods. Unsupported requests SHALL receive a bounded response. A lost connection after admission SHALL leave the original turn uncertain until verified evidence reconciles it.
+Codex server-initiated requests SHALL follow the selected approval policy, run mode, and qualified methods. Headless `codex_app_server` mode SHALL issue bounded declines for interactive requests; `codex_app_server_tui` `as_is` mode SHALL leave supported approvals pending for the human TUI until `serverRequest/resolved`. Unsupported requests SHALL receive a bounded error response, and connection loss after admission SHALL leave the turn uncertain until verified evidence reconciles it.
 
 #### Scenario: The server asks for approval
 
-- **WHEN** a supported approval request arrives during a managed turn
+- **WHEN** a supported approval request arrives during a managed turn in `codex_app_server` service mode
 - **THEN** the owner answers according to policy and continues draining that turn's notifications
+
+#### Scenario: The server asks for approval in interactive TUI mode
+
+- **WHEN** a supported approval or user-input request arrives during a turn in `codex_app_server_tui` `as_is` mode
+- **THEN** the owner does not auto-decline the request, reports pending approval state, and continues draining notifications until `serverRequest/resolved` clears the pending wait
 
 #### Scenario: The connection breaks after dispatch
 
@@ -82,3 +92,12 @@ During an active Codex app-server turn, correlated item-start, item-completion, 
 
 - **WHEN** a caller-configured `turn_timeout_seconds` or `inactivity_timeout_seconds` expires during an active Codex turn
 - **THEN** the adapter sends `turn/interrupt` for the bound thread and turn and settles as `interrupted` with a timeout diagnostic when Codex reports turn interruption
+
+### Requirement: Multi-client Codex app-server transport preserves single-owner attribution
+
+When operating over `--listen unix://` for `codex_app_server_tui`, the adapter SHALL connect over WebSocket-over-Unix-domain-socket using the owner-private `CODEX_HOME` control socket, maintain a persistent subscription to the bound thread, and ignore foreign turns or notifications when attributing managed requests.
+
+#### Scenario: External client turn notifications do not corrupt managed attribution
+
+- **WHEN** a second client attached to the same owned app-server (such as the stock Codex TUI) initiates a turn on the bound thread
+- **THEN** the adapter updates thread busy status and external active turn state without mistaking that foreign turn for a managed request or settling an unrelated request

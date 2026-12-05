@@ -50,6 +50,12 @@ An interactive Web agent SHALL use structured native observation instead of an `
 - **THEN** the passive server uses the structured control source and publishes its non-secret terminal handoff
 - **AND THEN** discovery and removal do not create or retain a terminal-text observer for Hermes
 
+#### Scenario: Codex App-Server TUI Has a Live Terminal
+
+- **WHEN** discovery finds Codex in `tui` mode with backend `codex_app_server_tui` and a live tmux terminal
+- **THEN** the passive server uses the structured control source and publishes its non-secret terminal handoff
+- **AND THEN** discovery and removal do not create or retain a parser-backed `AgentTuiObserver` for Codex
+
 ### Requirement: Each agent observer polls the tmux pane and produces tracked state
 Each `AgentTuiObserver` SHALL poll its tmux pane on every observation cycle and use the captured text to update tracked state. It SHALL record diagnostics and continue polling after a failure.
 
@@ -148,6 +154,12 @@ For headless and service modes, the endpoint SHALL project native turn or connec
 - **THEN** the compact state identifies the TUI mode, verified native activity, and terminal attachment separately
 - **AND THEN** unavailable native observation leaves the pane reference inspectable without reporting the agent ready from terminal rendering
 
+#### Scenario: Codex App-Server TUI State Uses Native Observation
+
+- **WHEN** the passive server resolves a `codex_app_server_tui` agent
+- **THEN** the compact state identifies `tui` mode, verified native activity and readiness, and `terminal_attachment` separately
+- **AND THEN** unavailable native observation leaves the pane reference inspectable without reporting the agent ready from terminal rendering
+
 ### Requirement: Detailed agent state endpoint returns full observation
 
 `GET /houmao/agents/{agent_ref}/state/detail` SHALL extend compact state and use its 404/409/503 rules. Structured TUI, headless, service, and Web agents SHALL use their native detail models and omit terminal parser fields.
@@ -180,6 +192,11 @@ For headless and service modes, the endpoint SHALL project native turn or connec
 
 - **WHEN** a caller requests details for a Hermes TUI agent
 - **THEN** detail includes native control status and terminal attachment and omits parser fields
+
+#### Scenario: Codex App-Server TUI Detail Uses Native Evidence
+
+- **WHEN** a caller requests details for a `codex_app_server_tui` agent
+- **THEN** detail includes native control status, live turn activity, and terminal attachment and omits terminal parser fields
 
 ### Requirement: Agent history endpoint returns recent transitions
 
@@ -231,3 +248,12 @@ The projected field SHALL preserve the authoritative tracker value without deriv
 - **WHEN** the passive server proxies or records a prompt submission before the TUI observation changes
 - **THEN** the projected pending-input value remains the tracker-owned value from the latest observed surface
 - **AND THEN** the passive server does not set it from submission history
+
+### Requirement: Passive server logs a retirement warning when observing legacy Codex TUI agents
+
+When the passive server discovers and attaches a parser-backed `AgentTuiObserver` for a pre-existing or env-forced legacy Codex `local_interactive` agent, it SHALL emit a deprecation warning noting that Codex TUI state tracking is planned for retirement while continuing read-only observation.
+
+#### Scenario: Legacy Codex local_interactive agent triggers a retirement warning in passive observation
+
+- **WHEN** discovery finds a legacy Codex agent recorded with `backend="local_interactive"`
+- **THEN** the passive server logs a retirement warning when initializing its `AgentTuiObserver` and serves read-only state inspection normally
