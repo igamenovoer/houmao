@@ -342,6 +342,69 @@ def test_kimi_completed_wire_turn_recovers_without_stop_hook(tmp_path: Path) -> 
     assert harness.tracker.m_hook_posture.armed_prompt_count == 0
 
 
+def test_kimi_wire_turn_resolves_enclosing_git_root_and_rejects_symlinks(tmp_path: Path) -> None:
+    """KimiTurnJournal finds Kimi 2.10+ wire journals under the enclosing Git/worktree root."""
+
+    from houmao.hook_observation.kimi_journal import (
+        kimi_native_workspace_path,
+        kimi_native_workspace_paths,
+    )
+
+    home = tmp_path / "kimi-home"
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    subdir = repo / "nested" / "app"
+    subdir.mkdir(parents=True)
+
+    candidates = kimi_native_workspace_paths(home, subdir)
+    assert candidates == (
+        kimi_native_workspace_path(home, subdir),
+        kimi_native_workspace_path(home, repo),
+    )
+
+    wire = kimi_native_workspace_path(home, repo) / SESSION_ID / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    journal = KimiTurnJournal(home=home, working_directory=subdir)
+    assert journal.m_workspace == kimi_native_workspace_path(home, subdir)
+
+    harness = _Harness(tmp_path, kimi_journal=journal)
+    harness.append("SessionStart", source="startup", session_id=SESSION_ID)
+    arm_time = "2026-10-20T13:36:00+00:00"
+    arm_ms = round(datetime.fromisoformat(arm_time).timestamp() * 1000)
+    harness.store.append_event(
+        {"hook_event_name": "UserPromptSubmit", "session_id": SESSION_ID, "prompt": _prompt()},
+        received_at_utc=arm_time,
+    )
+    harness.append("TurnStarted", origin_kind="user", turn_id=0, session_id=SESSION_ID)
+    wire.write_text(
+        json.dumps(
+            {
+                "type": "turn.ended",
+                "agentId": "main",
+                "turnId": 0,
+                "reason": "completed",
+                "time": arm_ms + 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rendered = _tracker_state(last_turn_result="success", last_turn_source="surface_inference")
+    state = harness.cycle(at=1.0, state=rendered)
+    assert state.turn.phase == "ready"
+    assert harness.tracker.m_hook_posture is not None
+    assert harness.tracker.m_hook_posture.armed_prompt_count == 0
+
+    # A symlinked wire.jsonl under the exact subdir must be rejected rather than falling through.
+    exact_wire = (
+        kimi_native_workspace_path(home, subdir) / SESSION_ID / "agents" / "main" / "wire.jsonl"
+    )
+    exact_wire.parent.mkdir(parents=True)
+    exact_wire.symlink_to(wire)
+    assert journal._resolve_wire_source(SESSION_ID) is None
+
+
 def test_kimi_permission_allow_window_settles_active_at_permission_result(
     tmp_path: Path,
 ) -> None:

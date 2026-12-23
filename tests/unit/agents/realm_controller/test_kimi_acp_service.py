@@ -728,3 +728,71 @@ def test_kimi_timeout_degrades_to_uncertain_when_peer_ignores_cancel(
         assert provider.connection_ready is False
     finally:
         provider.close()
+
+
+def test_kimi_session_journal_resolves_enclosing_git_root_and_preserves_security_guards(
+    tmp_path: Path,
+) -> None:
+    """Resolve Kimi 2.10+ sessions stored under enclosing Git/worktree roots with strict checks."""
+
+    from houmao.agents.realm_controller.backends.kimi_acp_journal import kimi_session_journal
+
+    home = tmp_path / "kimi-home"
+    home.mkdir(mode=0o700)
+
+    # 1. Regular Git repo subdirectory: session lives under repo root key, state["cwd"] == subdir.
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    subdir = repo / "sub" / "proj"
+    subdir.mkdir(parents=True)
+    sibling = repo / "sub" / "other"
+    sibling.mkdir(parents=True)
+
+    repo_session = kimi_native_workspace_path(home, repo) / "session-git-1"
+    repo_session.mkdir(parents=True)
+    state_file = repo_session / "state.json"
+    state_file.write_text(
+        json.dumps({"id": "session-git-1", "cwd": str(subdir.resolve())}), encoding="utf-8"
+    )
+    state_file.chmod(0o600)
+    assert (
+        kimi_session_journal(home, subdir, "session-git-1")
+        == repo_session / "agents" / "main" / "wire.jsonl"
+    )
+
+    # Sibling directory in the same Git repo MUST NOT adopt subdir's session!
+    with pytest.raises(BackendExecutionError, match="missing from the selected private workspace"):
+        kimi_session_journal(home, sibling, "session-git-1")
+
+    # 2. Linked Git worktree subdirectory: session lives under main repo root key.
+    wt_meta = repo / ".git" / "worktrees" / "wt-a"
+    wt_meta.mkdir(parents=True)
+    (wt_meta / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_root = tmp_path / "wt-a"
+    wt_sub = wt_root / "pkg"
+    wt_sub.mkdir(parents=True)
+    (wt_root / ".git").write_text(f"gitdir: {wt_meta}\n", encoding="utf-8")
+
+    wt_session = kimi_native_workspace_path(home, repo) / "session-wt-1"
+    wt_session.mkdir(parents=True)
+    wt_state = wt_session / "state.json"
+    wt_state.write_text(
+        json.dumps({"id": "session-wt-1", "cwd": str(wt_sub.resolve())}), encoding="utf-8"
+    )
+    wt_state.chmod(0o600)
+    assert (
+        kimi_session_journal(home, wt_sub, "session-wt-1")
+        == wt_session / "agents" / "main" / "wire.jsonl"
+    )
+
+    # 3. Symlinked state.json (live or broken) in exact cwd dir MUST be rejected, never bypassed.
+    exact_session = kimi_native_workspace_path(home, subdir) / "session-git-1"
+    exact_session.mkdir(parents=True)
+    (exact_session / "state.json").symlink_to(state_file)
+    with pytest.raises(BackendExecutionError, match="missing from the selected private workspace"):
+        kimi_session_journal(home, subdir, "session-git-1")
+
+    (exact_session / "state.json").unlink()
+    (exact_session / "state.json").symlink_to(tmp_path / "nonexistent-target.json")
+    with pytest.raises(BackendExecutionError, match="missing from the selected private workspace"):
+        kimi_session_journal(home, subdir, "session-git-1")

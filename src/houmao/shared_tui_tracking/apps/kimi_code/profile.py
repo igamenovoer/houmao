@@ -42,6 +42,7 @@ QUESTION_DIALOG_TITLE_RE = re.compile(r"^\s*question\s*$", re.IGNORECASE | re.MU
 QUESTION_DIALOG_OPTION_RE = re.compile(r"^\s*\[\d+\]", re.MULTILINE)
 GOAL_START_PROMPT_NEEDLE = "Approve CreateGoal?"
 TRUST_MODAL_NEEDLE = "trust this folder"
+TRUST_MODAL_NEEDLES = (TRUST_MODAL_NEEDLE, "trust this project")
 STARTUP_MODAL_NEEDLES = (
     "log in",
     "login",
@@ -65,7 +66,12 @@ TEMPORAL_WINDOW_SECONDS = 3.0
 MAX_CONTIGUOUS_GAP_SECONDS = 1.5
 MIN_TRANSCRIPT_GROWTH_CHARS = 48
 MIN_TRANSCRIPT_GROWTH_LINES = 2
-KIMI_PROVIDER_MARKERS = ("kimi-for-coding",)
+KIMI_PROVIDER_MARKERS = (
+    "kimi-for-coding",
+    "welcome to kimi code",
+    "/model: switch model",
+    "context:",
+)
 
 
 @dataclass(frozen=True)
@@ -794,15 +800,16 @@ def kimi_goal_start_prompt_present(stripped_text: str) -> bool:
 def kimi_trust_modal_present(stripped_text: str) -> bool:
     """Return whether the workspace-trust startup modal is visible."""
 
-    return TRUST_MODAL_NEEDLE in stripped_text.lower()
+    lowered = stripped_text.lower()
+    return any(needle in lowered for needle in TRUST_MODAL_NEEDLES)
 
 
 def kimi_startup_modal_present(stripped_text: str) -> bool:
     """Return whether text looks like a Kimi startup or blocking modal surface."""
 
-    lowered = stripped_text.lower()
-    if TRUST_MODAL_NEEDLE in lowered:
+    if kimi_trust_modal_present(stripped_text):
         return True
+    lowered = stripped_text.lower()
     return any(needle in lowered for needle in STARTUP_MODAL_NEEDLES)
 
 

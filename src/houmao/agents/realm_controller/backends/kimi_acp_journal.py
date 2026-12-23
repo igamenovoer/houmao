@@ -12,7 +12,7 @@ import stat
 from typing import Any, BinaryIO, Literal
 
 from houmao.agents.realm_controller.errors import BackendExecutionError
-from houmao.hook_observation.kimi_journal import kimi_native_workspace_path
+from houmao.hook_observation.kimi_journal import kimi_native_workspace_paths
 
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -74,31 +74,48 @@ def kimi_session_journal(home: Path, workspace: Path, session_id: str) -> Path:
 
     if _SESSION_ID.fullmatch(session_id) is None:
         raise BackendExecutionError("Kimi ACP returned an invalid native session identity")
-    root = kimi_native_workspace_path(home, workspace) / session_id
     try:
-        with _open_native_file(root / "state.json") as stream:
-            contents = stream.read(_MAX_STATE_BYTES + 1)
-        if len(contents) > _MAX_STATE_BYTES:
-            raise ValueError("Native state is oversized")
-        state = json.loads(contents)
-        cwd = state.get("cwd") if isinstance(state, dict) else None
-        if (
-            not isinstance(cwd, str)
-            or not Path(cwd).is_absolute()
-            or Path(cwd).resolve(strict=True) != workspace.resolve(strict=True)
-            or state.get("id") != session_id
-        ):
-            raise ValueError("Native state does not identify the selected workspace")
-    except (OSError, ValueError, RuntimeError):
+        resolved_workspace = workspace.resolve(strict=True)
+    except (OSError, RuntimeError):
         raise BackendExecutionError(
             "Kimi ACP session is missing from the selected private workspace"
         ) from None
-    return root / "agents" / "main" / "wire.jsonl"
+    for workspace_dir in kimi_native_workspace_paths(home, resolved_workspace):
+        root = workspace_dir / session_id
+        try:
+            with _open_native_file(root / "state.json") as stream:
+                contents = stream.read(_MAX_STATE_BYTES + 1)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            raise BackendExecutionError(
+                "Kimi ACP session is missing from the selected private workspace"
+            ) from None
+        try:
+            if len(contents) > _MAX_STATE_BYTES:
+                raise ValueError("Native state is oversized")
+            state = json.loads(contents)
+            cwd = state.get("cwd") if isinstance(state, dict) else None
+            if (
+                not isinstance(cwd, str)
+                or not Path(cwd).is_absolute()
+                or Path(cwd).resolve(strict=True) != resolved_workspace
+                or state.get("id") != session_id
+            ):
+                raise ValueError("Native state does not identify the selected workspace")
+        except (OSError, ValueError, RuntimeError):
+            raise BackendExecutionError(
+                "Kimi ACP session is missing from the selected private workspace"
+            ) from None
+        return root / "agents" / "main" / "wire.jsonl"
+    raise BackendExecutionError("Kimi ACP session is missing from the selected private workspace")
 
 
 def _open_native_file(path: Path) -> BinaryIO:
     """Open only a regular file in the canonical, owner-controlled native tree."""
 
+    if path.is_symlink():
+        raise OSError("Unexpected symbolic link in Kimi native state")
     if path.resolve(strict=True) != path:
         raise OSError("Unexpected symbolic link in Kimi native state")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

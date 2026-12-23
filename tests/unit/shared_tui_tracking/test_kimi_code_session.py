@@ -291,3 +291,81 @@ def test_kimi_restart_does_not_reuse_prompt_above_latest_shell_launch() -> None:
     assert "provider_surface_not_fresh" in stale.notes
     assert fresh.ready_posture == "yes"
     assert fresh.accepting_input == "yes"
+
+
+def test_kimi_2_10_trust_project_modal_reports_startup_modal_blocked() -> None:
+    """Kimi 2.10.1 renamed 'Trust this folder?' to 'Trust this project?'."""
+
+    from houmao.shared_tui_tracking.apps.kimi_code.profile import kimi_startup_modal_present
+
+    modal = (
+        " ──────────────────────────────────────────────\n"
+        "  Trust this project?\n"
+        "  ↑↓ navigate · Enter select · Esc exit\n"
+        "  /data/project\n"
+        "   ❯ Trust and continue\n"
+        "     Exit\n"
+        " ──────────────────────────────────────────────\n"
+    )
+    detector = KimiCodeSignalDetectorV2_1_X()
+    signals = detector.detect(output_text=modal)
+
+    assert kimi_trust_modal_present(modal) is True
+    assert kimi_startup_modal_present(modal) is True
+    assert signals.ambiguous_interactive_surface is True
+    assert signals.active_evidence is True
+    assert "trust_modal" in signals.active_reasons
+    assert "modal_blocked" in signals.active_reasons
+    assert signals.accepting_input == "no"
+    assert signals.editing_input == "no"
+    assert signals.ready_posture == "no"
+    assert signals.pending_input == "no"
+
+
+def test_kimi_2_10_third_party_model_chrome_is_recognized_after_shell_launch() -> None:
+    """Kimi 2.10.1 with third-party models like deepseek-flash is fresh after shell launch."""
+
+    detector = KimiCodeSignalDetectorV2_1_X()
+    stale_surface = f"{_KIMI_IDLE_READY}\nbash-5.2$ kimi --auto\n"
+    deepseek_screen = (
+        " ╭────────────────────────────────────────────────────────╮\n"
+        " │  ▐█▛█▛█▌  Welcome to Kimi Code!                        │\n"
+        " │  Model:     deepseek-flash                             │\n"
+        " │  Version:   2.10.1                                     │\n"
+        " ╰────────────────────────────────────────────────────────╯\n"
+        " ╭────────────────────────────────────────────────────────╮\n"
+        " │ >                                                      │\n"
+        " ╰────────────────────────────────────────────────────────╯\n"
+        " Never Ask  deepseek-flash thinking: low  …/proj  /model: switch model\n"
+        "                                          context: 0% (0/128k)\n"
+    )
+    fresh_surface = f"{stale_surface}{deepseek_screen}"
+
+    stale = detector.detect(output_text=stale_surface)
+    assert "provider_surface_not_fresh" in stale.notes
+    assert stale.ready_posture == "unknown"
+
+    fresh = detector.detect(output_text=fresh_surface)
+    assert "provider_surface_not_fresh" not in fresh.notes
+    assert "footer_thinking_metadata_ignored" in fresh.notes
+    assert fresh.active_evidence is False
+    assert fresh.ready_posture == "yes"
+    assert fresh.accepting_input == "yes"
+    assert fresh.editing_input == "no"
+    assert fresh.pending_input == "no"
+    assert fresh.success_candidate is True
+
+    # Even when scrolled past the welcome banner, footer chrome still confirms freshness.
+    scrolled_fresh = (
+        f"{stale_surface}"
+        " ╭────────────────────────────────────────────────────────╮\n"
+        " │ >                                                      │\n"
+        " ╰────────────────────────────────────────────────────────╯\n"
+        " Never Ask  deepseek-flash thinking: low  …/proj  /model: switch model\n"
+        "                                          context: 0% (0/128k)\n"
+    )
+    scrolled = detector.detect(output_text=scrolled_fresh)
+    assert "provider_surface_not_fresh" not in scrolled.notes
+    assert scrolled.ready_posture == "yes"
+    assert scrolled.accepting_input == "yes"
+    assert scrolled.pending_input == "no"

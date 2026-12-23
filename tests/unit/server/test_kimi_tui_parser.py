@@ -134,6 +134,28 @@ def test_kimi_parser_maps_trust_modal_as_startup_modal() -> None:
     assert result.parsed_surface.ui_context == "startup_modal"
 
 
+def test_kimi_parser_maps_2_10_trust_project_modal_as_startup_modal() -> None:
+    surface = (
+        " ──────────────────────────────────────────\n"
+        "  Trust this project?\n"
+        "  ↑↓ navigate · Enter select · Esc exit\n"
+        "  /data/project\n"
+        "   ❯ Trust and continue\n"
+        "     Exit\n"
+        " ──────────────────────────────────────────\n"
+    )
+    result = OfficialTuiParserAdapter().parse(
+        tool="kimi",
+        output_text=surface,
+        baseline_pos=0,
+    )
+
+    assert result.parsed_surface is not None
+    assert result.parsed_surface.business_state == "awaiting_operator"
+    assert result.parsed_surface.input_mode == "modal"
+    assert result.parsed_surface.ui_context == "startup_modal"
+
+
 def test_kimi_parser_maps_startup_modal_surface() -> None:
     result = OfficialTuiParserAdapter().parse(
         tool="kimi",

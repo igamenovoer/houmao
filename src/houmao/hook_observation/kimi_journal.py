@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 
+from houmao.agents.kimi_workspace_trust import kimi_project_workspace_roots
 from houmao.agents.realm_controller.manifest import (
     load_session_manifest,
     parse_session_manifest_payload,
@@ -33,15 +34,49 @@ def kimi_native_workspace_path(home: Path, working_directory: Path) -> Path:
     return home.resolve() / "sessions" / f"wd_{slug}_{digest}"
 
 
+def kimi_native_workspace_paths(home: Path, working_directory: Path) -> tuple[Path, ...]:
+    """Return candidate Kimi native session directories for one working directory.
+
+    Includes the exact working directory first, followed by any distinct
+    enclosing Git worktree root and main repository root (matching Kimi Code
+    2.10+'s project-root session layout).
+    """
+
+    resolved_home = home.resolve()
+    return tuple(
+        kimi_native_workspace_path(resolved_home, root)
+        for root in kimi_project_workspace_roots(working_directory)
+    )
+
+
 class KimiTurnJournal:
     """Read terminal evidence only from the managed Kimi home and workspace."""
 
     def __init__(self, *, home: Path, working_directory: Path) -> None:
         """Bind the current owned workspace's native session directory."""
 
-        self.m_workspace: Path = kimi_native_workspace_path(home, working_directory)
+        self.m_workspaces: tuple[Path, ...] = kimi_native_workspace_paths(home, working_directory)
+        self.m_workspace: Path = self.m_workspaces[0]
         self.m_last_scan: tuple[Path, str, float, int, int, int, int] | None = None
         self.m_last_scan_ended: bool = False
+
+    def _resolve_wire_source(self, session_id: str) -> Path | None:
+        """Locate one regular, canonical wire journal across candidate workspace roots."""
+
+        for workspace_dir in self.m_workspaces:
+            candidate = workspace_dir / session_id / "agents" / "main" / "wire.jsonl"
+            if candidate.is_symlink():
+                return None
+            try:
+                resolved = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                continue
+            except (OSError, RuntimeError):
+                return None
+            if candidate != resolved or not candidate.is_file():
+                return None
+            return candidate
+        return None
 
     @classmethod
     def from_session_root(cls, session_root: Path) -> KimiTurnJournal | None:
@@ -80,10 +115,10 @@ class KimiTurnJournal:
             or posture.maintenance_active
         ):
             return False
-        source = self.m_workspace / session_id / "agents" / "main" / "wire.jsonl"
+        source = self._resolve_wire_source(session_id)
+        if source is None:
+            return False
         try:
-            if source != source.resolve(strict=True) or not source.is_file():
-                return False
             armed_at = datetime.fromisoformat(posture.armed_prompts[0].armed_at_utc)
             if armed_at.tzinfo is None:
                 return False
