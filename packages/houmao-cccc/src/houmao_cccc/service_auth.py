@@ -62,17 +62,108 @@ def request_target(method: str, path: str, query: str, body: bytes) -> dict[str,
     return {"method": method, "path": path, "query": query, "body_sha256": sha256(body).hexdigest()}
 
 
-def new_challenge(
-    service_id: str, incarnation: str, enrollment_id: str, target: dict[str, str]
-) -> dict[str, Any]:
-    """Create a short-lived request-bound random challenge."""
+ADMIN_PURPOSE = "houmao-cccc-admin-v1"
+FIRST_PURPOSE = "houmao-cccc-first-admin-v1"
 
-    return {
-        "purpose": PROOF_PURPOSE,
-        "service_id": service_id,
-        "incarnation": incarnation,
-        "enrollment_id": enrollment_id,
-        "nonce": secrets.token_urlsafe(32),
-        "expires_at": int(time.time()) + 30,
-        "target": target,
-    }
+
+def fingerprint(raw: str) -> str:
+    """Identify a canonical raw Ed25519 public key."""
+    key = decode(raw)
+    if len(key) != 32 or encode(key) != raw:
+        raise ValueError("Invalid public key")
+    return sha256(key).hexdigest()
+
+
+def openssh(raw: str) -> str:
+    """Export a raw Ed25519 key for public provisioning."""
+    from cryptography.hazmat.primitives import serialization
+
+    return (
+        Ed25519PublicKey.from_public_bytes(decode(raw))
+        .public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        .decode("ascii")
+    )
+
+
+def parse_public_key(line: str) -> str:
+    """Normalize a single Ed25519 OpenSSH public key line."""
+    from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+
+    if len(line) > 4096 or len(line.splitlines()) != 1 or not line.startswith("ssh-ed25519 "):
+        raise ValueError("Expected an Ed25519 public key")
+    key = load_ssh_public_key(line.encode())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("Expected an Ed25519 public key")
+    return encode(key.public_bytes_raw())
+
+
+class Challenges:
+    """Keep short-lived, single-use proofs local to one listener."""
+
+    def __init__(self) -> None:
+        """Start a fresh incarnation with no reusable sessions."""
+        self.m_incarnation: str = secrets.token_urlsafe(24)
+        self.m_pending: dict[str, tuple[dict[str, Any], str]] = {}
+
+    @property
+    def incarnation(self) -> str:
+        """Return the current listener identity."""
+        return self.m_incarnation
+
+    def issue(
+        self, service_id: str, purpose: str, target: Any, key: str, **claims: Any
+    ) -> dict[str, Any]:
+        """Validate an exact request target before reserving bounded challenge state."""
+        from houmao_cccc.client import ProviderError
+
+        if (
+            not isinstance(target, dict)
+            or set(target) != {"method", "path", "query", "body_sha256"}
+            or any(not isinstance(v, str) or len(v) > 4096 for v in target.values())
+        ):
+            raise ValueError()
+        now = time.time()
+        for nonce, (entry, _) in list(self.m_pending.items()):
+            if entry["expires_at"] < now:
+                del self.m_pending[nonce]
+        if len(self.m_pending) >= 4096:
+            raise ProviderError("service_unavailable", 429)
+        value = {
+            "purpose": purpose,
+            "service_id": service_id,
+            "incarnation": self.incarnation,
+            "nonce": secrets.token_urlsafe(32),
+            "expires_at": int(now) + 30,
+            "target": target,
+            **claims,
+        }
+        self.m_pending[value["nonce"]] = (value, key)
+        return value
+
+    def consume(self, headers: list[str], target: dict[str, str]) -> dict[str, Any]:
+        """Reject invalid signatures, duplicates, retargeting and stale challenges."""
+        import json
+        from houmao_cccc.client import ProviderError
+
+        try:
+            if len(headers) != 1 or len(headers[0]) > 4096:
+                raise ValueError()
+            proof = json.loads(headers[0])
+            if set(proof) != {"nonce", "signature"} or not isinstance(proof["signature"], str):
+                raise ValueError()
+            value, key = self.m_pending.pop(proof["nonce"])
+            if (
+                value["target"] != target
+                or value["expires_at"] < time.time()
+                or not verify(key, proof["signature"], value)
+            ):
+                raise ValueError()
+            return value
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise ProviderError("unauthorized", 401) from None
+
+    def retire(self, enrollment_id: str) -> None:
+        """Forget only challenges captured for a superseded enrollment."""
+        for nonce, (entry, _) in list(self.m_pending.items()):
+            if entry.get("enrollment_id") == enrollment_id:
+                del self.m_pending[nonce]

@@ -171,22 +171,6 @@ class Messages:
             result["has_more"] = True
         return result
 
-    async def enroll(self) -> None:
-        """Start new inboxes after the current native ledger boundary."""
-        state = self.store.one("SELECT owner FROM registrations WHERE scope=?", self.scope)
-        if state:
-            if state["owner"] != self.binding.agent_id:
-                raise ProviderError("stale_binding", 409)
-            return
-        latest = await self.call("ledger_search", kind="all", limit=1)
-        if not latest["events"]:
-            raise ProviderError("receiver_incompatible")
-        with self.db:
-            self.db.execute(
-                "INSERT INTO registrations(scope,owner,anchor) VALUES(?,?,?)",
-                (self.scope, self.binding.agent_id, latest["events"][-1]["id"]),
-            )
-
     async def sync(self) -> None:
         """Advance the inbox in append order, stopping at gaps or oversized pages."""
         anchor = self.store.state(self.scope)["anchor"]

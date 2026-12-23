@@ -149,10 +149,10 @@ def _exchange(
         prompt_run(
             run_paths[1],
             prompt="Explicitly read your next deferred CCCC Mail batch by executing "
-            "the following CLI command with a shell tool. Save its JSON in cccc-consume.json in your starting workspace, inspect the result, then author "
+            "the following CLI command with a shell tool. Redirect its JSON to cccc-consume.json in your starting workspace. Inspect only messages[0].event_ref with jq, then author "
             "a Mail reply using the returned messages[0].event_ref and the reply command prefix "
             "below. Add --event-ref with that returned handle and --text containing exactly the "
-            f"marker {marker}. Do not use chat reply or read another batch.\nREAD: "
+            f"marker {marker}. Redirect the reply output to cccc-mail-reply.json. Do not use chat reply or read another batch.\nREAD: "
             + shlex.join(read_command)
             + "\nREPLY PREFIX: "
             + shlex.join(reply_prefix),
@@ -336,13 +336,22 @@ class Team:
         )
 
 
+def _gateway_ready(endpoint: str) -> bool:
+    """Wait for the isolated listener without forwarding credentials."""
+    import httpx
+
+    try:
+        return httpx.get(endpoint + "/v1/cccc/identity", trust_env=False).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
 @contextmanager
 def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) -> Iterator[Team]:
     """Provision private stock CCCC and managed agents on fresh tmux servers."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from houmao_cccc.service_auth import encode
-    from houmao_cccc.service_operator import write_private, enroll
-    from houmao_cccc.service_protocol import _FIELDS
+    from houmao_cccc.service_operator import write_private, AdminClient
+    from houmao_cccc.client_keys import generate_key, prepare_credential
+    from houmao_cccc.service_protocol import actions_for
 
     os.umask(0o077)
     for key in ("TMUX", "TMUX_PANE", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL_OPENAI"):
@@ -359,8 +368,8 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
         str(source / "tests/integration/cccc"),
     ]
     from fixturelib.config import resolve_config
-    from fixturelib.launch import launch_run, manager_gateway, stop_run
-    from fixturelib.prepare import load_run, prepare_run
+    from fixturelib.launch import launch_run, manager_gateway, stop_run, run_environment
+    from fixturelib.prepare import load_run, prepare_run, manager_call
     from stock_fixture import StockProvider
 
     cli = Path(sys.prefix) / "bin/houmao-mgr"
@@ -381,12 +390,14 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
         mode=arguments.agent_mode,
         model=arguments.model,
         env_file=arguments.env_file.resolve(),
+        process_env={},
         **options,
     )
     root = source / "tmp/cccc-stock"
     root.mkdir(exist_ok=True, parents=True)
     stock = StockProvider(arguments.binary, root)
     service = None
+    sockets: list[Path] = []
     paths: list[Path] = []
     clients: list[Any] = []
     cleanup = []
@@ -429,40 +440,65 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         endpoint = f"http://127.0.0.1:{port}"
-        service_path = work / "gateway.json"
-        write_private(
-            service_path,
-            dict(
-                service_id="live",
-                port=port,
-                private_key=encode(Ed25519PrivateKey.generate().private_bytes_raw()),
-                cccc_home=str(stock.home),
-                state_dir=str(work / "state"),
-                bindings=bindings,
-                enrollments=[],
-            ),
-        )
-        for actor in actor_ids:
-            enroll(
-                service_path,
-                actor,
-                actor,
-                actor,
-                "managed",
-                [
-                    k
-                    for k in (*_FIELDS, "lease.stream")
-                    if k not in {"mail.recover", "chat.handle", "mail.handle"}
-                ],
-                endpoint,
-                work / (actor + ".json"),
+        service_path = work / "gateway.yaml"
+        import yaml
+
+        service_path.write_text(
+            yaml.safe_dump(
+                dict(port=port, cccc_home=str(stock.home), state_dir=str(work / "state"))
             )
+        )
+        service_path.chmod(0o600)
         with (work / "service.log").open("w") as output:
             service = subprocess.Popen(
                 [str(cli.with_name("houmao-cccc-gateway")), "--config", str(service_path)],
                 stdout=output,
                 stderr=subprocess.STDOUT,
             )
+        snapshot_path = work / "state/service.json"
+        _wait(
+            lambda: snapshot_path.exists() or service.poll() is not None,
+            30,
+            "Gateway startup timed out",
+        )
+        _require(service.poll() is None, "Private gateway exited")
+        snapshot = json.loads(snapshot_path.read_text())
+        service_id = snapshot["service_id"]
+        service_pin = snapshot["service_public_key"]
+        admin = AdminClient(endpoint, service_id, service_pin)
+        try:
+            _wait(lambda: _gateway_ready(endpoint), 30, "Gateway listener timed out")
+            for binding in bindings:
+                revision = admin.request("GET", "/status")["revision"]
+                admin.request("POST", "/bindings", binding, expected_revision=revision)
+                actor = binding["actor_id"]
+                signer = work / (actor + "-signer.json")
+                generated = generate_key(signer)
+                revision = admin.request("GET", "/status")["revision"]
+                result = admin.request(
+                    "POST",
+                    "/clients",
+                    dict(
+                        enrollment_id=actor,
+                        principal_id=actor,
+                        client_type="managed",
+                        binding_id=binding["binding_id"],
+                        public_key=generated["public_key"],
+                        actions=sorted(actions_for("managed")),
+                    ),
+                    expected_revision=revision,
+                )
+                prepare_credential(
+                    signer,
+                    result["descriptor"],
+                    endpoint=endpoint,
+                    service_id=service_id,
+                    service_public_key=service_pin,
+                    binding_id=binding["binding_id"],
+                    output=work / (actor + ".json"),
+                )
+        finally:
+            admin.close()
         for binding in bindings:
             _require(service.poll() is None, "Private gateway exited")
             prepared = prepare_run(
@@ -473,6 +509,41 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
                 executable=shutil.which(arguments.client),
             )
             run = Path(prepared["run_dir"])
+            # Keep even transient tmux sockets inside the selected private run.
+            address = work / ("tmux-" + uuid.uuid4().hex[:10])
+            if len(os.fsencode(address)) >= 104 or address.exists():
+                raise SmokeError("Select a shorter, fresh run root for private tmux sockets")
+            subprocess.run(
+                [
+                    "tmux",
+                    "-f",
+                    "/dev/null",
+                    "-S",
+                    str(address),
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "fixture-anchor",
+                    "sleep 86400",
+                ],
+                check=True,
+            )
+            sockets.append(address)
+            metadata = load_run(run)
+            manager_call(
+                Path(metadata["project_dir"]),
+                [
+                    "profile",
+                    "set",
+                    "--name",
+                    "fixture-agent",
+                    "--tmux-server",
+                    "socket",
+                    "--tmux-socket-path",
+                    str(address),
+                ],
+                env=run_environment(metadata),
+            )
             paths.append(run)
             selection = run / "plugins.json"
             write_private(
@@ -489,7 +560,7 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
                                 "config": {
                                     **{k: v for k, v in binding.items() if k != "agent_id"},
                                     "endpoint": endpoint,
-                                    "service_id": "live",
+                                    "service_id": service_id,
                                     "delivery": {"transport": "push", "push_policy": "asap"},
                                 },
                             }
@@ -521,6 +592,12 @@ def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) ->
                 cleanup.append(stop_run(run).get("cleanup"))
             except Exception:
                 cleanup.append("failed_requires_scoped_follow_up")
+        for address in sockets:
+            subprocess.run(
+                ["tmux", "-S", str(address), "kill-session", "-t", "=fixture-anchor"],
+                capture_output=True,
+                check=False,
+            )
         if service is not None:
             service.terminate()
             try:

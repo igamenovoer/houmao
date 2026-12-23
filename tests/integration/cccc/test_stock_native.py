@@ -225,3 +225,76 @@ def test_stock_99_peer_silent_broadcast(stock: StockProvider) -> None:
     result = asyncio.run(exercise(stock.home, stock.home.parent / "broadcast-state"))
     assert result["silent_read_updates"] == 99
     assert result["chat_events"] == 2
+
+
+def test_live_binding_boundary_and_same_owner_restore(stock: StockProvider, tmp_path: Path) -> None:
+    """Verify the boundary, owner and peer continuity through live HTTP operations."""
+    import httpx
+    from houmao_cccc.server import create_app
+    from houmao_cccc.service_config import ServiceConfig
+    from houmao_cccc.service_store import registration
+    from houmao_cccc.service_delivery import Lease
+
+    async def exercise() -> None:
+        """Create bindings on a stock daemon without ever restoring a retired identity."""
+        group = await stock.group()
+        app = create_app(ServiceConfig(cccc_home=stock.home, state_dir=tmp_path / "bindings"))
+        c = app.state.coordinator
+        url = "/v1/cccc/admin/bindings"
+        value = dict(
+            binding_id="first", agent_id="owner", group_id=group["group_id"], actor_id="receiver"
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+            ) as http,
+        ):
+            peer = {**value, "binding_id": "peer", "actor_id": "sender"}
+            assert (await http.post(url + "?expected_revision=0", json=peer)).status_code == 200
+            peer_scope = registration(c.store.bindings()[0])
+            lease = Lease("peer", 1, "push", "tag")
+            c.m_leases[peer_scope] = lease
+            assert (await http.post(url + "?expected_revision=1", json=value)).status_code == 200
+            scope = registration(next(b for b in c.store.bindings() if b.binding_id == "first"))
+            anchor = c.store.state(scope)["anchor"]
+            await stock.native.call(
+                "message_send",
+                dict(
+                    group_id=group["group_id"],
+                    by="sender",
+                    to=["receiver"],
+                    text="Later arrival",
+                    message_mode="send",
+                ),
+            )
+            assert (await http.delete(url + "/first?expected_revision=2")).status_code == 200
+            assert c.m_leases[peer_scope] is lease
+            for override in (
+                {"agent_id": "other-owner"},
+                {"actor_generation": "wrong"},
+                {"group_generation": "wrong"},
+                {"actor_id": "missing"},
+            ):
+                response = await http.post(
+                    url + "?expected_revision=3",
+                    json={**value, "binding_id": "restored", **override},
+                )
+                assert response.status_code == 409
+            restored = await http.post(
+                url + "?expected_revision=3", json={**value, "binding_id": "restored"}
+            )
+            assert restored.status_code == 200
+            assert {b.binding_id for b in c.store.bindings()} == {"peer", "restored"}
+            assert c.store.state(scope)["anchor"] == anchor
+            await stock.native.call(
+                "actor_update",
+                dict(group_id=group["group_id"], actor_id="receiver", enabled=True, by="user"),
+            )
+            denied = await http.post(
+                url + "?expected_revision=4", json={**value, "binding_id": "unsafe"}
+            )
+            assert denied.status_code == 409 and denied.json()["error"]["code"] == "unsafe_actor"
+            assert c.m_leases[peer_scope] is lease
+
+    asyncio.run(exercise())

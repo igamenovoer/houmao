@@ -3,116 +3,133 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
+import secrets
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-SOURCE = Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src"
+from houmao_cccc import configuration as conf, service_auth as auth, server
+from houmao_cccc.client import ProviderClient
+from houmao_cccc.coordinator import Coordinator
+from houmao_cccc.service_config import Binding, ServiceConfig
+
+API = auth.API_PATH
+BASE = "http://127.0.0.1:8850"
+BINDING = dict(
+    binding_id="b",
+    agent_id="a",
+    group_id="g",
+    group_generation="gg",
+    actor_id="actor",
+    actor_generation="ag",
+)
 
 
-class FakeCoordinator:
-    """Record authorized calls without exposing native mutation paths."""
+class FakeCoordinator(Coordinator):
+    """Use real authorization with a synthetic native boundary."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: ServiceConfig) -> None:
+        """Capture calls and lease retirements."""
+        super().__init__(config)
         self.m_calls: list[Any] = []
         self.m_revoked: list[str] = []
 
-    async def start(self) -> None:
-        """Start no subprocesses."""
+    async def resolve_binding(self, value: dict[str, Any]) -> Binding:
+        """Stand in for private IPC while testing HTTP."""
+        return Binding.model_validate(value)
 
-    async def close(self) -> None:
-        """Release no native resources."""
+    async def binding_boundary(self, binding: Binding) -> str:
+        """Expose a deterministic first observation boundary."""
+        return "initial"
 
     async def revoke(self, enrollment_id: str) -> None:
-        """Capture lease revocations."""
-
+        """Retire leases and track affected enrollments."""
         self.m_revoked.append(enrollment_id)
+        await super().revoke(enrollment_id)
 
     async def request(self, client: Any, operation: str, args: Any) -> dict[str, Any]:
         """Return only the enrolled registration."""
-
         self.m_calls.append((client, operation, args))
-        return {
-            "protocol_version": 2,
-            "group_id": client.binding.group_id,
-            "actor_id": client.binding.actor_id,
-            "actor_generation": client.binding.actor_generation,
-        }
+        return {"protocol_version": 2, **client.binding.model_dump()}
 
 
-@pytest.fixture
-def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Create private service and independently pinned client credentials."""
+def key() -> str:
+    """Create an ephemeral signer."""
+    return auth.encode(secrets.token_bytes(32))
 
-    monkeypatch.syspath_prepend(str(SOURCE))
-    auth = importlib.import_module("houmao_cccc.service_auth")
-    server = importlib.import_module("houmao_cccc.server")
-    conf = importlib.import_module("houmao_cccc.configuration")
-    client = importlib.import_module("houmao_cccc.client")
-    server_key = auth.encode(Ed25519PrivateKey.generate().private_bytes_raw())
-    client_key = auth.encode(Ed25519PrivateKey.generate().private_bytes_raw())
-    binding = {
-        "binding_id": "b",
-        "agent_id": "a",
-        "group_id": "g",
-        "group_generation": "gg",
-        "actor_id": "actor",
-        "actor_generation": "ag",
+
+def http_client(app: Any) -> httpx.AsyncClient:
+    """Connect to the selected ASGI listener."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE)
+
+
+async def change(app: Any, method: str, path: str, data: Any = None) -> dict[str, Any]:
+    """Apply one open resource decision through the running service."""
+    async with http_client(app) as http:
+        revision = (await http.get(API + "/admin/status")).json()["revision"]
+        response = await http.request(
+            method, API + "/admin" + path, params={"expected_revision": revision}, json=data
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+
+def enrollment(signer: str, **overrides: Any) -> dict[str, Any]:
+    """Construct a public enrollment request."""
+    return {
+        **dict(
+            enrollment_id="e",
+            principal_id="p",
+            client_type="standalone",
+            binding_id="b",
+            public_key=auth.openssh(auth.public_key(signer)),
+            actions=["binding", "chat.send"],
+        ),
+        **overrides,
     }
-    value = {
-        "service_id": "service",
-        "private_key": server_key,
-        "cccc_home": str(tmp_path / "cccc"),
-        "state_dir": str(tmp_path / "state"),
-        "bindings": [binding],
-        "enrollments": [
-            {
-                "enrollment_id": "e",
-                "principal_id": "p",
-                "client_type": "standalone",
-                "binding_id": "b",
-                "public_key": auth.public_key(client_key),
-                "actions": ["binding", "chat.send", "lease.acquire"],
-            }
-        ],
-    }
-    path = tmp_path / "service.json"
-    path.write_text(json.dumps(value))
-    path.chmod(0o600)
+
+
+def provider(app: Any, signer: str, enrollment_id: str = "e") -> ProviderClient:
+    """Pin one client to its own enrollment and the selected gateway."""
+    store = app.state.coordinator.store
     configuration = conf.CcccConfiguration(
-        endpoint="http://127.0.0.1:8850",
-        service_id="service",
-        binding_id="b",
-        group_generation="gg",
-        group_id="g",
-        actor_id="actor",
-        actor_generation="ag",
+        endpoint=BASE,
+        service_id=store.service_id,
+        **{k: v for k, v in BINDING.items() if k != "agent_id"},
     )
     credential = {
-        "agent_id": "a",
-        "endpoint": configuration.endpoint,
-        "group_id": "g",
-        "group_generation": "gg",
-        "actor_id": "actor",
-        "actor_generation": "ag",
-        "binding_id": "b",
-        "service_id": "service",
-        "enrollment_id": "e",
-        "private_key": client_key,
-        "server_public_key": auth.public_key(server_key),
+        **BINDING,
+        "endpoint": BASE,
+        "service_id": store.service_id,
+        "enrollment_id": enrollment_id,
+        "private_key": signer,
+        "server_public_key": store.service_public_key,
     }
-    app = server.create_app(path, FakeCoordinator)
-    selected = client.ProviderClient.from_config(
+    return ProviderClient.from_config(
         configuration,
         conf.validate_credentials(configuration, "a", credential),
         transport=httpx.ASGITransport(app=app),
     )
-    return app, selected, path, value, auth
+
+
+@pytest.fixture
+def setup(tmp_path: Path) -> Any:
+    """Provision public records through the open admin API."""
+    home = tmp_path / "native"
+    home.mkdir()
+    config = ServiceConfig(cccc_home=home, state_dir=tmp_path / "state")
+    app = server.create_app(config, FakeCoordinator)
+    signer = key()
+    asyncio.run(app.state.coordinator.start())
+    try:
+        asyncio.run(change(app, "POST", "/bindings", BINDING))
+        asyncio.run(change(app, "POST", "/clients", enrollment(signer)))
+        yield app, provider(app, signer), config, signer, auth
+    finally:
+        asyncio.run(app.state.coordinator.close())
 
 
 def test_signed_request_uses_server_binding(setup: Any) -> None:
@@ -152,8 +169,7 @@ def test_revoke_key_blocks_existing_client(setup: Any) -> None:
 
     async def run() -> None:
         await selected.request("binding")
-        value["enrollments"][0]["revoked"] = True
-        path.write_text(json.dumps(value))
+        await change(app, "DELETE", "/clients/e")
         with pytest.raises(Exception) as error:
             await selected.request("binding")
         assert error.value.status_code == 401
@@ -194,9 +210,7 @@ def test_client_rejects_unpinned_server(setup: Any) -> None:
 
     app, selected, _, _, auth = setup
     credential = json.loads(selected.m_token)
-    credential["server_public_key"] = auth.public_key(
-        auth.encode(Ed25519PrivateKey.generate().private_bytes_raw())
-    )
+    credential["server_public_key"] = auth.public_key(key())
     selected.m_token = json.dumps(credential)
 
     async def run() -> None:
@@ -223,8 +237,7 @@ def test_unsigned_and_empty_registry_never_authorize(setup: Any) -> None:
                 json={"operation": "chat.send", "arguments": {"text": "private"}},
             )
             assert response.status_code == 401
-            value["enrollments"] = []
-            path.write_text(json.dumps(value))
+            await change(app, "DELETE", "/bindings/b")
             with pytest.raises(Exception) as error:
                 await selected.request("binding")
             assert error.value.status_code == 401
@@ -242,9 +255,10 @@ def test_rotating_enrollment_retires_old_proofs(setup: Any) -> None:
     async def run() -> None:
         raw = b'{"operation":"binding","arguments":{}}'
         proof = await selected._proof("POST", auth.API_PATH + "/rpc", "", raw)
-        replacement = auth.encode(Ed25519PrivateKey.generate().private_bytes_raw())
-        value["enrollments"][0]["public_key"] = auth.public_key(replacement)
-        path.write_text(json.dumps(value))
+        replacement = key()
+        await change(
+            app, "PUT", "/clients/e/key", {"public_key": auth.openssh(auth.public_key(replacement))}
+        )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8850"
         ) as http:
@@ -281,8 +295,6 @@ def test_operator_recovery_requires_separate_client_type(setup: Any) -> None:
     """Granting a profile an action does not turn it into a recovery operator."""
 
     app, selected, path, value, _ = setup
-    value["enrollments"][0]["actions"].append("mail.recover")
-    path.write_text(json.dumps(value))
 
     async def run() -> None:
         with pytest.raises(Exception) as error:
@@ -291,43 +303,24 @@ def test_operator_recovery_requires_separate_client_type(setup: Any) -> None:
             )
         assert error.value.status_code == 403
         assert not app.state.coordinator.m_calls
-        value["enrollments"][0]["client_type"] = "operator"
-        path.write_text(json.dumps(value))
-        await selected.request(
+        signer = key()
+        await change(
+            app,
+            "POST",
+            "/clients",
+            enrollment(
+                signer, enrollment_id="op", client_type="operator", actions=["mail.recover"]
+            ),
+        )
+        operator = provider(app, signer, "op")
+        await operator.request(
             "mail.recover", {"operation_id": "prior", "expected_cursor": "cursor"}
         )
         assert app.state.coordinator.m_calls[0][0].client_type == "operator"
+        await operator.aclose()
         await selected.aclose()
 
     asyncio.run(run())
-
-
-def test_local_enrollment_writes_private_credential(setup: Any, tmp_path: Path) -> None:
-    """Owner-local provisioning creates a distinct key without exposing it on stdout."""
-
-    _, _, path, _, _ = setup
-    from houmao_cccc.service_operator import enroll, revoke, rotate
-    from houmao_cccc.service_config import ServiceConfig
-
-    output = tmp_path / "enrolled.json"
-    enroll(
-        path, "new-client", "b", "p2", "standalone", ["binding"], "http://127.0.0.1:8850", output
-    )
-    assert output.stat().st_mode & 0o077 == 0
-    credential = json.loads(output.read_text())
-    assert credential["enrollment_id"] == "new-client"
-    assert len(ServiceConfig.from_file(path).enrollments) == 2
-    before = ServiceConfig.from_file(path).enrollments[-1]
-    rotated = tmp_path / "replacement.json"
-    rotate(path, "new-client", credential["endpoint"], rotated)
-    after = ServiceConfig.from_file(path).enrollments[-1]
-    assert before.public_key != after.public_key
-    assert before.model_copy(update={"public_key": after.public_key}) == after
-    assert json.loads(rotated.read_text())["private_key"] != credential["private_key"]
-    revoke(path, "new-client")
-    with pytest.raises(ValueError):
-        rotate(path, "new-client", credential["endpoint"], tmp_path / "revoked.json")
-    assert ServiceConfig.from_file(path).enrollments[-1].revoked
 
 
 def test_operator_recovery_command_uses_original_operation(
@@ -384,7 +377,6 @@ def test_proof_deadline_and_target_scope(
 ) -> None:
     """Reject stale generations of an otherwise correctly signed request."""
     app, selected, path, value, auth = setup
-    server = importlib.import_module("houmao_cccc.server")
 
     async def run() -> None:
         """Retire the proof by changing exactly one signed or server-bound fact."""
@@ -393,15 +385,14 @@ def test_proof_deadline_and_target_scope(
         proof = await selected._proof("POST", route, "", raw)
         target = app
         if reason == "expired":
-            now = server.time.time()
-            monkeypatch.setattr(server.time, "time", lambda: now + 60)
+            now = auth.time.time()
+            monkeypatch.setattr(auth.time, "time", lambda: now + 60)
         elif reason == "query":
             route += "?admin=1"
         elif reason == "restart":
             target = server.create_app(path, FakeCoordinator)
         else:
-            value["enrollments"][0]["actions"].append("members")
-            path.write_text(json.dumps(value))
+            await change(app, "PUT", "/clients/e/permissions", {"actions": ["binding", "members"]})
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=target), base_url="http://127.0.0.1:8850"
         ) as http:

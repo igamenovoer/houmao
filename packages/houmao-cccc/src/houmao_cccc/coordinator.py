@@ -10,10 +10,10 @@ import time
 
 from houmao_cccc.client import ProviderError, RECEIVER_PROTOCOL_VERSION
 from houmao_cccc.native import NativeDaemon
-from houmao_cccc.service_config import AuthenticatedClient, ServiceConfig, canonical
+from houmao_cccc.service_config import AuthenticatedClient, Binding, ServiceConfig, canonical
 from houmao_cccc.service_delivery import Lease, delivery, mail_offer, notice, settle_mail
 from houmao_cccc.service_mail import mail, peek
-from houmao_cccc.service_messages import Data, Messages
+from houmao_cccc.service_messages import Data, Messages, generation
 from houmao_cccc.service_protocol import LEASE_SECONDS, allowed, capabilities, invalid, validate
 from houmao_cccc.service_store import ServiceStore, registration
 
@@ -30,20 +30,97 @@ class Coordinator:
         self.m_leases: dict[str, Lease] = {}
         self.m_signals: dict[str, asyncio.Event] = {}
 
+    @property
+    def store(self) -> ServiceStore:
+        """Return the live durable installation authority."""
+        if self.m_store is None:
+            raise ProviderError("service_unavailable", 503)
+        return self.m_store
+
+    def binding_lock(self, binding: Binding) -> asyncio.Lock:
+        """Order access changes and native handoff for one registration."""
+        return self.m_locks.setdefault(registration(binding), asyncio.Lock())
+
+    def activate(self, binding: Binding) -> None:
+        """Publish runtime resources after the binding transaction commits."""
+        self.binding_lock(binding)
+        self.m_signals.setdefault(registration(binding), asyncio.Event())
+
+    async def resolve_binding(self, value: Data) -> Binding:
+        """Resolve the native generations needed to select a registration lock."""
+        required = {"binding_id", "agent_id", "group_id", "actor_id"}
+        if not required <= value.keys() or value.keys() - (
+            required | {"group_generation", "actor_generation"}
+        ):
+            raise invalid()
+        if value["actor_id"] == "user" or any(
+            not isinstance(v, str)
+            or not 1 <= len(v) <= 256
+            or not v.isprintable()
+            or v != v.strip()
+            for v in value.values()
+        ):
+            raise invalid()
+        group = (await self.m_native.call("group_show", {"group_id": value["group_id"]}))["group"]
+        actors = (
+            await self.m_native.call("actor_list", {"group_id": value["group_id"], "by": "user"})
+        )["actors"]
+        actor = next((a for a in actors if a.get("id") == value["actor_id"]), None)
+        if actor is None:
+            raise ProviderError("stale_binding", 409)
+        resolved = {
+            **value,
+            "group_generation": group["generation"],
+            "actor_generation": generation(actor),
+        }
+        for name in ("group_generation", "actor_generation"):
+            if name in value and value[name] != resolved[name]:
+                raise ProviderError("stale_binding", 409)
+        return Binding.model_validate(resolved)
+
+    async def binding_boundary(self, binding: Binding) -> str:
+        """Verify under the registration lock and capture only a new inbox boundary."""
+        await self.m_native.verify(
+            binding.group_id, binding.group_generation, binding.actor_id, binding.actor_generation
+        )
+        existing = self.store.one(
+            "SELECT owner,anchor FROM registrations WHERE scope=?", registration(binding)
+        )
+        if existing:
+            if existing["owner"] != binding.agent_id:
+                raise ProviderError("stale_binding", 409)
+            return str(existing["anchor"])
+        latest = await self.m_native.call(
+            "ledger_search", {"group_id": binding.group_id, "kind": "all", "limit": 1}
+        )
+        if not latest.get("events"):
+            raise ProviderError("receiver_incompatible")
+        await self.m_native.verify(
+            binding.group_id, binding.group_generation, binding.actor_id, binding.actor_generation
+        )
+        anchor = latest["events"][-1]["id"]
+        if not isinstance(anchor, str) or not anchor:
+            raise ProviderError("receiver_incompatible")
+        return anchor
+
     async def start(self) -> None:
-        """Capture the initial registration boundary before serving any send."""
+        """Restore each active registration without resetting its boundary."""
+        if self.m_store is not None:
+            return
         self.m_store = ServiceStore(self.m_config)
         try:
-            for binding in self.m_config.bindings:
+            for binding in self.store.bindings():
+                self.activate(binding)
                 client = AuthenticatedClient("", "", "operator", binding, ())
-                req = Messages(self.m_store, self.m_native, client)
-                self.m_locks[req.scope] = asyncio.Lock()
-                self.m_signals[req.scope] = asyncio.Event()
+                req = Messages(self.store, self.m_native, client)
                 try:
                     await req.verify()
-                    await req.enroll()
+                    if (
+                        self.store.one("SELECT owner FROM registrations WHERE scope=?", req.scope)
+                        is None
+                    ):
+                        raise ProviderError("recovery_required", 503)
                 except ProviderError:
-                    # An unavailable registration must not stop unrelated clients.
                     continue
         except BaseException:
             await self.close()
@@ -52,6 +129,8 @@ class Coordinator:
     async def close(self) -> None:
         """Retire all in-memory leases, preserving uncertain starts."""
         self.m_leases.clear()
+        self.m_locks.clear()
+        self.m_signals.clear()
         if self.m_store:
             self.m_store.close()
             self.m_store = None
@@ -133,9 +212,9 @@ class Coordinator:
         req = Messages(self.m_store, self.m_native, client)
         async with self.m_locks[scope]:
             try:
-                req.store.pin(client)
+                req.store.check_client(client)
                 group = await req.verify()
-                await req.enroll()
+                req.store.state(scope)
                 if (
                     operation.startswith(("chat.notice.", "lease."))
                     and operation != "lease.release"

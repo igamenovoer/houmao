@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests.integration.cccc.admin_fixture import provision
+
 import asyncio
 import json
 import os
@@ -25,8 +27,9 @@ from houmao_cccc.configuration import CcccConfiguration, validate_credentials
 from houmao_cccc.direct import invoke_profile
 from houmao_cccc.plugin import CcccPlugin
 from houmao_cccc.server import create_app
+from houmao_cccc.service_config import ServiceConfig
 from houmao_cccc.service_auth import encode, public_key
-from houmao_cccc.service_protocol import _FIELDS
+from houmao_cccc.service_protocol import actions_for
 from tests.integration.cccc.stock_fixture import StockProvider
 from tests.unit.gateway_plugins.test_cccc_plugin import admitted
 from houmao.gateway.authorization_models import Permission
@@ -64,7 +67,6 @@ def test_managed_and_profile_share_stock_inbox(tmp_path, monkeypatch, notice_tra
     async def exercise():
         group = await stock.group()
         actors = {a["id"]: a for a in group["actors"]}
-        service_key = encode(Ed25519PrivateKey.generate().private_bytes_raw())
         client_keys = {
             actor: encode(Ed25519PrivateKey.generate().private_bytes_raw()) for actor in actors
         }
@@ -79,31 +81,25 @@ def test_managed_and_profile_share_stock_inbox(tmp_path, monkeypatch, notice_tra
             }
             for actor in actors
         ]
-        service_path = tmp_path / "service.json"
-        service_path.write_text(
-            json.dumps(
-                {
-                    "service_id": "stock-test",
-                    "private_key": service_key,
-                    "cccc_home": str(stock.home),
-                    "state_dir": str(tmp_path / "state"),
-                    "bindings": bindings,
-                    "enrollments": [
-                        {
-                            "enrollment_id": actor,
-                            "principal_id": actor,
-                            "client_type": "managed" if actor == "receiver" else "standalone",
-                            "binding_id": actor,
-                            "public_key": public_key(client_keys[actor]),
-                            "actions": [*_FIELDS, "lease.stream"],
-                        }
-                        for actor in actors
-                    ],
-                }
-            )
+        config = ServiceConfig(cccc_home=stock.home, state_dir=tmp_path / "state")
+        app = create_app(config)
+        await app.state.coordinator.start()
+        await provision(
+            app,
+            bindings,
+            [
+                dict(
+                    enrollment_id=actor,
+                    principal_id=actor,
+                    client_type="managed" if actor == "receiver" else "standalone",
+                    binding_id=actor,
+                    public_key=public_key(client_keys[actor]),
+                    actions=sorted(actions_for("managed" if actor == "receiver" else "standalone")),
+                )
+                for actor in actors
+            ],
         )
-        service_path.chmod(0o600)
-        app = create_app(service_path)
+        snapshot = json.loads((tmp_path / "state/service.json").read_text())
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(64)
@@ -112,7 +108,7 @@ def test_managed_and_profile_share_stock_inbox(tmp_path, monkeypatch, notice_tra
         configs = {
             b["actor_id"]: CcccConfiguration(
                 endpoint=endpoint,
-                service_id="stock-test",
+                service_id=snapshot["service_id"],
                 binding_id=b["binding_id"],
                 group_id=b["group_id"],
                 group_generation=b["group_generation"],
@@ -131,10 +127,10 @@ def test_managed_and_profile_share_stock_inbox(tmp_path, monkeypatch, notice_tra
             b["actor_id"]: {
                 **b,
                 "endpoint": configs[b["actor_id"]].endpoint,
-                "service_id": "stock-test",
+                "service_id": snapshot["service_id"],
                 "enrollment_id": b["actor_id"],
                 "private_key": client_keys[b["actor_id"]],
-                "server_public_key": public_key(service_key),
+                "server_public_key": snapshot["service_public_key"],
             }
             for b in bindings
         }
