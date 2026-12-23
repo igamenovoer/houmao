@@ -2516,78 +2516,6 @@ When a maintained build or launch flow implicitly bootstraps the selected overla
 - **THEN** the operator-facing result describes that root as an explicit runtime-root override
 - **AND THEN** it does not describe that path as though it were the active project runtime root selected from overlay-local defaults
 
-### Requirement: Managed local force takeover replaces the live predecessor before replacement publication
-
-When managed local launch resolves a fresh live predecessor for the target managed identity, the runtime SHALL treat force takeover as predecessor replacement rather than as direct shared-registry overwrite.
-
-When no force mode is supplied, the runtime SHALL fail the launch rather than replacing that live predecessor.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When force takeover is supplied, the runtime SHALL resolve the predecessor by authoritative `agent_id` when the launch provides an explicit `agent_id`; otherwise it SHALL resolve by the managed identity selected for the current launch.
-
-During force takeover, the runtime SHALL stop the resolved predecessor and make it stand down before the replacement session publishes its own fresh shared-registry record.
-
-The runtime SHALL NOT choose a takeover target from tmux session name alone.
-
-#### Scenario: Missing force leaves the predecessor in place
-- **WHEN** a managed local launch resolves managed identity `worker-a`
-- **AND WHEN** a fresh live predecessor already owns that same identity
-- **AND WHEN** no force mode is supplied
-- **THEN** the runtime fails the launch rather than replacing the predecessor
-
-#### Scenario: Force takeover stops the predecessor before replacement publish
-- **WHEN** a managed local launch resolves managed identity `worker-a`
-- **AND WHEN** a fresh live predecessor already owns that same identity
-- **AND WHEN** the launch supplies force mode `keep-stale`
-- **THEN** the runtime stops that predecessor and waits for it to stand down
-- **AND THEN** the replacement session publishes only after the predecessor has stood down
-
-#### Scenario: Tmux session-name reuse alone does not determine the takeover target
-- **WHEN** an unrelated live session already uses tmux session name `worker-a`
-- **AND WHEN** a managed local launch resolves managed identity `worker-b`
-- **AND WHEN** the launch supplies force mode `clean`
-- **THEN** the runtime does not treat the unrelated tmux session as the predecessor for `worker-b`
-
-### Requirement: Managed force modes define cleanup boundaries for replacement launch
-
-When force mode is `keep-stale`, the runtime SHALL reuse the predecessor managed home in place and SHALL leave untouched stale runtime artifacts outside the newly written projection targets alone.
-
-When force mode is `keep-stale`, the runtime SHALL NOT promise validation, cleanup, or repair of leftover stale artifacts that the replacement launch does not touch.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When force mode is `clean`, the runtime SHALL remove predecessor-owned replaceable launch artifacts before rebuilding, including the predecessor managed home and predecessor-owned session-local runtime artifacts that are safe to replace.
-
-For both force modes, the runtime SHALL preserve arbitrary operator-owned paths and shared mailbox message stores that are not replacement-owned artifacts.
-
-If replacement launch fails after predecessor stop or cleanup has already begun, the runtime SHALL surface that failure explicitly and SHALL NOT automatically restore the old predecessor session.
-
-#### Scenario: `keep-stale` leaves untouched stale artifacts in place
-- **WHEN** a predecessor managed home contains an unrelated stale file that the new build will not touch
-- **AND WHEN** replacement launch uses force mode `keep-stale`
-- **THEN** the runtime leaves that stale file in place
-- **AND THEN** the runtime does not fail solely to clean or validate that untouched file
-
-#### Scenario: `clean` removes predecessor-owned replaceable artifacts before rebuilding
-- **WHEN** a predecessor session owns a managed home, session root, and job directory for managed identity `worker-a`
-- **AND WHEN** replacement launch uses force mode `clean`
-- **THEN** the runtime removes those predecessor-owned replaceable artifacts before rebuilding the replacement launch
-- **AND THEN** the runtime does not delete unrelated operator-owned paths such as the runtime workdir
-
-#### Scenario: Failed replacement does not resurrect the predecessor automatically
-- **WHEN** replacement launch uses force mode `clean`
-- **AND WHEN** predecessor cleanup has already started
-- **AND WHEN** the replacement launch later fails
-- **THEN** the runtime reports the replacement failure explicitly
-- **AND THEN** it does not automatically restart or restore the old predecessor session
-
 ### Requirement: Effective launch prompt uses structured Houmao system-prompt layout
 Before backend-specific role injection begins, the runtime SHALL render one effective launch prompt rooted at `<houmao_system_prompt>`.
 
@@ -2912,181 +2840,65 @@ When the selected local tmux-backed managed-agent authority is `stale_missing_se
 - **AND THEN** a later relaunch without explicit chat-session flags can use the stored policy
 
 ### Requirement: Runtime can revive stopped tmux-backed managed sessions without rebuilding the home
-The runtime SHALL provide a stopped-session revival path for relaunchable local tmux-backed managed sessions.
 
-Stopped-session revival SHALL reuse the existing managed runtime home and logical managed-agent identity. It SHALL NOT create a fresh managed-agent identity and SHALL NOT require a fresh launch from recipe or profile.
+The runtime SHALL start any `stopped` relaunchable managed session via `agents single ... start`, reusing its existing home, logical `agent_id`, session root, and persisted gateway configuration without rebuilding the home. It SHALL create the live tmux/provider surface, apply effective chat-session selection (respecting `has_started = false` first-launch semantics), attach the configured gateway, and publish an `active` registry record.
 
 #### Scenario: Acceptance criteria
 
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-Stopped-session revival SHALL create a new live tmux container when the previous tmux session was removed. It SHALL update the runtime manifest and registry liveness metadata to reference the new live tmux session after successful revival.
-
-Stopped-session revival SHALL apply the effective relaunch chat-session selector using the same provider-native semantics as active relaunch:
-
-- `new` starts a fresh provider chat against the existing home
-- `tool_last_or_new` asks the provider CLI to continue the latest provider-local chat when supported
-- `exact` asks the provider CLI to resume the requested provider session id when supported
+- **GIVEN** a `stopped` relaunchable managed agent (created, stopped, or rebuilt)
+- **THEN** `agents single ... start` reuses the existing home and `agent_id`, creates a live tmux/provider surface, applies chat-session selection (`new`, `tool_last_or_new`, `exact`, defaulting to `new` when `has_started = false`), attaches the gateway from `desired-config.json`, and publishes an `active` record (rolling back partial state on startup failure)
 
 #### Scenario: Local interactive stopped relaunch reuses home and continues provider chat
-- **WHEN** a stopped local interactive Codex managed agent has a preserved runtime home and relaunchable registry record
-- **AND WHEN** an operator runs `houmao-mgr agents relaunch --agent-name reviewer --chat-session-mode tool_last_or_new`
-- **THEN** the runtime creates a new tmux-backed provider surface for the same logical managed agent
-- **AND THEN** the launch uses the existing managed runtime home
-- **AND THEN** the provider is started with tool-native latest-chat continuation arguments when supported
+
+- **WHEN** a stopped local interactive Codex managed agent has already run once and preserves its runtime home and relaunchable registry record
+- **AND WHEN** an operator runs `houmao-mgr agents single --agent-name reviewer start --chat-session-mode tool_last_or_new`
+- **THEN** the runtime creates a new tmux-backed provider surface on the existing managed home and starts the provider with latest-chat continuation arguments
 
 #### Scenario: Headless stopped relaunch restores a turn-ready tmux surface
-- **WHEN** a stopped headless managed agent has a preserved runtime home and relaunchable registry record
-- **AND WHEN** an operator runs `houmao-mgr agents relaunch --agent-id agent-123`
-- **THEN** the runtime creates a new tmux-backed headless control surface for the same logical managed agent
-- **AND THEN** the manifest and registry record are updated to active lifecycle state after successful relaunch
-- **AND THEN** subsequent prompt turns use the revived runtime authority
+
+- **WHEN** a stopped headless managed agent preserves its runtime home and relaunchable registry record
+- **AND WHEN** an operator runs `houmao-mgr agents single --agent-id agent-123 start`
+- **THEN** the runtime creates a turn-ready tmux-backed headless surface, attaches its configured gateway, and updates the registry record to `active`
 
 #### Scenario: Stopped relaunch fails without supported relaunch authority
+
 - **WHEN** a stopped managed-agent manifest lacks the metadata needed to rebuild provider-start runtime state
-- **AND WHEN** an operator requests stopped-session relaunch
-- **THEN** the runtime returns an explicit relaunch error
-- **AND THEN** the error does not silently fall back to creating a fresh launch
+- **AND WHEN** an operator runs `houmao-mgr agents single --agent-id <id> start`
+- **THEN** the runtime returns an explicit error without silently creating a fresh launch
 
 ### Requirement: Active relaunch remains distinct from stopped-session revival
-The existing active relaunch operation SHALL continue to use live tmux-backed authority for the selected managed agent when that authority is healthy.
 
-Stopped-session revival SHALL remain a separate runtime path that recreates live authority from preserved relaunch metadata when the selected lifecycle record is stopped or when active local authority has become `stale_missing_session`. A recorded standalone Hermes home requires a fresh launch to move to the named-profile layout.
+`agents single ... restart` (and `agents self restart` for healthy current-session refresh) SHALL handle `active` (healthy, `degraded_missing_primary`, or `stale_missing_session`) sessions, while `agents single ... start` SHALL handle `stopped` sessions. `restart` SHALL recover a dead gateway on an intact live body, rebuild degraded primary surfaces, or revive stale sessions with readable manifest authority.
 
 #### Scenario: Acceptance criteria
 
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When active local authority is `degraded_missing_primary`, active relaunch SHALL rebuild the contractual primary tmux surface inside the existing tmux session before continuing provider-start relaunch behavior. Any surviving auxiliary gateway window in that tmux session SHALL be killed before the primary surface is rebuilt, and the gateway SHALL be reprovisioned through the existing post-startup gateway launch path.
-
-When active local authority is `stale_missing_session` and preserved relaunch authority remains available, relaunch SHALL transition through the stopped-session revival path instead of failing with a generic stale-authority error.
-
-When active local authority is `stale_missing_session` and preserved manifest-owned relaunch authority is no longer readable, relaunch SHALL fail explicitly without attempting stopped-session revival. The failure SHALL identify that neither active relaunch nor stopped revival is available and SHALL point operators to fresh `agents launch`.
+- **GIVEN** a managed agent in `active` or `stopped` state
+- **THEN** `agents single ... start` activates `stopped` records (rejecting healthy `active` records), while `agents single ... restart` refreshes or recovers `active` (healthy, degraded, or stale) records and recovers dead gateways when the original body is verified live
 
 #### Scenario: Active relaunch rebuilds a degraded primary surface
-- **WHEN** a runtime controller is asked to perform active relaunch
-- **AND WHEN** the selected local tmux session still exists
-- **AND WHEN** the contractual primary surface is missing from that tmux session
-- **THEN** relaunch rebuilds the stable primary tmux surface in the existing session
-- **AND THEN** provider-start relaunch continues for the same logical managed agent
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> restart` on a `degraded_missing_primary` active session
+- **THEN** `restart` rebuilds the stable primary tmux surface in the existing session and continues provider startup for the same logical managed agent
 
 #### Scenario: Degraded relaunch rebuilds gateway alongside the primary surface
-- **WHEN** active relaunch recovers `degraded_missing_primary` for a local tmux-backed managed agent
-- **AND WHEN** an auxiliary gateway window still exists in the surviving tmux session
-- **THEN** the runtime kills the surviving gateway window before rebuilding the contractual primary surface
-- **AND THEN** the gateway is reprovisioned through the existing post-startup gateway launch path in the same tmux session
+
+- **WHEN** `restart` recovers `degraded_missing_primary` and an auxiliary gateway window still exists in the surviving tmux session
+- **THEN** the runtime kills the surviving gateway window before rebuilding the primary surface and reprovisions the gateway after startup
 
 #### Scenario: Stale active relaunch without preserved authority fails explicitly
-- **WHEN** a runtime controller is asked to perform relaunch for a local managed-agent record that still claims lifecycle state `active`
-- **AND WHEN** the recorded tmux session no longer exists
-- **AND WHEN** preserved manifest-owned relaunch authority is no longer readable
-- **THEN** relaunch fails explicitly without attempting stopped-session revival
-- **AND THEN** the failure identifies that neither active relaunch nor stopped revival is available
-- **AND THEN** the failure points operators to fresh `agents launch` as the supported next step
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> restart` on a `stale_missing_session` active record whose manifest authority is unreadable
+- **THEN** `restart` fails explicitly and points the operator to `remove --force --purge` and fresh `project agents launch`
 
 #### Scenario: Stale active relaunch uses stopped-session revival semantics
-- **WHEN** a runtime controller is asked to perform relaunch for a local managed-agent record that still claims lifecycle state `active`
-- **AND WHEN** the recorded tmux session no longer exists
-- **AND WHEN** preserved relaunch authority remains available
-- **THEN** the runtime uses stopped-session revival semantics to create a fresh live tmux container
-- **AND THEN** a successful relaunch republishes active lifecycle metadata for the same logical managed agent
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> restart` on a `stale_missing_session` active record with readable manifest authority
+- **THEN** the runtime revives a fresh live tmux container on the preserved home and republishes `active` lifecycle metadata for the same logical managed agent
 
 #### Scenario: Stopped-session revival publishes a fresh active authority
-- **WHEN** stopped-session revival succeeds
-- **THEN** the runtime manifest records the new live tmux session authority
-- **AND THEN** the registry record transitions to lifecycle state `active`
-- **AND THEN** live command routing can use the revived record
 
-### Requirement: Managed local reused-home launch restarts one stopped logical agent on its preserved home
-When a local managed launch explicitly requests reused-home mode, the runtime SHALL resolve one compatible stopped preserved managed home for the current managed identity from local lifecycle metadata before provider startup.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-A preserved home SHALL be considered compatible only when all of the following are true:
-
-- it belongs to the same managed identity selected for the current launch,
-- it was recorded under the same local runtime root,
-- it belongs to the same CLI tool type as the current launch,
-- its preserved home path still exists on disk,
-- its continuity metadata describes a stopped local managed-agent instance rather than a fresh live owner.
-
-When compatible reused-home restart succeeds, the runtime SHALL rebuild the current launch's Houmao-managed setup projection, auth projection, skill projection, system-skill installation, launch helper, and build manifest onto that preserved home instead of allocating a new home id.
-
-For profile-backed restart, the current stored launch-profile inputs together with any stronger direct CLI overrides SHALL be the authoritative source for that reprojection.
-
-For specialist-backed restart, updated specialist-derived launch inputs MAY differ from the prior run and SHALL still be eligible for reused-home restart as long as the same CLI tool type is preserved.
-
-The runtime SHALL preserve provider-owned or operator-owned files outside the paths that the reprojection explicitly rewrites.
-
-The runtime SHALL use the stopped lifecycle record plus preserved manifest/home metadata as restart authority for the same logical managed agent and SHALL NOT require separate registry cleanup before restart.
-
-When no compatible stopped preserved home exists, the runtime SHALL fail explicitly and SHALL NOT silently fall back to allocating a brand-new home.
-
-#### Scenario: Stopped predecessor home is rebuilt for updated profile-backed restart
-- **WHEN** stopped local managed agent `reviewer` preserves runtime home `/runtime/homes/codex-home-1`
-- **AND WHEN** the current stored launch profile for `reviewer` has been updated since the prior run
-- **AND WHEN** a new local managed launch resolves the same managed identity `reviewer`
-- **AND WHEN** that launch explicitly requests reused-home mode
-- **THEN** the runtime rebuilds current Houmao-managed launch material onto `/runtime/homes/codex-home-1`
-- **AND THEN** the runtime does not allocate a new home id for that restart
-- **AND THEN** the updated current launch-profile inputs govern the rewritten Houmao-managed projection targets
-- **AND THEN** the restart does not require prior registry cleanup
-
-#### Scenario: Updated specialist settings still allow reused-home restart when tool type stays the same
-- **WHEN** stopped local managed agent `reviewer` preserves runtime home `/runtime/homes/codex-home-1`
-- **AND WHEN** the current specialist-backed launch inputs for `reviewer` have changed since the prior run
-- **AND WHEN** the current launch still resolves CLI tool type `codex`
-- **AND WHEN** a new local managed launch resolves the same managed identity `reviewer` and explicitly requests reused-home mode
-- **THEN** the runtime treats `/runtime/homes/codex-home-1` as compatible preserved-home restart authority
-- **AND THEN** the updated current specialist-backed inputs are projected onto that preserved home before startup
-
-#### Scenario: Missing compatible preserved home fails without fresh-home fallback
-- **WHEN** a local managed launch explicitly requests reused-home mode
-- **AND WHEN** no compatible stopped preserved home can be resolved for the selected managed identity
-- **THEN** the runtime fails the launch clearly
-- **AND THEN** it does not silently allocate a brand-new runtime home
-
-### Requirement: Managed local reused-home restart preserves non-destructive continuity boundaries
-Reused-home restart SHALL require the prior runtime to already be down. If a fresh live owner still exists for the same managed identity, the reused-home restart path SHALL fail rather than standing that owner down implicitly.
-
-Reused-home restart SHALL remain non-destructive. It SHALL overwrite only the Houmao-managed projection targets selected by the current launch inputs and SHALL NOT introduce destructive `clean` semantics into this workflow.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When the stopped lifecycle metadata carries a prior tmux session name and the caller does not supply an explicit tmux session-name override, the runtime SHALL request restart using that same tmux session name.
-
-When the caller supplies an explicit tmux session-name override, that override SHALL win over the stopped record's prior tmux session name.
-
-If the prior tmux session name is currently occupied by another live tmux session and no stronger explicit override is supplied, the runtime SHALL fail clearly rather than silently choosing a different tmux session name.
-
-Provider-local history that remains in the preserved home MAY stay available after startup through the preserved home, but the continuity contract for this change is the stopped logical managed agent plus its preserved home and session identity rather than automatic cleanup or silent session renaming.
-
-#### Scenario: Live owner blocks reused-home restart
-- **WHEN** a fresh live predecessor already owns managed identity `reviewer`
-- **AND WHEN** a replacement local managed launch explicitly requests reused-home mode
-- **THEN** the runtime rejects the reused-home restart
-- **AND THEN** it does not implicitly stand down that live owner as part of the reused-home workflow
-
-#### Scenario: Reused-home restart restores the prior tmux session name by default
-- **WHEN** stopped local managed agent `reviewer` carries prior tmux session name `HOUMAO-reviewer-1700000000000`
-- **AND WHEN** a replacement local managed launch explicitly requests reused-home mode without a stronger session-name override
-- **AND WHEN** no live tmux session currently occupies `HOUMAO-reviewer-1700000000000`
-- **THEN** the runtime starts the restarted agent using tmux session name `HOUMAO-reviewer-1700000000000`
-
-#### Scenario: Occupied prior tmux session name fails clearly
-- **WHEN** stopped local managed agent `reviewer` carries prior tmux session name `HOUMAO-reviewer-1700000000000`
-- **AND WHEN** a different live tmux session currently occupies `HOUMAO-reviewer-1700000000000`
-- **AND WHEN** a replacement local managed launch explicitly requests reused-home mode without a stronger session-name override
-- **THEN** the runtime fails clearly
-- **AND THEN** it does not silently generate a different tmux session name for that reused-home restart
+- **WHEN** `agents single --agent-id <id> start` succeeds on a `stopped` record (created, stopped, or rebuilt)
+- **THEN** the runtime manifest records the live surface and `has_started = true`, the registry transitions to `active`, and live command routing uses the started record
 
 ### Requirement: Brain build applies effective managed system-skill policy
 When brain construction runs for a managed launch, the build pipeline SHALL resolve source recipe system-skill policy and launch-profile system-skill policy into one effective managed system-skill selection before projecting Houmao-owned system skills into the managed home.
@@ -3787,3 +3599,37 @@ The runtime SHALL route scoped `email` commands strictly by immutable `gateway_m
 
 - **WHEN** a `gateway_mode: bare` (`--no-gateway`) session runs `email list`, `email send`, or `email reply`
 - **THEN** execution runs directly through the shared mailbox adapter under the calling process's own OS permissions and returns an authoritative result without prompting a TUI or requiring a gateway
+
+### Requirement: Runtime supports non-starting session creation and in-place stopped-home rebuild
+
+For every stopped-revival-capable backend, the runtime SHALL support `create` (persisting `has_started = false`, `native_surface = null`, planned tmux metadata, resolved mailboxes, and managed gateway `desired-config.json` without live processes) and `rebuild` (re-projecting Houmao-managed home files onto a `stopped` home while keeping `agent_id`, provider files, and session continuity). Pre-commit failures SHALL skip registry publication and roll back fresh Hermes profiles.
+
+#### Scenario: Create persists managed gateway configuration without starting listeners
+
+- **WHEN** an operator creates a managed agent with `--gateway-port 18080`, `--gateway-background`, and `--plugins-config plugins.yaml`
+- **THEN** the session directory stores the validated session manifest (`has_started = false`, `native_surface = null`), gateway capability manifest, and `desired-config.json` with port, background mode, and plugin selection
+- **AND THEN** no tmux server, provider process, gateway listener, or `relaunch-continuity.json` is created
+
+#### Scenario: Web-mode create persists prepared manifest without a live browser surface
+
+- **WHEN** an operator runs `project agents create --profile web-worker --mode web`
+- **THEN** the session manifest persists with `mode = "web"`, `has_started = false`, `native_surface = null`, and a prepared backend state
+- **AND THEN** no web server process is started
+
+#### Scenario: Rebuild updates home projections while preserving session root and gateway continuity
+
+- **GIVEN** a `stopped` managed agent whose session root holds durable gateway access config and `queue.sqlite`
+- **WHEN** an operator runs `project agents rebuild --agent-id <id> --profile reviewer`
+- **THEN** Houmao rebuilds Houmao-managed home files in place onto the preserved home, refreshes the session manifest's launch plan and effective prompt, preserves existing `desired-config.json` unless overridden, and leaves `lifecycle.state = "stopped"` with `stop_reason = "rebuilt"`
+
+### Requirement: Starting a never-started stopped session uses first-launch chat-session semantics
+
+When `agents single ... start` starts a `stopped` session with `has_started = false`, the runtime SHALL skip live-body gateway recovery, SHALL default chat-session selection to `new` (ignoring any launch-profile stored restart chat-session policy) unless `--chat-session-mode` is explicitly supplied, and SHALL persist `has_started = true` once live so later `stop` and `start`/`restart` cycles follow normal continuation policy.
+
+#### Scenario: First start of a created agent ignores stored profile restart chat policy
+
+- **GIVEN** a launch profile storing chat-session policy `tool_last_or_new` and an agent created with `project agents create`
+- **WHEN** the operator runs `houmao-mgr agents single --agent-id <id> start` without `--chat-session-mode`
+- **THEN** the first live start opens a fresh chat (`new`), attaches the persisted gateway configuration, and sets `has_started = true`
+- **AND WHEN** the agent is later stopped and started again without `--chat-session-mode`
+- **THEN** the second `start` applies the profile's stored `tool_last_or_new` policy

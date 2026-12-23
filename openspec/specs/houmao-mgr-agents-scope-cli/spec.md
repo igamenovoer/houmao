@@ -873,22 +873,12 @@ An ordinary managed-agent mailbox send SHALL use the authorized sender binding a
 - **AND THEN** it does not retry through another channel, switch credentials, or submit a different message
 ### Requirement: Agents self scope operates on the verified current managed runtime
 
-`houmao-mgr agents self` SHALL target the verified managed runtime. Its maintained families include identity, state, capabilities, control, relaunch, gateway, email, mailbox, memory, files, turn inspection and operation reconciliation. Installed compatible plugins can contribute chat and deferred Mail. Control and email commands SHALL require no explicit self selector.
+`houmao-mgr agents self` SHALL target the verified managed runtime without explicit selectors. Its maintained families SHALL include `identity`, `state`, `capabilities`, `control`, `restart`, `gateway`, `email`, `mailbox`, `memory`, `files`, `turn`, and `operations` (plus installed plugin commands). `agents self restart` SHALL refresh only the caller's active surface; `agents self` SHALL omit `relaunch`, `start`, `stop`, `remove`, and `cleanup`.
 
 #### Scenario: Acceptance criteria
 
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-Commands that act on a terminal SHALL verify the owning tmux session. Supported headless self commands SHALL accept their verified runtime-owned manifest locator without tmux. Hermes service and TUI self commands that use native runtime authority SHALL accept verified detached daemon callers.
-
-`agents self` commands SHALL NOT accept `--agent-id`, `--agent-name`, or `--current-session` because the target is the current managed-agent identity by definition.
-
-`agents self control prompt` and `agents self control interrupt` SHALL use the supported control path for the current managed session without accepting explicit agent selectors.
-
-`agents self relaunch` SHALL refresh the active tmux-backed surface for the caller's current managed session. It SHALL require resolvable current-session manifest authority. It SHALL NOT perform selected-agent registry lookup, stopped relaunchable-record revival, degraded/stale active-record recovery, or cross-session targeting.
-
-`agents self` SHALL NOT expose selected-agent lifecycle controls that terminate or clean up the caller's own tmux-backed runtime. In particular, `agents self stop` and `agents self cleanup` SHALL NOT be maintained public paths.
+- **GIVEN** a caller running `houmao-mgr agents self ...` inside a verified managed runtime
+- **THEN** self commands omit `--agent-id`, `--agent-name`, and `--current-session`, `agents self restart` refreshes only the active current session, and `agents self` omits `relaunch`, `start`, `stop`, `remove`, and `cleanup`
 
 #### Scenario: Self identity requires an existing managed runtime
 
@@ -904,10 +894,10 @@ Commands that act on a terminal SHALL verify the owning tmux session. Supported 
 
 #### Scenario: Self relaunch refreshes active current session
 
-- **WHEN** an agent runs `houmao-mgr agents self relaunch` inside its own registered managed tmux session
-- **THEN** the command resolves current-session manifest authority
-- **AND THEN** it refreshes the active tmux-backed primary surface for that current managed session
-- **AND THEN** it does not perform selected-agent stopped-record revival or degraded/stale registry recovery
+- **WHEN** an agent runs `houmao-mgr agents self restart` inside its own registered managed tmux session
+- **THEN** the command resolves current-session manifest authority and refreshes the active tmux-backed primary surface without selected-agent stopped startup or degraded/stale registry recovery
+- **AND WHEN** an agent runs retired `houmao-mgr agents self relaunch`
+- **THEN** the CLI rejects it and directs the caller to `houmao-mgr agents self restart`
 
 #### Scenario: Self command fails outside managed session
 
@@ -918,9 +908,8 @@ Commands that act on a terminal SHALL verify the owning tmux session. Supported 
 #### Scenario: Self scope omits destructive lifecycle controls
 
 - **WHEN** an operator runs `houmao-mgr agents self --help`
-- **THEN** the help output lists current-session `control` (`prompt`, `interrupt`) and `relaunch`
-- **AND THEN** it omits manual adoption and destructive lifecycle commands `stop` and `cleanup`
-- **AND THEN** the documentation directs selected-agent stopped/degraded relaunch recovery, stop, and cleanup to `houmao-mgr agents single --agent-id <id> ...` or `houmao-mgr agents single --agent-name <name> ...`
+- **THEN** the help output lists current-session `control` (`prompt`, `interrupt`) and `restart`, and omits `relaunch`, `start`, `stop`, `remove`, and `cleanup`
+- **AND THEN** the help directs selected-agent `start`, `stop`, `restart`, and `remove` to `houmao-mgr agents single --agent-id <id> ...`
 
 #### Scenario: A Detached Hermes Tool Uses the Self Scope
 
@@ -946,3 +935,22 @@ The manager SHALL expose actor-addressed group communication under verified self
 
 - **WHEN** an agent attempts to use the former standalone gateway CLI, a duplicate prompt leaf, or generic signed HTTP as the normal command for one of these effects
 - **THEN** the old managed spelling returns non-executing guidance to its canonical operation, and integration-only access requires its own explicit entrypoint
+
+### Requirement: Agents single scope exposes start, stop, restart, and remove as the process lifecycle
+
+`houmao-mgr agents single` SHALL expose `start`, `stop`, `restart`, and `remove` as the maintained single-agent lifecycle verbs and retire `relaunch`. `start` SHALL transition `stopped -> active`; `stop` SHALL transition `active`/broken `-> stopped`; `restart` SHALL restart or recover `active`/broken agents in place; and `remove` SHALL delete `stopped` (or `--force` stopped) sessions and retire or `--purge` the registry record.
+
+#### Scenario: Start activates a stopped agent and rejects a healthy active agent
+
+- **GIVEN** a `stopped` managed agent `<id>` (created, stopped, or rebuilt)
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> start`
+- **THEN** Houmao starts the agent on its existing home and persisted gateway configuration and transitions it to `active`
+- **AND WHEN** an operator runs `start` on a healthy `active` agent
+- **THEN** the command fails clearly and directs the operator to `agents single --agent-id <id> restart`
+
+#### Scenario: Restart handles live refresh, broken recovery, and chat-session switching
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> restart` on a healthy, degraded, or stale `active` agent
+- **THEN** Houmao recovers a dead gateway when the live body is verified intact, or restarts the provider and gateway surface in place without rebuilding the home
+- **AND WHEN** an operator runs `agents single --agent-id <id> relaunch`
+- **THEN** the CLI rejects the retired verb and directs the operator to `start` or `restart`

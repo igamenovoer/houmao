@@ -771,47 +771,46 @@ The manager reference SHALL explain which memory components each launch-profile 
 - **AND THEN** it does not state that pages are cleared for memo-only seeds
 
 ### Requirement: CLI reference documents relaunch chat-session selection
-The CLI reference SHALL document how to choose a provider chat session at relaunch.
+
+The CLI reference SHALL document `--chat-session-mode` (`new`, `tool_last_or_new`, `exact`) and `--chat-session-id` on `houmao-mgr agents single ... start`, `agents single ... restart`, and `agents self restart`, explaining fresh-chat default on first start, provider-native ID requirements for `exact`, and headless next-turn timing.
 
 #### Scenario: Reader Chooses a Chat Session at Relaunch
+
 - **WHEN** a reader checks selected-agent chat-session flags
-- **THEN** the reference documents both `agents single --agent-id <id> relaunch` and `agents single --agent-name <name> relaunch`, with selector modes `new`, `tool_last_or_new`, and `exact`
-- **AND THEN** it explains the provider-native ID requirement for `exact` and the default fresh chat when no selector is supplied
-- **AND THEN** it gives current-session active refresh examples through `agents self relaunch` and selected-agent examples using either explicit selector
-- **AND THEN** it explains that native headless relaunch applies the selector to the next managed prompt, with continuation available as relaunch behavior only
+- **THEN** the reference documents `agents single --agent-id <id> start|restart` and `agents single --agent-name <name> start|restart` with modes `new`, `tool_last_or_new`, and `exact`, plus active refresh via `agents self restart`
 
 #### Scenario: Reader finds latest-chat relaunch example
-- **WHEN** a reader looks up `houmao-mgr agents single ... relaunch`
-- **THEN** the CLI reference includes an example that relaunches a managed agent with relaunch chat-session mode `tool_last_or_new`
-- **AND THEN** the example uses the supported Houmao relaunch command rather than a raw provider CLI command
+
+- **WHEN** a reader looks up chat continuation in `docs/reference/cli/houmao-mgr.md`
+- **THEN** the reference includes an example using `agents single ... start|restart --chat-session-mode tool_last_or_new` rather than retired `relaunch` or a raw provider CLI command
 
 #### Scenario: Reader sees exact id validation
-- **WHEN** a reader looks up relaunch chat-session mode `exact`
-- **THEN** the CLI reference states that a provider-native chat-session id is required
-- **AND THEN** it does not imply that Houmao can always infer that id for TUI sessions
+
+- **WHEN** a reader looks up chat-session mode `exact`
+- **THEN** the reference states that a provider-native chat-session id is required and does not imply Houmao always infers it for TUI sessions
 
 #### Scenario: Reader understands headless relaunch timing
-- **WHEN** a reader looks up relaunch chat-session selection for a native headless managed agent
-- **THEN** the CLI reference states that the relaunch command records the selector for the next managed prompt
-- **AND THEN** it does not imply that relaunch itself sends a prompt
+
+- **WHEN** a reader looks up chat-session selection for a native headless managed agent
+- **THEN** the reference states that `start`/`restart` records the selector for the next managed prompt and does not send a prompt itself
 
 ### Requirement: CLI reference documents degraded and stale recovery paths
 
-The CLI reference SHALL document degraded and stale recovery behavior in the `agents single ... stop` and `agents single ... relaunch` command descriptions. The descriptions SHALL state that these commands probe the target tmux session before acting and route through recovery helpers when the session is degraded or stale. The descriptions SHALL link to the dedicated degraded-stale recovery reference page.
+The CLI reference SHALL document degraded and stale active recovery under `agents single ... stop`, `agents single ... restart`, and `agents single ... remove --force --purge`, stating that these commands probe the recorded tmux socket before acting and linking to `docs/reference/run-phase/degraded-stale-recovery.md`.
 
 #### Scenario: Reader discovers recovery from CLI reference
 
-- **WHEN** a reader reads the `agents single ... stop` or `agents single ... relaunch` CLI description
-- **THEN** they see mention of the degraded/stale recovery path and a link to the dedicated recovery page
+- **WHEN** a reader reads the `agents single ... stop`, `restart`, or `remove` CLI description
+- **THEN** they see mention of the degraded/stale recovery path and a link to `docs/reference/run-phase/degraded-stale-recovery.md`
 
 ### Requirement: CLI reference documents cleanup purge-registry flag
 
-The CLI reference SHALL document the `agents single ... cleanup session --purge-registry` flag in the cleanup command family. The description SHALL explain that this flag deletes the lifecycle record entirely (rather than retiring it) and is intended for confirmed broken active local authority after tmux inspection.
+The CLI reference SHALL document `agents single ... remove --purge` and `remove --force --purge`, explaining that `remove` retires stopped records by default, `--purge` deletes the registry entry completely, `--force` tears down live or confirmed broken active sessions first, and `cleanup logs|mailbox` remain separate maintenance commands.
 
 #### Scenario: Reader understands purge-registry from CLI reference
 
-- **WHEN** a reader reads the `agents single ... cleanup session` CLI description
-- **THEN** they see `--purge-registry` documented with its destructive semantics and the condition that it requires confirmed broken authority
+- **WHEN** a reader reads the `agents single ... remove` CLI description
+- **THEN** they see default retirement, `--purge` registry deletion, `--force --purge` for live or confirmed broken active authority, and preservation of managed memory
 
 ### Requirement: CLI reference documents external managed-agent imports
 
@@ -1153,3 +1152,13 @@ The CLI and gateway reference SHALL publish the canonical managed operation map 
 - **WHEN** a reader looks up `--direct-profile`, `chat pull` or direct batch acknowledgment
 - **THEN** the guide explains fresh service enrollment, `--profile NAME`, explicit inbox reads and individual acknowledgments
 - **AND** it warns against reusing receiver grants or a CCCC Web URL, and describes failure without automatic switching between profiles and managed commands
+
+### Requirement: CLI reference documents minimal home and process lifecycle verbs
+
+`docs/reference/cli/houmao-mgr.md`, `docs/getting-started/launch-profiles.md`, and `docs/reference/run-phase/session-lifecycle.md` SHALL document the home-lifecycle verbs (`project agents create`, `launch`, `rebuild`), the process-lifecycle verbs (`agents single ... start`, `stop`, `restart`, `remove`; `agents self restart`), and the three persisted states (`active`, `stopped`, `retired`), omitting retired `relaunch`, `launch --reuse-home`, `launch --force`, `cleanup session`, and `relaunching`.
+
+#### Scenario: Reader finds distinct home and process verbs in CLI reference
+
+- **WHEN** a reader opens `docs/reference/cli/houmao-mgr.md`
+- **THEN** `project agents` documents `create`, `launch`, and `rebuild` without `--reuse-home` or `--force`
+- **AND THEN** `agents single` documents `start`, `stop`, `restart`, and `remove`, `agents self` documents `restart`, and `relaunch` and `cleanup session` are omitted as active surfaces

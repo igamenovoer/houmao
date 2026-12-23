@@ -292,34 +292,6 @@ When an explicit runtime-root override or global runtime-root env override wins,
 - **THEN** the structured cleanup result identifies `/tmp/houmao-runtime` as the selected cleanup root for that invocation
 - **AND THEN** the operator-facing wording does not describe that explicit override as the active project runtime root
 
-### Requirement: `houmao-mgr agents cleanup session` removes stopped session envelopes without job-dir cleanup
-For one resolved local managed session, `houmao-mgr agents cleanup session` SHALL classify the runtime-owned session root as removable only when the resolved session no longer appears live on the local host.
-
-The command SHALL NOT accept `--include-job-dir`.
-
-The command SHALL NOT remove the managed-agent memory root, memo file, or pages directory as an incidental effect of session-envelope cleanup.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-When the session root is resolved but the manifest is missing or malformed, the command SHALL still classify the session root itself for removal when no available local evidence shows that session as still live.
-
-The command SHALL block removal when the resolved session still appears live rather than deleting the active session envelope.
-
-#### Scenario: Stopped session cleanup removes the session root only
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --manifest-path /abs/path/runtime/sessions/local_interactive/session-1/manifest.json`
-- **AND WHEN** the resolved session no longer appears live on the local host
-- **THEN** the cleanup result removes the session root
-- **AND THEN** it does not remove the managed agent memory root
-- **AND THEN** it does not remove the managed agent pages directory
-
-#### Scenario: Include-job-dir flag is not supported
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --include-job-dir`
-- **THEN** the command fails as an unsupported option
-- **AND THEN** the command does not delete managed memory files
-
 ### Requirement: Managed-session cleanup resolves stopped lifecycle registry records
 `houmao-mgr agents cleanup session|logs|mailbox` SHALL resolve stopped lifecycle-aware registry records by `--agent-id` and `--agent-name` when those records preserve runtime manifest or session-root authority.
 
@@ -352,71 +324,6 @@ When multiple stopped lifecycle records match a friendly name, cleanup SHALL fai
 - **AND WHEN** two stopped lifecycle registry records store `agent_name = "reviewer"`
 - **THEN** cleanup fails explicitly
 - **AND THEN** the error lists candidate `agent_id`, lifecycle state, manifest path, and session root values
-
-### Requirement: Managed-session cleanup retires or purges stopped registry records
-When `houmao-mgr agents cleanup session` removes or validates removal of a stopped managed-agent session root, the command SHALL update the corresponding lifecycle-aware registry record so that future relaunch does not target deleted runtime artifacts.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-By default, cleanup SHOULD mark the registry record as `retired` when the registry record remains useful for audit and diagnostics. The cleanup surface SHALL provide an explicit purge mode to delete the registry record entirely when the operator wants to remove the lifecycle index entry.
-
-Retired registry records SHALL NOT be considered relaunchable and SHALL NOT be included in active list output. Lifecycle-inclusive listing MAY show retired records only when explicitly requested.
-
-#### Scenario: Session cleanup retires stopped record by default
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --agent-name reviewer`
-- **AND WHEN** cleanup removes the stopped session root for a lifecycle registry record
-- **THEN** the registry record transitions to lifecycle state `retired`
-- **AND THEN** future `houmao-mgr agents relaunch --agent-name reviewer` fails with an explicit retired-record message
-
-#### Scenario: Session cleanup purge deletes registry record
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --agent-name reviewer --purge-registry`
-- **AND WHEN** cleanup removes the stopped session root for a lifecycle registry record
-- **THEN** the registry record is deleted from the managed-agent registry
-- **AND THEN** future selector lookup does not find that managed-agent record
-
-#### Scenario: Dry-run cleanup reports registry lifecycle action
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --agent-id agent-123 --dry-run`
-- **AND WHEN** the selected stopped registry record would be retired or purged during execute mode
-- **THEN** the dry-run cleanup payload includes the planned registry lifecycle action
-- **AND THEN** the registry record is not mutated during dry-run
-
-### Requirement: Managed-session cleanup can purge broken active local authority
-`houmao-mgr agents cleanup session` SHALL continue treating stopped-session cleanup as the default contract.
-
-However, when the operator explicitly passes `--purge-registry`, the command SHALL allow cleanup of a resolved local managed-agent record that still claims lifecycle state `active` when local tmux-authority inspection proves that the selected session no longer has a usable contractual primary surface.
-
-#### Scenario: Acceptance criteria
-
-- **GIVEN** a case covered by this requirement
-- **THEN** the applicable criteria below hold
-
-For this explicit purge path:
-
-- a usable local primary surface requires the contractual primary window `0` and pane `0`
-- a leftover tmux session remnant without that primary surface SHALL NOT be treated as healthy live session authority
-- if such a tmux session remnant still exists, cleanup SHALL terminate it before removing the session root
-- cleanup SHALL then remove the session root and purge or retire the registry record according to the selected cleanup mode
-
-Without `--purge-registry`, cleanup SHALL remain conservative and MAY still block when lifecycle state remains `active`.
-
-#### Scenario: Purge cleanup removes a gateway-only tmux remnant for an active degraded record
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --agent-id agent-123 --purge-registry`
-- **AND WHEN** the selected registry record still claims lifecycle state `active`
-- **AND WHEN** local tmux inspection shows that the tmux session still exists but the contractual primary surface is missing
-- **THEN** cleanup treats that target as broken local authority rather than as healthy live session authority
-- **AND THEN** cleanup terminates the leftover tmux session remnant before removing the session root
-- **AND THEN** the registry record is purged or retired according to the requested cleanup mode
-
-#### Scenario: Purge cleanup removes session artifacts for a stale active record with no tmux session
-- **WHEN** an operator runs `houmao-mgr agents cleanup session --agent-name reviewer --purge-registry`
-- **AND WHEN** the selected registry record still claims lifecycle state `active`
-- **AND WHEN** local tmux inspection shows that the recorded tmux session no longer exists
-- **THEN** cleanup treats that target as broken local authority eligible for explicit purge cleanup
-- **AND THEN** cleanup removes the session root without requiring a prior successful `agents stop`
-- **AND THEN** the registry record is purged or retired according to the requested cleanup mode
 
 ### Requirement: Cleanup preserves active lifecycle records unless explicitly forced through supported live safeguards
 Cleanup commands SHALL NOT remove or retire active lifecycle registry records merely because they match an agent name or id.
@@ -530,3 +437,29 @@ Explicit removal of an eligible managed Hermes home SHALL separately verify the 
 - **WHEN** native profile deletion or unlink has partially completed, or Hermes reports pending identity settlement
 - **THEN** cleanup retains the exact owner binding, distinguishes completed steps from remaining work, and can safely retry against the same profile identity
 - **AND THEN** it cannot delete a replacement profile or unrelated file found under a reused name
+
+### Requirement: Agents single remove deletes stopped or forced agent sessions and updates the registry
+
+`houmao-mgr agents single --agent-id <id> remove` SHALL delete the session envelope (and Hermes named-profile ownership) while preserving managed memory. It SHALL require a non-live target by default and transition its registry record to `retired`, accept `--force` to stop healthy or broken `active` agents first, accept `--purge` to delete the record, and support `--dry-run`. `agents single ... cleanup` SHALL retain `logs` and `mailbox` and retire `cleanup session`.
+
+#### Scenario: Remove retires a stopped agent by default and preserves memory
+
+- **GIVEN** a `stopped` managed agent `<id>`
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> remove`
+- **THEN** Houmao deletes the session root and updates the registry record to `lifecycle.state = "retired"` and `relaunchable = false`
+- **AND THEN** the managed agent's memory root, memo file, and pages directory remain intact
+
+#### Scenario: Remove with force and purge tears down a live or broken agent and deletes its record
+
+- **GIVEN** an `active` (healthy, degraded, or stale) managed agent `<id>`
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> remove` without `--force`
+- **THEN** the command fails without removing live artifacts
+- **AND WHEN** the operator runs `houmao-mgr agents single --agent-id <id> remove --force --purge`
+- **THEN** Houmao stops any verified live or remnant session, removes the session artifacts, and deletes the registry record
+
+#### Scenario: Cleanup logs and mailbox remain available while cleanup session is retired
+
+- **WHEN** an operator runs `houmao-mgr agents single --agent-id <id> cleanup logs` or `cleanup mailbox`
+- **THEN** those session-scoped maintenance commands continue to operate as before
+- **AND WHEN** an operator runs `agents single --agent-id <id> cleanup session`
+- **THEN** the CLI directs the operator to `agents single --agent-id <id> remove`
