@@ -4,6 +4,30 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.3.0] - 2026-12-23
+
+### Added
+
+- **Non-starting agent home preparation and in-place stopped-home rebuild.** `houmao-mgr project agents create` materializes a managed home, memory seed, optional Agent Definition workspace, session manifest (`has_started = false`, `native_surface = null`), and non-live gateway `desired-config.json` in `stopped` (`stop_reason = "created"`) state without starting tmux, provider, or gateway processes. `houmao-mgr project agents rebuild --agent-id <id>` re-projects Houmao-managed prompt, skill, auth, and config files onto a compatible `stopped` home in place (`stop_reason = "rebuilt"`) while preserving `agent_id`, provider-local history, managed memory (`houmao-memo.md` and `pages/`), and session/gateway continuity. Both commands support `--executor` delegation and `ExecutorAgentLocatorV1` publication. [Session Lifecycle](https://igamenovoer.github.io/houmao/reference/run-phase/session-lifecycle/) · [Manager CLI](https://igamenovoer.github.io/houmao/reference/cli/houmao-mgr/)
+- **Shared `houmao-cccc-gateway` service on stock CCCC native Unix IPC v1 with live HTTP administration (optional `houmao-cccc` package).** Replaced the legacy five-patch CCCC receiver series and direct/progress tooling with the standalone authenticated `houmao-cccc-gateway` service mediating stock upstream CCCC daemons for both managed agent plugins and standalone `houmao-cccc --profile NAME` clients, including cross-user and remote HTTPS deployments. Added private SQLite durable access and coordination storage, startup configuration snapshots (`service.json`), optional startup administrator seeding (`--admin-key` or YAML `admin_keys`), and live revisioned administration under `/v1/cccc/admin` for admin keys, passive Actor bindings, and client enrollments, grant updates, key rotation, and revocation. [CCCC Gateway Integration](https://igamenovoer.github.io/houmao/reference/gateway/cccc/) · [CCCC Package Guide](https://github.com/igamenovoer/houmao/blob/v3.3.0/packages/houmao-cccc/README.md)
+
+### Changed
+
+- **Breaking: simplified managed-agent lifecycle verbs and 3-state registry.** Split home-lifecycle verbs under `houmao-mgr project agents` (`create`, fresh-birth-only `launch`, and `rebuild`) from process-lifecycle verbs under `houmao-mgr agents single` (`start`, `stop`, `restart`, `remove [--dry-run] [--force] [--purge]`) and `houmao-mgr agents self restart`. Initial `agents single ... start` of a never-started `create`d agent defaults to a fresh chat (`new`) rather than firing a launch profile's stored restart chat-session policy unless `--chat-session-mode` is passed explicitly. Reduced persisted `LifecycleState` to `active`, `stopped`, and `retired`, removing unused `relaunching`. Retired `agents single/self relaunch`, `project agents launch --reuse-home`, `project agents launch --force [keep-stale|clean]`, and `agents single ... cleanup session` (retaining `cleanup logs|mailbox`) with explicit migration errors, and updated packaged public system skills, built-in manuals, and reference docs. [Session Lifecycle](https://igamenovoer.github.io/houmao/reference/run-phase/session-lifecycle/) · [Launch Profiles](https://igamenovoer.github.io/houmao/getting-started/launch-profiles/) · [Degraded and Stale Recovery](https://igamenovoer.github.io/houmao/reference/run-phase/degraded-stale-recovery/)
+
+### Fixed
+
+- **Kimi Code `2.10.1` workspace-key, workspace-trust, and TUI modal compatibility.** Updated Kimi workspace-trust pre-seeding, ACP session journal lookup, and hook-observation wire journal lookup to resolve `cwd`, the enclosing Git repository or worktree root, and the main repository root for linked Git worktrees while preserving strict `O_NOFOLLOW` and exact `state.json["cwd"] == workspace` checks. Updated the Kimi TUI signal detector to recognize `"Trust this project?"` alongside `"Trust this folder?"` and broadened rendered-chrome markers for third-party models. [Kimi ACP Service](https://igamenovoer.github.io/houmao/reference/run-phase/kimi-acp-service/) · [TUI Detectors](https://igamenovoer.github.io/houmao/reference/tui-tracking/detectors/)
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.3.0'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.3.0
+```
+
+[Compare v3.2.4 and v3.3.0](https://github.com/igamenovoer/houmao/compare/v3.2.4...v3.3.0)
+
 ## [3.2.4] - 2026-12-06
 
 ### Changed
