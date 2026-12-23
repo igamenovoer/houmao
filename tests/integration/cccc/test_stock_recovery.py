@@ -11,6 +11,7 @@ import sys
 import pytest
 
 from houmao_cccc.client import ProviderError
+from houmao_cccc.service_auth import public_key
 from houmao_cccc.service_store import ServiceStore, registration
 from tests.integration.cccc.service_fixture import service as service
 
@@ -23,8 +24,8 @@ def test_interrupted_mail_decisions(service, fault, monkeypatch):
         await service.start()
         c = service.m_coordinator
         reader = service.m_clients["receiver"]
-        other = replace(reader, enrollment_id="profile", client_type="standalone")
-        admin = replace(reader, enrollment_id="admin", client_type="operator")
+        other = await service.enroll("profile", "standalone", reader.binding)
+        admin = await service.enroll("admin", "operator", reader.binding)
         read = dict(operation_id="interrupted", expected_cursor="", limit=1)
         lookup = dict(operation_id="interrupted")
         native = c.m_native.call
@@ -120,10 +121,8 @@ def test_send_reconciliation_and_private_inbox(service, monkeypatch):
     async def exercise():
         await service.start()
         c = service.m_coordinator
-        profile = replace(
-            service.m_clients["receiver"],
-            client_type="standalone",
-            enrollment_id="receiver-profile",
+        profile = await service.enroll(
+            "receiver-profile", "standalone", service.m_clients["receiver"].binding
         )
         author = replace(service.m_clients["sender"], caller_id="private-caller-trace")
         native = c.m_native.call
@@ -176,7 +175,8 @@ def test_send_reconciliation_and_private_inbox(service, monkeypatch):
             assert (await c.request(profile, "chat.inbox.status", {}))["unread_count"] == 3
             data = (c.m_config.state_dir / "coordination.sqlite3").read_bytes()
             assert b"secret content" not in data and b"private-caller-trace" not in data
-            assert c.m_config.private_key.encode() not in data
+            signer = c.store.one("SELECT signer FROM identity")["signer"]
+            assert public_key(signer) == c.store.service_public_key
         finally:
             await c.close()
 
@@ -190,7 +190,7 @@ def test_durable_lease_fences_and_explicit_retry(service):
         await service.start()
         c = service.m_coordinator
         client = service.m_clients["receiver"]
-        profile = replace(client, client_type="standalone", enrollment_id="profile")
+        profile = await service.enroll("profile", "standalone", client.binding)
 
         async def receiver(op, args):
             """Use the one managed worker."""
@@ -331,10 +331,16 @@ def test_replay_boundary_role_and_gap(service, monkeypatch):
             await c.close()
             await post("historical")
             # An explicitly new service has no previous notification boundary.
-            c.m_config = c.m_config.model_copy(
-                update={"service_id": "fresh", "state_dir": service.m_root / "fresh"}
-            )
+            c.m_config = c.m_config.model_copy(update={"state_dir": service.m_root / "fresh"})
             await c.start()
+            from tests.integration.cccc.admin_fixture import provision
+
+            for client in service.m_clients.values():
+                binding = client.binding
+                await provision(service.m_app, [binding.model_dump()], [])
+                service.m_clients[client.binding.actor_id] = await service.enroll(
+                    client.enrollment_id, client.client_type, binding, client.principal_id
+                )
             assert (await service.call("receiver", "chat.inbox.status"))["unread_count"] == 0
             assert len((await service.call("receiver", "chat.history"))["messages"]) == 1
             await c.close()

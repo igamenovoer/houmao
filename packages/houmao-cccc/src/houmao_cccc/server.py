@@ -5,92 +5,66 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import secrets
-import time
+import sqlite3
+import sys
 from dataclasses import replace
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from houmao_cccc.client import ProviderError, _OPERATIONS
+from houmao_cccc.coordinator import Coordinator
 from houmao_cccc.service_auth import (
     API_PATH,
-    SERVER_PURPOSE,
-    new_challenge,
+    ADMIN_PURPOSE,
+    FIRST_PURPOSE,
+    PROOF_PURPOSE,
+    Challenges,
+    fingerprint,
     request_target,
-    sign,
-    verify,
 )
+from houmao_cccc.service_admin import Admission, administer, conflict
+from houmao_cccc.service_protocol import allowed, invalid
 from houmao_cccc.service_config import AuthenticatedClient, ServiceConfig, canonical
 
 
 def create_app(
-    config_path: Path, coordinator_factory: Callable[[ServiceConfig], Any] | None = None
+    config: ServiceConfig, coordinator_factory: Callable[[ServiceConfig], Coordinator] = Coordinator
 ) -> FastAPI:
-    """Create a service with private enrollment reload and bounded proofs."""
-
-    config = ServiceConfig.from_file(config_path)
-    if coordinator_factory is None:
-        from houmao_cccc.coordinator import Coordinator
-
-        coordinator_factory = Coordinator
+    """Use a single durable coordinator and per-listener challenges."""
     coordinator = coordinator_factory(config)
     route_base = config.base_path + API_PATH
-    incarnation = secrets.token_urlsafe(24)
-    challenges: dict[str, dict[str, Any]] = {}
-    original = {e.enrollment_id: e for e in config.enrollments}
-
-    async def reload() -> ServiceConfig:
-        """Reload revocations while retaining the selected service identity."""
-
-        try:
-            current = ServiceConfig.from_file(config_path)
-        except (OSError, ValueError):
-            raise ProviderError("service_unavailable", 503) from None
-        if (
-            current.service_id,
-            current.private_key,
-            current.cccc_home,
-            current.state_dir,
-            current.bindings,
-            current.base_path,
-        ) != (
-            config.service_id,
-            config.private_key,
-            config.cccc_home,
-            config.state_dir,
-            config.bindings,
-            config.base_path,
-        ):
-            raise ProviderError("stale_binding", 409)
-        active = {e.enrollment_id: e for e in current.enrollments if not e.revoked}
-        for enrollment_id, previous in list(original.items()):
-            if active.get(enrollment_id) != previous:
-                if hasattr(coordinator, "revoke"):
-                    await coordinator.revoke(enrollment_id)
-                for nonce, value in list(challenges.items()):
-                    if value["enrollment_id"] == enrollment_id:
-                        challenges.pop(nonce, None)
-                original.pop(enrollment_id, None)
-        original.update(active)
-        return current
+    challenges = Challenges()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """Supervise the sole upstream coordinator."""
 
-        await coordinator.start()
+        nonlocal challenges
+        challenges = Challenges()
+        try:
+            await coordinator.start()
+        except (OSError, ValueError, sqlite3.Error, ProviderError):
+            raise RuntimeError(
+                "Cannot restore private CCCC state. Check installation lock, permissions and backups. Use fresh state for legacy cutover. For a retained empty roster, start without a seed and register on a trusted network."
+            ) from None
+        if not coordinator.store.one("SELECT 1 FROM admins"):
+            print(
+                "WARNING: Open administration allows anyone to enroll clients or claim administration.",
+                file=sys.stderr,
+            )
         try:
             yield
         finally:
             await coordinator.close()
 
-    app = FastAPI(lifespan=lifespan)
+    app = FastAPI(
+        lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
+    )
     app.state.coordinator = coordinator
 
     @app.exception_handler(ProviderError)
@@ -119,102 +93,127 @@ def create_app(
                 raise ProviderError("payload_too_large", 413)
         return bytes(result)
 
+    @app.exception_handler(sqlite3.Error)
+    async def storage_error(request: Request, error: sqlite3.Error) -> JSONResponse:
+        """Never expose SQLite diagnostics to callers."""
+        return await provider_error(request, ProviderError("recovery_required", 503))
+
+    def target(request: Request, raw: bytes) -> dict[str, str]:
+        """Sign exact wire bytes, including encoded paths and query order."""
+        return request_target(
+            request.method,
+            request.scope["raw_path"].decode("latin1"),
+            request.scope["query_string"].decode("latin1"),
+            raw,
+        )
+
     @app.get(route_base + "/identity")
     async def identity() -> dict[str, Any]:
-        """Expose non-secret service protocol metadata."""
-
-        return {"service_id": config.service_id, "protocol_version": 1, "incarnation": incarnation}
-
-    @app.post(route_base + "/challenge")
-    async def challenge(request: Request) -> dict[str, Any]:
-        """Issue a signed challenge without granting operational authority."""
-
-        current = await reload()
-        try:
-            value = json.loads(await body(request))
-            enrollment_id = value["enrollment_id"]
-            target = value["target"]
-            if not isinstance(enrollment_id, str) or not isinstance(target, dict):
-                raise ValueError()
-            if set(target) != {"method", "path", "query", "body_sha256"} or any(
-                not isinstance(v, str) or len(v) > 4096 for v in target.values()
-            ):
-                raise ValueError()
-        except (ValueError, KeyError, TypeError):
-            raise ProviderError("invalid_args", 422) from None
-        enrollment = next(
-            (e for e in current.enrollments if e.enrollment_id == enrollment_id and not e.revoked),
-            None,
-        )
-        binding = next(
-            (b for b in current.bindings if enrollment and b.binding_id == enrollment.binding_id),
-            None,
-        )
-        if (
-            binding is None
-            or value.get("binding_id") != binding.binding_id
-            or value.get("agent_id") != binding.agent_id
-        ):
-            raise ProviderError("unauthorized", 401)
-        now = time.time()
-        for nonce, entry in list(challenges.items()):
-            if entry["expires_at"] < now:
-                del challenges[nonce]
-        if len(challenges) >= 4096:
-            raise ProviderError("service_unavailable", 429)
-        value = new_challenge(config.service_id, incarnation, enrollment_id, target)
-        value["binding"] = binding.model_dump()
-        challenges[value["nonce"]] = value
+        """Expose only public protocol metadata."""
+        coordinator.store.authority()
         return {
-            "challenge": value,
-            "signature": sign(config.private_key, {"purpose": SERVER_PURPOSE, "challenge": value}),
+            "service_id": coordinator.store.service_id,
+            "protocol_version": 1,
+            "incarnation": challenges.incarnation,
         }
 
-    async def authenticate(request: Request, raw: bytes) -> AuthenticatedClient:
-        """Consume one proof and derive its enrolled binding."""
-
-        current = await reload()
+    @app.post(route_base + "/challenge")
+    @app.post(route_base + "/admin-challenge")
+    async def challenge(request: Request) -> dict[str, Any]:
+        """Sign an expiring challenge without conferring membership."""
+        store = coordinator.store
         try:
-            proof = json.loads(request.headers.get("X-Houmao-CCCC-Proof", ""))
-            value = challenges.pop(proof["nonce"], None)
-            signature = proof["signature"]
-            if value is None or value["expires_at"] < time.time():
+            data = json.loads(await body(request))
+            if not isinstance(data, dict):
                 raise ValueError()
-            if value["target"] != request_target(
-                request.method, request.url.path, request.url.query, raw
-            ):
-                raise ValueError()
-            enrollment = next(
-                e
-                for e in current.enrollments
-                if e.enrollment_id == value["enrollment_id"] and not e.revoked
+            if request.url.path.endswith("/admin-challenge"):
+                if (
+                    set(data) != {"purpose", "public_key", "target"}
+                    or data["purpose"] not in (ADMIN_PURPOSE, FIRST_PURPOSE)
+                    or not isinstance(data["public_key"], str)
+                ):
+                    raise ValueError()
+                key = data["public_key"]
+                value = challenges.issue(
+                    store.service_id,
+                    data["purpose"],
+                    data["target"],
+                    key,
+                    key_id=fingerprint(key),
+                    roster_revision=store.authority()["roster_revision"],
+                )
+            else:
+                if not isinstance(data["enrollment_id"], str):
+                    raise ValueError()
+                client, key = store.client(data["enrollment_id"])
+                if (
+                    data.get("binding_id") != client.binding.binding_id
+                    or data.get("agent_id") != client.binding.agent_id
+                ):
+                    raise ProviderError("unauthorized", 401)
+                value = challenges.issue(
+                    store.service_id,
+                    PROOF_PURPOSE,
+                    data["target"],
+                    key,
+                    enrollment_id=client.enrollment_id,
+                    binding=client.binding.model_dump(),
+                    enrollment_revision=client.enrollment_revision,
+                )
+            return {"challenge": value, "signature": store.sign_challenge(value)}
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise invalid() from None
+
+    @app.get(route_base + "/admin/status")
+    @app.get(route_base + "/admin/keys")
+    @app.post(route_base + "/admin/keys")
+    @app.delete(route_base + "/admin/keys/{key_id}")
+    @app.get(route_base + "/admin/bindings")
+    @app.post(route_base + "/admin/bindings")
+    @app.delete(route_base + "/admin/bindings/{binding_id}")
+    @app.get(route_base + "/admin/clients")
+    @app.post(route_base + "/admin/clients")
+    @app.put(route_base + "/admin/clients/{id}/permissions")
+    @app.put(route_base + "/admin/clients/{id}/key")
+    @app.delete(route_base + "/admin/clients/{id}")
+    async def admin(request: Request) -> dict[str, Any]:
+        """Apply a single admission rule to every management resource."""
+        state = coordinator.store.authority()
+        headers = request.headers.getlist("X-Houmao-CCCC-Proof")
+        if not headers and coordinator.store.one("SELECT 1 FROM admins"):
+            raise ProviderError("unauthorized", 401)
+        raw = await body(request)
+        proof = challenges.consume(headers, target(request, raw)) if headers else None
+        try:
+            result, retired = await administer(
+                coordinator, request, raw, Admission(state["open_epoch"], proof)
             )
-            if not verify(enrollment.public_key, signature, value):
-                raise ValueError()
-            binding = next(b for b in current.bindings if b.binding_id == enrollment.binding_id)
-        except (ValueError, KeyError, TypeError, StopIteration):
-            raise ProviderError("unauthorized", 401) from None
-        return AuthenticatedClient(
-            enrollment.enrollment_id,
-            enrollment.principal_id,
-            enrollment.client_type,
-            binding,
-            tuple(enrollment.actions),
+            for enrollment_id in retired:
+                challenges.retire(enrollment_id)
+            return result
+        except sqlite3.IntegrityError:
+            raise conflict() from None
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise invalid() from None
+
+    def authenticate(request: Request, raw: bytes) -> AuthenticatedClient:
+        """Derive authority from the current client revision, never the admin roster."""
+        value = challenges.consume(
+            request.headers.getlist("X-Houmao-CCCC-Proof"), target(request, raw)
         )
+        if value["purpose"] != PROOF_PURPOSE:
+            raise ProviderError("unauthorized", 401)
+        client, _ = coordinator.store.client(value["enrollment_id"])
+        if (
+            value["enrollment_revision"] != client.enrollment_revision
+            or value["binding"] != client.binding.model_dump()
+        ):
+            raise ProviderError("unauthorized", 401)
+        return client
 
     def authorize(client: AuthenticatedClient, operation: str) -> None:
-        """Require the exact explicitly enrolled action and client type."""
-
-        if operation not in client.actions:
-            raise ProviderError("permission_denied", 403)
-        managed = (
-            operation.startswith("lease.")
-            or operation.startswith("chat.notice.")
-            or operation == "progress.observations"
-        )
-        if managed and client.client_type != "managed":
-            raise ProviderError("permission_denied", 403)
-        if operation == "mail.recover" and client.client_type != "operator":
+        """Enforce the same catalog at enrollment, RPC and subscription."""
+        if not allowed(client, operation):
             raise ProviderError("permission_denied", 403)
 
     @app.post(route_base + "/rpc")
@@ -222,7 +221,7 @@ def create_app(
         """Dispatch one allowlisted authenticated operation."""
 
         raw = await body(request)
-        client = await authenticate(request, raw)
+        client = authenticate(request, raw)
         try:
             value = json.loads(raw)
             if set(value) not in (
@@ -246,7 +245,7 @@ def create_app(
                 )
             ):
                 raise ValueError()
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             raise ProviderError("invalid_args", 422) from None
         caller_id = value.get("caller_id")
         if caller_id is not None:
@@ -265,7 +264,7 @@ def create_app(
     async def stream(request: Request) -> StreamingResponse:
         """Expose bounded scoped managed offers and recheck revocation."""
 
-        client = await authenticate(request, b"")
+        client = authenticate(request, await body(request))
         authorize(client, "lease.stream")
         if client.client_type != "managed":
             raise ProviderError("permission_denied", 403)
@@ -277,23 +276,15 @@ def create_app(
 
             iterator = coordinator.offers(client, dict(request.query_params)).__aiter__()
             pending: asyncio.Future[Any] | None = None
-            original_key = original[client.enrollment_id].public_key
             try:
                 async with asyncio.timeout(20):
                     while True:
-                        current = await reload()
-                        if not any(
-                            e.enrollment_id == client.enrollment_id
-                            and not e.revoked
-                            and e.public_key == original_key
-                            and "lease.stream" in e.actions
-                            for e in current.enrollments
-                        ):
-                            raise ProviderError("unauthorized", 401)
+                        coordinator.store.check_client(client)
                         if pending is None:
                             pending = asyncio.ensure_future(anext(iterator))
                         done, _ = await asyncio.wait({pending}, timeout=1)
                         if not done:
+                            coordinator.store.check_client(client)
                             yield canonical({"kind": "heartbeat"}) + b"\n"
                             continue
                         try:
@@ -305,6 +296,8 @@ def create_app(
                         frame = canonical({"kind": "offer", "offer": offer}) + b"\n"
                         if len(frame) > 1048576:
                             raise ProviderError("event_too_large", 503)
+                        async with coordinator.binding_lock(client.binding):
+                            coordinator.store.check_client(client)
                         yield frame
             except TimeoutError:
                 pass
@@ -323,31 +316,40 @@ def create_app(
     return app
 
 
+class _StartupParser(argparse.ArgumentParser):
+    """Suppress sensitive argument values in startup errors."""
+
+    def error(self, message: str) -> NoReturn:
+        """Report invalid or obsolete flags without reproducing any arguments."""
+        self.exit(
+            2,
+            "Invalid gateway options. Use --help for deployment settings or admin --help for provisioning.\n",
+        )
+
+
 def main() -> None:
     """Start one explicitly configured private CCCC gateway."""
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path)
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--recover", metavar="OPERATION_ID")
+    if sys.argv[1:2] == ["admin"]:
+        from houmao_cccc.service_operator import admin_main
+
+        raise SystemExit(admin_main(sys.argv[2:]))
+    parser = _StartupParser(
+        description=__doc__,
+        allow_abbrev=False,
+        epilog="Run houmao-cccc-gateway admin --help to administer a live endpoint.",
+    )
+    ServiceConfig.add_arguments(parser)
+    parser.add_argument("--recover", metavar="OPERATION_ID")
     parser.add_argument("--profile")
     parser.add_argument("--expected-cursor")
-    action.add_argument("--enroll", metavar="ENROLLMENT")
-    action.add_argument("--rotate", metavar="ENROLLMENT")
-    action.add_argument("--revoke", metavar="ENROLLMENT")
-    parser.add_argument("--binding")
-    parser.add_argument("--principal")
-    parser.add_argument("--client-type", choices=("managed", "standalone", "operator"))
-    parser.add_argument("--action", action="append", default=[])
-    parser.add_argument("--endpoint")
-    parser.add_argument("--credential-output", type=Path)
     args = parser.parse_args()
     try:
         if args.recover:
             from houmao_cccc.direct import load_profile
             from houmao_cccc.client import ProviderClient
 
-            if not args.profile or args.expected_cursor is None or args.enroll or args.revoke:
+            if not args.profile or args.expected_cursor is None:
                 raise ValueError("Recovery requires an explicit operator profile and cursor")
             configuration, credential, _ = load_profile(args.profile, 10.0)
 
@@ -365,45 +367,15 @@ def main() -> None:
 
             print(json.dumps(asyncio.run(recover()), separators=(",", ":")))
             return
-        if args.config is None:
-            raise ValueError("Select a private service configuration")
-        config = ServiceConfig.from_file(args.config)
-        if args.enroll or args.revoke or args.rotate:
-            from houmao_cccc.service_operator import enroll, revoke, rotate
-
-            if args.rotate:
-                if (
-                    not args.credential_output
-                    or not args.endpoint
-                    or any((args.binding, args.principal, args.client_type, args.action))
-                ):
-                    raise ValueError("Rotation requires only an endpoint and new credential path")
-                rotate(args.config, args.rotate, args.endpoint, args.credential_output)
-            elif args.revoke:
-                revoke(args.config, args.revoke)
-            else:
-                if not all(
-                    (
-                        args.binding,
-                        args.principal,
-                        args.client_type,
-                        args.endpoint,
-                        args.credential_output,
-                    )
-                ):
-                    raise ValueError("Enrollment requires explicit fields")
-                enroll(
-                    args.config,
-                    args.enroll,
-                    args.binding,
-                    args.principal,
-                    args.client_type,
-                    args.action,
-                    args.endpoint,
-                    args.credential_output,
-                )
-            return
-        app = create_app(args.config)
+        config = ServiceConfig.from_args(args)
+        app = create_app(config)
     except (OSError, ValueError, ProviderError):
-        parser.exit(2, "Invalid private CCCC gateway configuration\n")
+        parser.exit(
+            2,
+            "Invalid CCCC startup or recovery inputs. Use deployment flags or YAML and public admin keys only. For legacy cutover select fresh state and provision bindings and clients via admin.\n",
+        )
     uvicorn.run(app, host=config.host, port=config.port, access_log=False)
+
+
+if __name__ == "__main__":
+    main()

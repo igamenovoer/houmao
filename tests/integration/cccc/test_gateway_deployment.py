@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -20,11 +21,11 @@ import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from houmao_cccc.service_auth import encode, public_key
-from houmao_cccc.service_protocol import _FIELDS
+from houmao_cccc.client_keys import generate_key, prepare_credential
+from houmao_cccc.service_protocol import actions_for
 from tests.integration.cccc.stock_fixture import StockProvider
 
 PROJECT = Path(__file__).resolve().parents[3]
@@ -54,7 +55,15 @@ def _tls(root: Path) -> tuple[Path, Path]:
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
         .not_valid_after(now + timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("gateway.test")]), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("gateway.test"),
+                    x509.IPAddress(__import__("ipaddress").ip_address("127.0.0.1")),
+                ]
+            ),
+            critical=False,
+        )
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
@@ -92,7 +101,7 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
         pytest.skip("Requires explicit stock binary, built optional wheel and Docker")
     root = Path(tempfile.mkdtemp(prefix="deployment-", dir=PROJECT / "tmp/cccc-stock"))
     root.chmod(0o755)
-    provider = StockProvider(Path(binary), root)
+    provider = StockProvider(Path(binary), PROJECT / "tmp/cccc-stock")
     provider.start()
     process: subprocess.Popen[bytes] | None = None
     private_client = root / "client"
@@ -102,8 +111,12 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
         actor = next(a for a in group["actors"] if a["id"] == "sender")
         port = _port()
         endpoint = f"https://gateway.test:{port}/team" if remote else f"http://127.0.0.1:{port}"
-        server_key = encode(ed25519.Ed25519PrivateKey.generate().private_bytes_raw())
-        client_key = encode(ed25519.Ed25519PrivateKey.generate().private_bytes_raw())
+        signer = root / "admin-signer.json"
+        admin_public = generate_key(signer)["public_key"]
+        standalone_signer = private_client / "standalone-signer.json"
+        managed_signer = private_client / "managed-signer.json"
+        standalone_public = generate_key(standalone_signer)["public_key"]
+        managed_public = generate_key(managed_signer)["public_key"]
         binding = {
             "binding_id": "b",
             "agent_id": "owner",
@@ -120,88 +133,46 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
             "actor_id": "receiver",
             "actor_generation": receiver["generation"],
         }
-        managed_key = encode(ed25519.Ed25519PrivateKey.generate().private_bytes_raw())
-        config = {
-            "service_id": "service",
-            "base_path": "/team" if remote else "",
-            "private_key": server_key,
-            "cccc_home": str(provider.home),
-            "state_dir": str(root / "state"),
-            "bindings": [binding, managed_binding],
-            "enrollments": [
-                {
-                    "enrollment_id": "managed",
-                    "principal_id": "receiver",
-                    "client_type": "managed",
-                    "binding_id": "receiver-binding",
-                    "public_key": public_key(managed_key),
-                    "actions": [*_FIELDS, "lease.stream"],
-                },
-                {
-                    "enrollment_id": "e",
-                    "principal_id": "owner",
-                    "client_type": "standalone",
-                    "binding_id": "b",
-                    "public_key": public_key(client_key),
-                    "actions": [
-                        "binding",
-                        "capabilities",
-                        "members",
-                        "chat.send",
-                        "chat.reply",
-                        "chat.handle",
-                        "chat.inbox.status",
-                        "chat.inbox.list",
-                        "chat.inbox.details",
-                        "chat.inbox.ack",
-                        "mail.send",
-                        "mail.reply",
-                        "mail.peek",
-                        "mail.cursor",
-                        "mail.read",
-                        "mail.read-receipts",
-                        "mail.history",
-                        "mail.handle",
-                        "chat.history",
-                        "chat.reconcile",
-                        "progress.status",
-                        "chat.deliveries",
-                    ],
-                },
-            ],
-        }
-        conf = root / "service.json"
-        conf.write_text(json.dumps(config))
+        bindings = [binding, managed_binding]
+        enrollments = [
+            dict(
+                enrollment_id="managed",
+                principal_id="receiver",
+                client_type="managed",
+                binding_id="receiver-binding",
+                public_key=managed_public,
+                actions=sorted(actions_for("managed")),
+            ),
+            dict(
+                enrollment_id="e",
+                principal_id="owner",
+                client_type="standalone",
+                binding_id="b",
+                public_key=standalone_public,
+                actions=sorted(actions_for("standalone")),
+            ),
+        ]
+        deployment = dict(
+            admin_keys=[{"principal": "fixture-admin", "public_key": admin_public}],
+            base_path="/team" if remote else "",
+            cccc_home=str(provider.home),
+            state_dir=str(root / "state"),
+        )
+        import yaml
+
+        conf = root / "gateway.yaml"
+        conf.write_text(yaml.safe_dump(deployment))
         conf.chmod(0o600)
-        credential = {
-            **binding,
-            "endpoint": endpoint,
-            "service_id": "service",
-            "enrollment_id": "e",
-            "private_key": client_key,
-            "server_public_key": public_key(server_key),
-        }
         credentials = private_client / "credential.json"
-        credentials.write_text(json.dumps(credential))
-        credentials.chmod(0o600)
-        profile = {
-            "schema_version": 2,
-            "agent_id": "owner",
-            "endpoint": endpoint,
-            "service_id": "service",
-            "binding_id": "b",
-            "group_id": group["group_id"],
-            "group_generation": group["generation"],
-            "actor_id": "sender",
-            "actor_generation": actor["generation"],
-            "credential_ref": str(credentials),
-        }
+        selection = private_client / "researcher.json"
         # A short owned launcher keeps the actual private config out of environment discovery.
         launcher = root / "serve.py"
         launcher.write_text(
-            "from pathlib import Path\nimport uvicorn\nfrom houmao_cccc.server import create_app\nimport houmao,houmao_cccc\n"
+            "import argparse\nimport uvicorn\nfrom houmao_cccc.server import create_app\nfrom houmao_cccc.service_config import ServiceConfig\nimport houmao,houmao_cccc\n"
             + f"assert str(houmao.__file__).startswith({str(root / 'installed')!r})\nassert str(houmao_cccc.__file__).startswith({str(root / 'installed')!r})\n"
-            + f"uvicorn.run(create_app(Path({str(conf)!r})),host='0.0.0.0',port={port},access_log=False"
+            + "parser=argparse.ArgumentParser()\nServiceConfig.add_arguments(parser)\n"
+            + f"config=ServiceConfig.from_args(parser.parse_args(['--config',{str(conf)!r}]))\n"
+            + f"uvicorn.run(create_app(config),host='0.0.0.0',port={port},access_log=False"
             + (
                 ",ssl_certfile="
                 + repr(str(_tls(root)[0]))
@@ -212,34 +183,6 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
             )
             + ")\n"
         )
-        if remote:
-            profile["ca_bundle_path"] = str(root / "ca.pem")
-        managed_config = {
-            k: v
-            for k, v in profile.items()
-            if k not in {"schema_version", "agent_id", "credential_ref"}
-        }
-        managed_config.update(
-            binding_id="receiver-binding",
-            actor_id="receiver",
-            actor_generation=receiver["generation"],
-        )
-        managed_credential = {
-            **credential,
-            **managed_binding,
-            "enrollment_id": "managed",
-            "private_key": managed_key,
-        }
-        for name, value in (
-            ("managed.json", managed_config),
-            ("managed-credential.json", managed_credential),
-        ):
-            selected_file = private_client / name
-            selected_file.write_text(json.dumps(value))
-            selected_file.chmod(0o600)
-        selection = private_client / "researcher.json"
-        selection.write_text(json.dumps(profile))
-        selection.chmod(0o600)
         # Install the released wheel into a private client target without using its source package.
         target = root / "installed"
         subprocess.run(
@@ -297,6 +240,69 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
             return process
 
         process = start_service()
+        from houmao_cccc.service_operator import AdminClient
+
+        snapshot = json.loads((root / "state/service.json").read_text())
+        # The same certificate validates the loopback address from this trusted host.
+        admin_endpoint = f"{'https' if remote else 'http'}://127.0.0.1:{port}" + (
+            "/team" if remote else ""
+        )
+        with httpx.Client(
+            verify=ssl.create_default_context(cafile=str(root / "ca.pem")) if remote else True,
+            trust_env=False,
+        ) as http:
+            assert http.get(admin_endpoint + "/v1/cccc/admin/status").status_code == 401
+        admin = AdminClient(
+            admin_endpoint,
+            snapshot["service_id"],
+            snapshot["service_public_key"],
+            signer=signer,
+            ca_bundle=root / "ca.pem" if remote else None,
+        )
+        descriptors = {}
+        try:
+            for binding_record in bindings:
+                revision = admin.request("GET", "/status")["revision"]
+                admin.request("POST", "/bindings", binding_record, expected_revision=revision)
+            for enrollment in enrollments:
+                revision = admin.request("GET", "/status")["revision"]
+                result = admin.request("POST", "/clients", enrollment, expected_revision=revision)
+                descriptors[enrollment["enrollment_id"]] = result["descriptor"]
+        finally:
+            admin.close()
+        prepare_credential(
+            standalone_signer,
+            descriptors["e"],
+            endpoint=endpoint,
+            service_id=snapshot["service_id"],
+            service_public_key=snapshot["service_public_key"],
+            binding_id="b",
+            output=credentials,
+            profile_output=selection,
+        )
+        prepare_credential(
+            managed_signer,
+            descriptors["managed"],
+            endpoint=endpoint,
+            service_id=snapshot["service_id"],
+            service_public_key=snapshot["service_public_key"],
+            binding_id="receiver-binding",
+            output=private_client / "managed-credential.json",
+        )
+        profile = json.loads(selection.read_text())
+        if remote:
+            profile["ca_bundle_path"] = str(root / "ca.pem")
+            selection.write_text(json.dumps(profile))
+        managed_config = {
+            **{k: v for k, v in descriptors["managed"]["binding"].items() if k != "agent_id"},
+            "endpoint": endpoint,
+            "service_id": snapshot["service_id"],
+        }
+        if remote:
+            managed_config["ca_bundle_path"] = str(root / "ca.pem")
+        managed_selection = private_client / "managed.json"
+        managed_selection.write_text(json.dumps(managed_config))
+        managed_selection.chmod(0o600)
         subprocess.run(
             [
                 "docker",

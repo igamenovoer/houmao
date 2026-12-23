@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import importlib.util
-import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -56,47 +53,41 @@ def test_stock_source_identity_needs_no_receiver_manifest(tmp_path: Path) -> Non
     assert not any("receiver" in key for key in before)
 
 
-def test_stock_setup_reads_only_and_writes_private_new_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_stock_setup_uses_pinned_remote_admin_api(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preparing an enrollment never provisions or changes native membership."""
+    """Binding uses revisioned HTTP calls without native or service storage access."""
     module = _module("stock_setup")
-    calls: list[str] = []
+    calls: list[Any] = []
 
-    class Native:
-        """Expose only existing native Group and Actor inspection."""
+    class Admin:
+        """Capture the selected pin and remote resource operations."""
 
-        def __init__(self, home: Path) -> None:
-            self.m_home: Path = home
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            calls.append((args, kwargs))
 
-        async def call(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
-            calls.append(op)
-            return {
-                "group_show": {"group": {"generation": "gg"}},
-                "actor_list": {"actors": [{"id": "peer", "generation": "ag"}]},
-            }[op]
+        def request(self, method: str, path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append((method, path, args, kwargs))
+            return {"revision": 7}
 
-        async def verify(self, *args: Any) -> None:
-            calls.append("verify")
+        def close(self) -> None:
+            calls.append("close")
 
-    monkeypatch.setattr(module, "NativeDaemon", Native)
-    output = tmp_path / "private" / "service.json"
+    monkeypatch.setattr(module, "AdminClient", Admin)
     args = argparse.Namespace(
-        cccc_home=tmp_path / "native",
-        state_dir=tmp_path / "state",
+        endpoint="https://gateway.example/team",
+        service_id="service",
+        service_public_key="pin",
+        signer=None,
+        ca_bundle=None,
         group="g",
         actor=["owner=peer"],
-        output=output,
-        host="127.0.0.1",
-        port=8850,
     )
-    asyncio.run(module.prepare(args))
-    document = json.loads(output.read_text())
-    assert output.stat().st_uid == os.getuid()
-    assert output.stat().st_mode & 0o777 == 0o600
-    assert document["bindings"][0]["agent_id"] == "owner"
-    assert document["bindings"][0]["actor_generation"] == "ag"
-    assert document["enrollments"] == []
-    assert calls == ["group_show", "actor_list", "verify"]
-    with pytest.raises(FileExistsError):
-        asyncio.run(module.prepare(args))
+    module.prepare(args)
+    assert calls[0][0] == (args.endpoint, "service", "pin")
+    assert calls[1][:2] == ("GET", "/status")
+    assert calls[2][:2] == ("POST", "/bindings")
+    assert calls[2][2][0]["agent_id"] == "owner"
+    assert calls[2][2][0]["actor_id"] == "peer"
+    assert calls[2][3] == {"expected_revision": 7}
+    assert calls[-1] == "close"

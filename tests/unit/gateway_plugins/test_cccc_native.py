@@ -13,12 +13,18 @@ from houmao_cccc.client import ProviderError
 from houmao_cccc.native import NativeDaemon
 
 
-def test_native_transport_bounded_frames_and_no_replay(tmp_path: Path) -> None:
+@pytest.fixture
+def ipc_home(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Leave room for the daemon socket under worktree-local pytest roots."""
+    return tmp_path_factory.mktemp("ipc")
+
+
+def test_native_transport_bounded_frames_and_no_replay(ipc_home: Path) -> None:
     """A failed response never creates another request or leaks daemon details."""
 
     async def exercise() -> None:
         """Run a local protocol peer through valid and invalid response variants."""
-        directory = tmp_path / "daemon"
+        directory = ipc_home / "daemon"
         directory.mkdir()
         path = directory / "ccccd.sock"
         descriptor = directory / "ccccd.addr.json"
@@ -37,7 +43,7 @@ def test_native_transport_bounded_frames_and_no_replay(tmp_path: Path) -> None:
             await writer.wait_closed()
 
         async with await asyncio.start_unix_server(handle, path=str(path)):
-            daemon = NativeDaemon(tmp_path, max_bytes=1024, timeout=0.2)
+            daemon = NativeDaemon(ipc_home, max_bytes=1024, timeout=0.2)
             assert await daemon.call("ping", {}) == {"value": 42}
             for response in [b"{broken}\n", b"{}\n", b"{}", b"[]\n", b"x" * 2048 + b"\n"]:
                 before = len(calls)
@@ -66,12 +72,12 @@ def test_native_transport_bounded_frames_and_no_replay(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_native_timeout_closes_without_resubmission(tmp_path: Path) -> None:
+def test_native_timeout_closes_without_resubmission(ipc_home: Path) -> None:
     """An unresponsive peer yields an uncertain response and one connection only."""
 
     async def exercise() -> None:
         """Wait for client EOF after withholding its response."""
-        directory = tmp_path / "daemon"
+        directory = ipc_home / "daemon"
         directory.mkdir()
         path = directory / "ccccd.sock"
         (directory / "ccccd.addr.json").write_text(
@@ -92,7 +98,7 @@ def test_native_timeout_closes_without_resubmission(tmp_path: Path) -> None:
 
         async with await asyncio.start_unix_server(handle, path=str(path)):
             with pytest.raises(ProviderError) as raised:
-                await NativeDaemon(tmp_path, timeout=0.05).call("send", {})
+                await NativeDaemon(ipc_home, timeout=0.05).call("send", {})
             assert raised.value.outcome == "unknown"
             await asyncio.wait_for(closed.wait(), 1)
             assert calls == 1
@@ -100,12 +106,12 @@ def test_native_timeout_closes_without_resubmission(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_native_stream_uses_a_dedicated_connection(tmp_path: Path) -> None:
+def test_native_stream_uses_a_dedicated_connection(ipc_home: Path) -> None:
     """Heartbeat and unknown items remain transport hints on the stream."""
 
     async def exercise() -> None:
         """Serve an upgrade and a regular call on separate Unix connections."""
-        directory = tmp_path / "daemon"
+        directory = ipc_home / "daemon"
         directory.mkdir()
         path = directory / "ccccd.sock"
         (directory / "ccccd.addr.json").write_text(
@@ -128,7 +134,7 @@ def test_native_stream_uses_a_dedicated_connection(tmp_path: Path) -> None:
             await writer.wait_closed()
 
         async with await asyncio.start_unix_server(handle, path=str(path)):
-            daemon = NativeDaemon(tmp_path)
+            daemon = NativeDaemon(ipc_home)
             stream = daemon.events("g", "a")
             assert await anext(stream) == {"id": "e1"}
             assert await daemon.call("ping", {}) == {}
@@ -138,12 +144,12 @@ def test_native_stream_uses_a_dedicated_connection(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
-def test_native_verification_is_read_only_and_rejects_unsafe_actors(tmp_path: Path) -> None:
+def test_native_verification_is_read_only_and_rejects_unsafe_actors(ipc_home: Path) -> None:
     """Read-only attachment checks reject ownership, launch and generation changes."""
 
     async def exercise() -> None:
         """Supply controlled public native records through the normal call interface."""
-        directory = tmp_path / "daemon"
+        directory = ipc_home / "daemon"
         directory.mkdir()
         path = directory / "ccccd.sock"
         (directory / "ccccd.addr.json").write_text(
@@ -175,7 +181,7 @@ def test_native_verification_is_read_only_and_rejects_unsafe_actors(tmp_path: Pa
             await writer.wait_closed()
 
         async with await asyncio.start_unix_server(handle, path=str(path)):
-            daemon = NativeDaemon(tmp_path)
+            daemon = NativeDaemon(ipc_home)
             assert await daemon.verify("g", "gg", "a", "ag") == {"generation": "gg"}
             for field, value in [
                 ("runtime", "codex"),

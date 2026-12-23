@@ -32,7 +32,7 @@ class _ArgumentParser(argparse.ArgumentParser):
             json.dumps(
                 {
                     "error_code": "invalid_usage",
-                    "guidance": "Run houmao-cccc --help. Select --profile NAME; --direct-profile is retired.",
+                    "guidance": "Run houmao-cccc --help. Select --profile NAME for messaging, or a local key or credential command.",
                 }
             )
             + "\n",
@@ -53,6 +53,9 @@ def _parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Print JSON, including full body only for get-body"
     )
     groups = parser.add_subparsers(dest="command", required=True)
+    from houmao_cccc.client_keys import add_key_commands
+
+    add_key_commands(groups)
     for name in ("binding", "capabilities", "discovery"):
         groups.add_parser(name)
     for group in ("chat", "mail"):
@@ -212,6 +215,11 @@ def run(
     args = parser.parse_args(argv)
     body: dict[str, JsonValue] = {}
     try:
+        if args.command in {"key", "credential"}:
+            from houmao_cccc.client_keys import local_command
+
+            print(json.dumps(local_command(args)))
+            return 0
         if not args.profile or not 0 < args.timeout <= 60:
             parser.error("Select an explicit profile")
         route, body = _request(args)
@@ -235,7 +243,7 @@ def run(
             detail["guidance"] = "Reconcile with the original profile and operation ID."
         print(json.dumps(detail), file=sys.stderr)
         return 1
-    except (ValueError, OSError, sqlite3.Error):
+    except (ValueError, OSError, sqlite3.Error, KeyError, TypeError):
         print(
             json.dumps({"error_code": "invalid_profile_or_input", "dispatch_outcome": "not_sent"}),
             file=sys.stderr,

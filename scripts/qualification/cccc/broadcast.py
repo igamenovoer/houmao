@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from houmao_cccc.coordinator import Coordinator
 from houmao_cccc.native import NativeDaemon
-from houmao_cccc.service_auth import encode
-from houmao_cccc.service_config import AuthenticatedClient, Binding, ServiceConfig
-from houmao_cccc.service_protocol import _FIELDS
+from houmao_cccc.service_config import Binding, ServiceConfig
+from houmao_cccc.server import create_app
+from houmao_cccc.service_auth import encode, public_key, openssh
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import httpx
+from houmao_cccc.service_protocol import actions_for
 
 
 async def exercise(cccc_home: Path, state_dir: Path) -> dict[str, Any]:
@@ -53,25 +54,40 @@ async def exercise(cccc_home: Path, state_dir: Path) -> dict[str, Any]:
                 )
             )
         config = ServiceConfig(
-            service_id=uuid4().hex,
-            private_key=encode(Ed25519PrivateKey.generate().private_bytes_raw()),
             cccc_home=cccc_home,
             state_dir=state_dir,
-            bindings=bindings,
-            enrollments=[],
         )
         coordinator = Coordinator(config)
         await coordinator.start()
-        clients = [
-            AuthenticatedClient(
-                enrollment_id=b.actor_id,
-                principal_id=b.agent_id,
-                client_type="managed",
-                binding=b,
-                actions=tuple(_FIELDS),
-            )
-            for b in bindings
-        ]
+        app = create_app(config, coordinator_factory=lambda _: coordinator)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as http:
+            prefix = "/v1/cccc/admin"
+            for binding in bindings:
+                for resource, record in (
+                    ("bindings", binding.model_dump()),
+                    (
+                        "clients",
+                        dict(
+                            enrollment_id=binding.actor_id,
+                            principal_id=binding.agent_id,
+                            client_type="managed",
+                            binding_id=binding.binding_id,
+                            public_key=openssh(
+                                public_key(encode(Ed25519PrivateKey.generate().private_bytes_raw()))
+                            ),
+                            actions=sorted(actions_for("managed")),
+                        ),
+                    ),
+                ):
+                    revision = (await http.get(prefix + "/status")).json()["revision"]
+                    response = await http.post(
+                        prefix + "/" + resource, params={"expected_revision": revision}, json=record
+                    )
+                    if response.status_code != 200:
+                        raise RuntimeError("Public fixture enrollment failed")
+        clients = [coordinator.store.client(b.actor_id)[0] for b in bindings]
         source = await coordinator.request(
             clients[0],
             "chat.send",

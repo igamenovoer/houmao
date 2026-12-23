@@ -1,7 +1,6 @@
 """Qualify the shared service's Actor and notice authority over stock CCCC."""
 
 import asyncio
-from dataclasses import replace
 
 import pytest
 from houmao_cccc.client import ProviderError
@@ -29,7 +28,9 @@ def test_client_scope_and_notice_lease_fencing(service):
             lease = await service.call("receiver", "lease.acquire", args)
             scope = {k: lease[k] for k in ("lease_id", "lease_generation")}
             original = service.m_clients["receiver"]
-            service.m_clients["receiver"] = replace(original, enrollment_id="other")
+            service.m_clients["receiver"] = await service.enroll(
+                "other", "managed", original.binding
+            )
             with pytest.raises(ProviderError):
                 await service.call("receiver", "lease.acquire", args)
             service.m_clients["receiver"] = original

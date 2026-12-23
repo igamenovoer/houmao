@@ -3,9 +3,12 @@
 import asyncio
 import importlib
 import json
+import subprocess
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import httpx
+from tests.integration.cccc.admin_fixture import provision
+
 import pytest
 
 from houmao.agents.realm_controller.gateway_models import GatewayDesiredConfigV1
@@ -22,7 +25,7 @@ from houmao_cccc.client import ProviderClient
 from houmao.mailbox.stalwart import StalwartConnectionPolicyError
 from houmao_cccc.server import create_app as service_app
 from houmao_cccc.service_auth import encode, public_key
-from houmao_cccc.service_protocol import _FIELDS
+from houmao_cccc.service_protocol import actions_for
 from tests.fixtures.gateway_access import configure_fixture_gateway_access, self_fixture_auth
 from tests.integration.cccc.service_fixture import service as service
 from tests.unit.agents.realm_controller.test_gateway_dual_mail import _runtime
@@ -34,6 +37,8 @@ def test_stock_plugin_attachment_preserves_email_slots(tmp_path, monkeypatch, se
     configure_fixture_gateway_access(tmp_path, monkeypatch)
     session = tmp_path / "session"
     session.mkdir()
+    # Model a separate agent project so private sibling credentials stay outside its checkout.
+    subprocess.run(["git", "init", "-q", str(session)], check=True)
     runtime = _runtime(session, monkeypatch, dual=dual_mail, enabled=dual_mail)
     manifest = default_manifest_path(session, "cao_rest", "cao-rest-1")
     before = manifest.read_bytes()
@@ -47,27 +52,24 @@ def test_stock_plugin_attachment_preserves_email_slots(tmp_path, monkeypatch, se
             key = encode(Ed25519PrivateKey.generate().private_bytes_raw())
             config = service.m_coordinator.m_config
             enrollment = {
-                "enrollment_id": "receiver",
+                "enrollment_id": "receiver-http",
                 "principal_id": owner,
                 "client_type": "managed",
                 "binding_id": binding.binding_id,
                 "public_key": public_key(key),
-                "actions": [*_FIELDS, "lease.stream"],
+                "actions": sorted(actions_for("managed")),
             }
-            document = config.model_dump(mode="json")
-            document["enrollments"] = [enrollment]
-            config_path = tmp_path / "service.json"
-            config_path.write_text(json.dumps(document))
-            config_path.chmod(0o600)
-            app = service_app(config_path, coordinator_factory=lambda _: service.m_coordinator)
+            app = service_app(config, coordinator_factory=lambda _: service.m_coordinator)
+            await provision(app, [], [enrollment])
+            snapshot = json.loads((config.state_dir / "service.json").read_text())
             endpoint = "http://127.0.0.1:8850"
             credential = {
                 **binding.model_dump(),
                 "endpoint": endpoint,
-                "service_id": config.service_id,
-                "enrollment_id": "receiver",
+                "service_id": snapshot["service_id"],
+                "enrollment_id": "receiver-http",
                 "private_key": key,
-                "server_public_key": public_key(config.private_key),
+                "server_public_key": snapshot["service_public_key"],
             }
             selected = tmp_path / "client.json"
             selected.write_text(json.dumps(credential))
@@ -75,7 +77,7 @@ def test_stock_plugin_attachment_preserves_email_slots(tmp_path, monkeypatch, se
             settings = {
                 **binding.model_dump(),
                 "endpoint": endpoint,
-                "service_id": config.service_id,
+                "service_id": snapshot["service_id"],
                 "delivery": {"transport": "pull", "pull_interval": 0.05},
             }
             del settings["agent_id"]
@@ -111,9 +113,12 @@ def test_stock_plugin_attachment_preserves_email_slots(tmp_path, monkeypatch, se
             gateway = create_app(runtime=runtime)
             await runtime.start_plugins()
             try:
-                async with asyncio.timeout(10):
-                    while runtime.m_plugin_host.status_for("team").connection != "connected":
-                        await asyncio.sleep(0.02)
+                try:
+                    async with asyncio.timeout(10):
+                        while runtime.m_plugin_host.status_for("team").connection != "connected":
+                            await asyncio.sleep(0.02)
+                except TimeoutError:
+                    pytest.fail(str(runtime.m_plugin_host.status_for("team")))
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=gateway),
                     base_url=runtime.owner_connect_url,

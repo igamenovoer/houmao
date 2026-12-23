@@ -21,8 +21,10 @@ class StockProvider:
     def __init__(self, binary: Path, root: Path) -> None:
         """Declare an isolated daemon without consulting ambient CCCC settings."""
         self.m_binary: Path = binary.resolve()
-        self.m_root: Path = Path(tempfile.mkdtemp(prefix="stock-", dir=root))
-        self.m_home: Path = self.m_root / "home"
+        emulator = os.environ.get("HOUMAO_CCCC_QEMU")
+        self.m_command: list[str] = ([emulator] if emulator else []) + [str(self.m_binary)]
+        self.m_root: Path = Path(tempfile.mkdtemp(prefix="s-", dir=root))
+        self.m_home: Path = self.m_root / "h"
         self.m_process: subprocess.Popen[bytes] | None = None
         self.m_native: NativeDaemon = NativeDaemon(self.m_home, timeout=10)
 
@@ -44,7 +46,7 @@ class StockProvider:
         environment.pop("TMUX_PANE", None)
         with (self.m_root / "daemon.log").open("ab") as output:
             self.m_process = subprocess.Popen(
-                [str(self.m_binary), "daemon", "run"],
+                [*self.m_command, "daemon", "run"],
                 env=environment,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -59,7 +61,7 @@ class StockProvider:
                     binary_sha256 = hashlib.file_digest(binary_stream, "sha256").hexdigest()
                 evidence = {
                     "version": subprocess.check_output(
-                        [str(self.m_binary), "--version"], text=True
+                        [*self.m_command, "--version"], text=True
                     ).strip(),
                     "binary_sha256": binary_sha256,
                     "ping": result,

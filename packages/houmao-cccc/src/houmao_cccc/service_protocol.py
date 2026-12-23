@@ -69,17 +69,28 @@ def invalid() -> ProviderError:
     return ProviderError("invalid_args", 422)
 
 
+def actions_for(client_type: str) -> frozenset[str]:
+    """Return the exact action catalog supported for a client type."""
+    if client_type not in {"managed", "standalone", "operator"}:
+        raise ValueError("Invalid client type")
+    actions = set(_FIELDS) | {"lease.stream", "progress.inspect"}
+    managed = {
+        op
+        for op in actions
+        if op.startswith(("lease.", "chat.notice.")) or op == "progress.observations"
+    }
+    if client_type != "managed":
+        actions -= managed
+    if client_type != "standalone":
+        actions -= {"chat.handle", "mail.handle"}
+    if client_type != "operator":
+        actions.discard("mail.recover")
+    return frozenset(actions)
+
+
 def allowed(client: AuthenticatedClient, op: str) -> bool:
-    """Restrict service privileges even when an operator misassigns an action."""
-    if op not in client.actions:
-        return False
-    if op.startswith(("lease.", "chat.notice.")) or op in {"progress.observations", "lease.stream"}:
-        return client.client_type == "managed"
-    if op == "mail.recover":
-        return client.client_type == "operator"
-    if op in {"chat.handle", "mail.handle"}:
-        return client.client_type == "standalone"
-    return op in _FIELDS
+    """Restrict service privileges to the shared action catalog."""
+    return op in client.actions and op in actions_for(client.client_type)
 
 
 def validate(client: AuthenticatedClient, op: str, args: dict[str, Any]) -> None:

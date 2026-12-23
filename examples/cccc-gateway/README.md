@@ -1,79 +1,46 @@
-# Connect Clients Through the CCCC Gateway
+# Deploy the Stock CCCC Gateway
 
-Install the optional `houmao-cccc` wheel on the CCCC host and each client. Start an unmodified CCCC daemon with an explicit home. Select a Group and a distinct passive, disabled `custom` Actor for each owner. Its command must be empty and it must have no native runtime or session. Verify this posture using the stock qualification tests before deployment.
+Run the service under the trusted CCCC account. Select an absolute native home and a new private state directory. Startup accepts CLI settings alone or a strict YAML mapping. Explicit CLI fields override YAML fields. Repeated `--admin-key` arguments replace the YAML `admin_keys` list.
 
-Run `houmao-cccc-gateway --config /absolute/private/service.json` under the trusted CCCC service account. The service uses the daemon's private Unix socket. Operators control socket, CCCC home and Web listener access. Houmao does not change those permissions or guarantee protection from direct native access. Agents may use separate local OS accounts or connect from other hosts and containers. Clients need only the authenticated service endpoint.
-
-The private service JSON has `schema_version: 1`, `service_id`, a base64 raw Ed25519 `private_key`, absolute `cccc_home` and `state_dir`, `host`, `port`, optional `base_path` (such as `/team`), `bindings` and `enrollments`. Each binding has `binding_id`, `agent_id`, `group_id`, `group_generation`, `actor_id` and `actor_generation`. Obtain generations from the stock daemon. Begin with an empty enrollment list. Keep the file mode `0600`. Generate keys through the installed `cryptography` library and never print private keys to a shared log.
-
-Enroll a client locally using exact operation grants. This writes a private credential file and updates the service enrollment registry. The service reloads enrollment changes on requests and during streams.
+```yaml
+cccc_home: /absolute/private/cccc
+state_dir: /absolute/private/gateway-state
+host: 127.0.0.1
+port: 8850
+base_path: /team
+admin_keys:
+  - principal: operator
+    public_key: "ssh-ed25519 AAAA_REPLACE_WITH_REAL_PUBLIC_KEY"
+```
 
 ```bash
-houmao-cccc-gateway --config /absolute/private/service.json \
-  --enroll researcher-cli --binding researcher --principal researcher \
-  --client-type standalone --endpoint https://cccc.example/team \
-  --action binding --action capabilities --action members \
-  --action chat.send --action chat.reply --action chat.history \
-  --action chat.inbox.status --action chat.inbox.list --action chat.inbox.details \
-  --action chat.inbox.ack --action chat.handle --action chat.reconcile \
-  --credential-output /absolute/private/researcher.json
+houmao-cccc-gateway --config /absolute/private/gateway.yaml
 ```
 
-A standalone profile uses schema version 2 with the service selection and an absolute `credential_ref`. See the [package guide](../../packages/houmao-cccc/README.md) for profile commands. Give managed plugins separate enrollments with the required notice, lease and progress actions. Give recovery operators separate `operator` enrollments. Each credential grants its exact action set. A standalone client cannot acquire managed notification authority.
+The equivalent CLI launch uses the operator's existing public key. Keep private signing keys with their holders.
 
 ```bash
-houmao-cccc-gateway --config /absolute/private/service.json --revoke researcher-cli
+houmao-cccc-gateway --cccc-home /absolute/private/cccc \
+  --state-dir /absolute/private/gateway-state --base-path /team \
+  --admin-key "operator=$(cat /absolute/private/operator.pub)"
 ```
 
-The credential contains the pinned service public key and a client signing key. Rotate a key with `houmao-cccc-gateway --config /absolute/private/service.json --rotate researcher-cli --endpoint https://cccc.example/team --credential-output /absolute/private/replacement.json`. Securely deliver the replacement, then update the private credential reference. Rotation preserves the active enrollment, principal and grants. A revoked enrollment cannot rotate. Existing proofs and subscriptions lose authority on rotation. Binding or service identity changes require explicit restart and rebinding. Back up service state, its sibling installation marker and operator configuration consistently. Keep the marker with the installation when restoring state. Missing state requires recovery rather than replay.
+A valid seed protects the service before it accepts traffic. A fresh launch without seeds permits anyone who can reach the listener to use every admin resource, including enrolling their own clients. Such enrollment adds no administrator membership. First online admin registration requires possession proof for the proposed key. It protects all admin reads and writes immediately. Existing client grants, proofs, streams and leases continue. Removing the last admin immediately reopens administration.
 
-Select the plugin at managed launch with the same owner ID and a private credential reference in [plugins.yaml](plugins.yaml). Managed clients retain their normal agent gateway authentication. Anonymous admission by an open agent gateway does not authorize acting through the CCCC service.
+A restart preserves the recorded roster. Repeated seeds never restore removed keys. A nonempty seed with a retained empty roster causes startup to fail. Deliberately restart without seeds and use first-key enrollment in a trusted environment if reopening was intended.
 
-```bash
-houmao-mgr project agents launch --profile "$PROFILE" --agent-id "$OWNER" --plugins-config "$PLUGINS"
-houmao-mgr agents self chat members
-```
+The generated `<state_dir>/service.json` contains effective settings and public service identity. Distribute the intended endpoint, service ID and public signing key through a trusted channel. The snapshot is output only. Editing it has no live effect. SQLite retains the private signer, access records and coordination history. Keep the state directory, SQLite sidecars and backups private.
 
-Use verified HTTPS for remote clients and configure the deployment CA when needed. A TLS reverse proxy must preserve the configured `base_path` prefix when forwarding requests. The service's proof target must match the externally configured path. Numeric loopback HTTP still requires signed authentication and the pinned service key. Clients refuse redirects and remote plaintext. The daemon socket remains private beside the service in either topology.
+Use the [remote administration guide](../../packages/houmao-cccc/README.md) to create bindings for existing passive Actors, enroll client public keys and import descriptors with matching local signers. Each mutation requires the current `expected_revision`. Inspect state after a lost response before deciding whether to retry. Binding creation verifies native generations and captures the initial history boundary. Retirement disables dependent enrollments. Restoring the same owner and native registration preserves history and requires fresh enrollments.
 
-For a Mail read with an unknown outcome, inspect the original receipt and current cursor before taking recovery action. An operator must verify that the original request can no longer execute. Enroll a separate `operator` profile with `binding` and `mail.recover` permissions. Release only the reviewed original operation at the observed current cursor.
+Deploy verified HTTPS for remote clients and retain the configured base path. Numeric loopback HTTP also requires signed Actor requests. CCCC administration, Group creation and passive Actor creation remain the native operator's responsibility. Keep the private socket, native home and Web listener inaccessible to client accounts. Standalone profiles need only their selected endpoint, public descriptor and private local signing credential. Managed plugins need separate managed enrollments. Give recovery operators only reviewed recovery grants.
 
-```bash
-houmao-cccc-gateway --recover "$OPERATION_ID" --profile recovery --expected-cursor "$CURRENT_CURSOR"
-```
+## Backup and Cutover
 
-Recovery preserves the old unknown decision and moves no native cursor. A new consuming read needs a fresh operation ID.
-## Select Action Grants
+Stop the service and wait for its process to exit. Back up the complete private state directory, SQLite sidecars, sibling `.<state_dir_name>.installation` marker, startup YAML and a consistent native CCCC snapshot. Keep the matching identity and native generations together. Restore the complete matched set before restarting. Missing or corrupt authorization state requires recovery and never opens administration.
 
-Use the same service identity, owner and binding for a managed plugin and its standalone profile. Generate a different enrollment ID and key for every client. The local operator repeats `--action` for each selected RPC.
+Legacy combined JSON and unversioned databases are rejected. There is no automatic import. Preserve the old private JSON and complete state before cutover. Select a fresh private directory, start the new service with initial admin keys, verify protected administration, then recreate bindings and enroll client public keys through the API. Redistribute the new service pin and descriptors. Check inbox boundaries, managed reception and Mail cursors before resuming traffic. A fresh deployment begins new Houmao coordination history and cannot reconstruct previous ACKs, receipts or uncertain decisions from native CCCC.
 
-| Purpose | Actions |
-| --- | --- |
-| Basic client selection | `binding`, `capabilities`, `members` |
-| Chat | `chat.send`, `chat.reply`, `chat.history`, `chat.inbox.status`, `chat.inbox.list`, `chat.inbox.details`, `chat.inbox.ack`, `chat.reconcile`, `chat.deliveries`, `progress.status` |
-| Standalone handles | `chat.handle` for chat and `mail.handle` for Mail |
-| Managed intake | `lease.acquire`, `lease.renew`, `lease.release`, `lease.notice.next`, `lease.outcome`, `chat.notice.start`, `chat.notice.settle`, `chat.retry`, `progress.observations` |
-| Managed push | `lease.stream` in addition to managed intake |
-| Deferred Mail | `mail.send`, `mail.reply`, `mail.peek`, `mail.cursor`, `mail.history`, `mail.read`, `mail.read-receipts` |
-| Reviewed recovery | `binding` and `mail.recover` on an independent operator enrollment |
+For rollback before writes resume, stop the new service and restore the earlier release with its matched backup. Reconcile native writes before rollback if traffic has resumed. Run one coordinator per installation. Keep old and new identities and snapshots separate.
 
-Each agent gateway authenticates its own callers separately. A profile selects the public service base URL, for example `https://cccc.example/team`. If you copied an agent URL ending in `/v1/plugins/cccc`, select the CCCC gateway's published base URL instead. Keep the service's native socket path in the trusted domain.
-
-Save the profile below as an owner-private `researcher.json` in `$XDG_CONFIG_HOME/houmao/cccc/profiles` or `~/.config/houmao/cccc/profiles`. Copy the public descriptor fields from the enrolled credential. Keep the referenced signing credential in a separate private directory.
-
-```json
-{
-  "schema_version": 2,
-  "agent_id": "researcher",
-  "endpoint": "https://cccc.example/team",
-  "service_id": "REPLACE_WITH_SERVICE_ID",
-  "binding_id": "researcher",
-  "group_id": "REPLACE_WITH_GROUP_ID",
-  "group_generation": "REPLACE_WITH_GROUP_GENERATION",
-  "actor_id": "REPLACE_WITH_ACTOR_ID",
-  "actor_generation": "REPLACE_WITH_ACTOR_GENERATION",
-  "credential_ref": "/absolute/private/researcher.json"
-}
-```
-
-Run `houmao-cccc --profile researcher discovery` to verify the service and binding. The service transport is version 1. The plugin SDK and operation result schema each use version 2. Native readiness requires a successful read-only IPC probe and the verified registration. A plugin entry point alone establishes installation only.
+See the [qualification procedures](../../scripts/qualification/cccc/README.md) for isolated stock IPC, installed-wheel and real-agent checks.
