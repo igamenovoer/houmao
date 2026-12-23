@@ -157,7 +157,7 @@ def test_failed_result_retains_uncertainty_without_secret_diagnostics(
     """A potentially admitted mutation is never downgraded into a retryable rejection."""
 
     helper_script(tmp_path, body)
-    response = execute_request(profile(tmp_path), ExecutionRequestV1(operation="relaunch"))
+    response = execute_request(profile(tmp_path), ExecutionRequestV1(operation="restart"))
     assert response.outcome == "indeterminate"
     assert response.admitted is None
     assert response.error_code == code
@@ -179,7 +179,7 @@ time.sleep(10)
 """,
     )
     response = execute_request(
-        profile(tmp_path, timeout_seconds=0.1), ExecutionRequestV1(operation="relaunch")
+        profile(tmp_path, timeout_seconds=0.1), ExecutionRequestV1(operation="restart")
     )
     assert response.error_code == "transport_timeout"
     assert response.outcome == "indeterminate"

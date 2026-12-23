@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
 import os
 import shlex
@@ -73,11 +74,11 @@ from houmao.project.overlay import (
     resolve_project_aware_local_roots,
     resolve_project_aware_mailbox_root,
 )
+from houmao.agents.brain_builder import BuildRequest, build_brain_home
 from houmao.agents.managed_prompt_header import (
     compose_managed_launch_prompt,
     resolve_managed_prompt_header_decision,
 )
-from houmao.agents.managed_launch_force import ManagedLaunchForceMode
 from houmao.agents.launch_policy.models import LaunchPolicyProvenance
 from houmao.agents.dsh_configuration import (
     DshEffectiveToolParams,
@@ -214,7 +215,6 @@ from .gateway_models import (
     GatewayCurrentExecutionMode,
     GatewayCurrentInstanceV1,
     GatewayDesiredConfigV1,
-    GatewayDiagnosticLoggingConfigV1,
     GatewayHost,
     GatewayJsonObject,
     GatewayPromptAdmissionPolicy,
@@ -248,12 +248,14 @@ from .gateway_storage import (
     load_gateway_current_instance,
     load_gateway_desired_config,
     load_gateway_status,
+    persist_gateway_desired_config,
+    prepare_gateway_storage,
     publish_live_gateway_env,
     read_pid_file,
     refresh_gateway_manifest_publication,
     refresh_internal_gateway_publication,
     resolve_internal_gateway_attach_contract,
-    write_gateway_desired_config,
+    write_gateway_mail_notifier_record,
     write_gateway_status,
 )
 from .hook_observation_launch import (
@@ -322,6 +324,8 @@ from houmao.agents.mailbox_runtime_models import (
 from .managed_terminal import observe_primary_tmux
 from .manifest import (
     SessionManifestRequest,
+    _session_manifest_lock,
+    _write_session_manifest_locked,
     build_session_manifest_payload,
     default_manifest_path,
     generate_session_id,
@@ -387,12 +391,13 @@ _OWNER_MAINTENANCE_GUARDED_OPERATIONS = frozenset(
     {
         "close",
         "interrupt",
-        "relaunch",
+        "restart",
         "revive_stopped_session",
         "send_input_ex",
         "send_mail_prompt",
         "send_prompt",
         "send_web_prompt",
+        "start_stopped_session",
         "stop",
     }
 )
@@ -475,6 +480,66 @@ class ResolvedRuntimeIdentity:
     agent_id: str
     tmux_session_name: str
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PreparedRuntimeSession:
+    """Persisted stopped-session artifacts produced by create or rebuild."""
+
+    agent_id: str
+    agent_name: str
+    agent_identity: str
+    tool: str
+    mode: RunMode
+    backend: BackendKind
+    gateway_mode: GatewayMode
+    role_name: str
+    brain_manifest_path: Path
+    home_path: Path
+    manifest_path: Path
+    session_root: Path
+    agent_def_dir: Path
+    tmux_session_name: str
+    registry_generation_id: str
+    lifecycle_state: Literal["stopped"]
+    stop_reason: Literal["created", "rebuilt"]
+    has_started: bool
+    launch_plan: LaunchPlan
+    registry_record: ManagedAgentRegistryRecordV3
+    memory_root: Path | None = None
+    memo_file: Path | None = None
+    pages_dir: Path | None = None
+    gateway_root: Path | None = None
+    gateway_desired_config_path: Path | None = None
+    gateway_manifest_path: Path | None = None
+    agent_identity_warnings: tuple[str, ...] = ()
+    startup_warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PreparedSessionInputs:
+    """Validated non-live launch inputs shared across create and start flows."""
+
+    manifest: dict[str, Any]
+    tool: str
+    selected_backend: BackendKind
+    selected_mode: RunMode
+    role_package: RolePackage
+    effective_runtime_root: Path
+    selected_workdir: Path
+    session_id: str
+    manifest_path: Path
+    resolved_runtime_identity: ResolvedRuntimeIdentity | None
+    resolved_agent_id: str
+    resolved_memory: AgentMemoryPaths | None
+    resolved_mailboxes: MailboxesResolvedConfig
+    resolved_gateway_defaults: BlueprintGatewayDefaults | None
+    gateway_mode: GatewayMode
+    gateway_admin_seed: GatewayLaunchSeed | None
+    launch_plan: LaunchPlan
+    registry_generation_id: str | None
+    agent_identity_warnings: tuple[str, ...]
+    startup_warnings: tuple[str, ...]
 
 
 _ExecutionParams = ParamSpec("_ExecutionParams")
@@ -754,6 +819,7 @@ class RuntimeSessionController:
     gateway_admin_seed: GatewayLaunchSeed | None = None
     registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime"
     agent_launch_authority: SessionManifestAgentLaunchAuthorityV1 | None = None
+    has_started: bool = True
     operation_warnings: tuple[str, ...] = ()
     m_tmux_binding: SessionManifestTmuxSectionV1 | None = field(default=None, repr=False)
     m_committed_tmux_binding: SessionManifestTmuxSectionV1 | None = field(
@@ -792,7 +858,11 @@ class RuntimeSessionController:
         if not self.m_stopped_revival:
             self._bind_headless_terminal()
         if isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
-            self.m_web_manifest_identity = dict(self.backend_session.state.web_identity)
+            self.m_web_manifest_identity = (
+                None
+                if self.backend_session.state.prepared is True
+                else dict(self.backend_session.state.web_identity)
+            )
             self.backend_session.set_binding_changed_callback(self._persist_web_binding_change)
 
     @property
@@ -1692,13 +1762,13 @@ class RuntimeSessionController:
             )
 
     @_execution_bound_controller
-    def relaunch(
+    def restart(
         self,
         *,
         chat_session: RelaunchChatSessionSelection | None = None,
         full: bool = False,
     ) -> SessionControlResult:
-        """Relaunch the tmux-backed managed-agent surface without rebuilding the home."""
+        """Restart an active tmux-backed managed-agent surface without rebuilding its home."""
 
         self._reset_operation_warnings()
         from houmao.agents.realm_controller.gateway_relaunch import (
@@ -1710,7 +1780,7 @@ class RuntimeSessionController:
                 self.launch_plan.tool, self.launch_plan.backend
             )
         except SessionManifestError as exc:
-            return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+            return SessionControlResult(status="error", action="restart", detail=str(exc))
         if legacy_warning is not None:
             self.operation_warnings = (*self.operation_warnings, legacy_warning)
         if self.gateway_mode == "managed" and not full and chat_session is None:
@@ -1725,14 +1795,14 @@ class RuntimeSessionController:
         except ValueError as exc:
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="restart",
                 detail=str(exc),
             )
         authority = _resolve_manifest_relaunch_authority(self)
         if authority.primary_window_index != _PRIMARY_AGENT_WINDOW_INDEX:
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="restart",
                 detail=(
                     "Manifest relaunch authority is invalid because the primary window index "
                     f"is `{authority.primary_window_index}` instead of `{_PRIMARY_AGENT_WINDOW_INDEX}`."
@@ -1743,7 +1813,7 @@ class RuntimeSessionController:
         if session_name is None or session_name.strip() != authority.tmux_session_name:
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="restart",
                 detail=(
                     "Manifest relaunch authority is stale because the controller tmux session "
                     f"`{session_name}` does not match the persisted relaunch session "
@@ -1773,7 +1843,7 @@ class RuntimeSessionController:
             ) as exc:
                 return SessionControlResult(
                     status="error",
-                    action="relaunch",
+                    action="restart",
                     detail=str(exc),
                 )
             self.launch_plan = updated_launch_plan
@@ -1783,14 +1853,15 @@ class RuntimeSessionController:
         except (OSError, ValueError, SessionManifestError, GatewayAccessError):
             _stop_hook_observation_for_controller(self)
             return SessionControlResult(
-                status="error", action="relaunch", detail="Gateway generation setup failed."
+                status="error", action="restart", detail="Gateway generation setup failed."
             )
         if result.status != "ok":
             _stop_hook_observation_for_controller(self)
             self.persist_manifest()
-            return result
+            return SessionControlResult(status="error", action="restart", detail=result.detail)
         self._adopt_terminal_receipt()
         self._bind_headless_terminal()
+        self.has_started = True
 
         try:
             _refresh_pair_launch_registration(self)
@@ -1798,7 +1869,7 @@ class RuntimeSessionController:
             self.persist_manifest()
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="restart",
                 detail=str(exc),
             )
 
@@ -1808,10 +1879,23 @@ class RuntimeSessionController:
                 self.refresh_shared_registry_record()
                 self.ensure_gateway_capability()
             except (OSError, SessionManifestError) as exc:
-                return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+                return SessionControlResult(status="error", action="restart", detail=str(exc))
         else:
             self.persist_manifest()
-        return self._finish_gateway_relaunch(result)
+        return self._finish_gateway_relaunch(
+            SessionControlResult(status="ok", action="restart", detail=result.detail),
+            action="restart",
+        )
+
+    @_execution_bound_controller
+    def start_stopped_session(
+        self,
+        *,
+        chat_session: RelaunchChatSessionSelection | None = None,
+    ) -> SessionControlResult:
+        """Start one stopped tmux-backed managed-agent runtime without rebuilding its home."""
+
+        return self._revive_stopped_session_impl(chat_session=chat_session)
 
     @_execution_bound_controller
     def revive_stopped_session(
@@ -1819,7 +1903,16 @@ class RuntimeSessionController:
         *,
         chat_session: RelaunchChatSessionSelection | None = None,
     ) -> SessionControlResult:
-        """Revive one stopped tmux-backed managed-agent runtime without rebuilding its home."""
+        """Start one stopped tmux-backed managed-agent runtime without rebuilding its home."""
+
+        return self._revive_stopped_session_impl(chat_session=chat_session)
+
+    def _revive_stopped_session_impl(
+        self,
+        *,
+        chat_session: RelaunchChatSessionSelection | None = None,
+    ) -> SessionControlResult:
+        """Execute stopped-to-active startup with first-launch semantics and failure rollback."""
 
         self._reset_operation_warnings()
         from houmao.agents.realm_controller.gateway_relaunch import (
@@ -1831,29 +1924,116 @@ class RuntimeSessionController:
                 self.launch_plan.tool, self.launch_plan.backend
             )
         except SessionManifestError as exc:
-            return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+            return SessionControlResult(status="error", action="start", detail=str(exc))
         if legacy_warning is not None:
             self.operation_warnings = (*self.operation_warnings, legacy_warning)
         if not _backend_supports_stopped_session_relaunch(self.launch_plan.backend):
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="start",
                 detail=(
                     "Stopped-session revival is only supported for local tmux-backed backends "
                     f"({sorted(_STOPPED_SESSION_RELAUNCH_BACKENDS)}), got "
                     f"{self.launch_plan.backend!r}."
                 ),
             )
+
+        previous_manifest_bytes = (
+            self.manifest_path.read_bytes() if self.manifest_path.is_file() else None
+        )
+        previous_record = (
+            load_managed_agent_record_by_agent_id(self.agent_id)
+            if self.agent_id is not None
+            else None
+        )
+        previous_has_started = self.has_started
+        previous_generation_id = self.registry_generation_id
+        previous_web_identity = (
+            dict(self.m_web_manifest_identity) if self.m_web_manifest_identity is not None else None
+        )
+        previous_launch_plan = self.launch_plan
+        previous_committed_tmux_binding = self.m_committed_tmux_binding
+        previous_tmux_session_name = self.tmux_session_name
+        gateway_attach_attempted = False
+        manifest_mutated = False
+
+        def _rollback(detail: str) -> SessionControlResult:
+            """Roll back partial startup resources, manifest, and registry state."""
+
+            published_generation = self.registry_generation_id
+            _stop_hook_observation_for_controller(self)
+            if gateway_attach_attempted and self.gateway_mode == "managed":
+                try:
+                    self._stop_gateway()
+                except (
+                    GatewayDiscoveryError,
+                    OSError,
+                    SessionManifestError,
+                    TmuxCommandError,
+                ):
+                    pass
+            _rollback_stopped_session_revival(self)
+            self.has_started = previous_has_started
+            self.registry_generation_id = previous_generation_id
+            self.m_web_manifest_identity = previous_web_identity
+            self.launch_plan = previous_launch_plan
+            self.m_committed_tmux_binding = previous_committed_tmux_binding
+            self.m_tmux_binding = previous_committed_tmux_binding
+            self.tmux_session_name = previous_tmux_session_name
+            self.m_stopped_revival = True
+            self.m_registry_handoff_generation = None
+            if manifest_mutated and previous_manifest_bytes is not None:
+                try:
+                    with _session_manifest_lock(self.manifest_path):
+                        _write_session_manifest_locked(
+                            self.manifest_path,
+                            json.loads(previous_manifest_bytes.decode("utf-8")),
+                        )
+                except (OSError, ValueError, SessionManifestError) as restore_exc:
+                    self._record_registry_warning(
+                        "Failed to restore previous session manifest after startup failure",
+                        restore_exc,
+                    )
+            if self.agent_id is not None and published_generation != previous_generation_id:
+                try:
+                    if previous_record is not None:
+                        publish_live_agent_record(
+                            previous_record,
+                            expected_generation_id=published_generation,
+                        )
+                    elif published_generation is not None:
+                        remove_live_agent_record(
+                            self.agent_id,
+                            generation_id=published_generation,
+                        )
+                except (OSError, SessionManifestError) as restore_exc:
+                    self._record_registry_warning(
+                        "Failed to restore previous registry record after startup failure",
+                        restore_exc,
+                    )
+            return SessionControlResult(status="error", action="start", detail=detail)
+
         try:
-            effective_chat_session = _resolve_relaunch_chat_session_selection(
-                controller=self,
-                requested=chat_session,
-            )
+            if chat_session is not None:
+                effective_chat_session = _resolve_relaunch_chat_session_selection(
+                    controller=self,
+                    requested=chat_session,
+                )
+            elif not self.has_started:
+                effective_chat_session = _resolve_relaunch_chat_session_selection(
+                    controller=self,
+                    requested=RelaunchChatSessionSelection(mode="new"),
+                )
+            else:
+                effective_chat_session = _resolve_relaunch_chat_session_selection(
+                    controller=self,
+                    requested=None,
+                )
         except ValueError as exc:
             _rollback_stopped_session_revival(self)
             return SessionControlResult(
                 status="error",
-                action="relaunch",
+                action="start",
                 detail=str(exc),
             )
 
@@ -1877,12 +2057,7 @@ class RuntimeSessionController:
                 SessionManifestError,
                 ValueError,
             ) as exc:
-                _rollback_stopped_session_revival(self)
-                return SessionControlResult(
-                    status="error",
-                    action="relaunch",
-                    detail=str(exc),
-                )
+                return _rollback(str(exc))
             self.launch_plan = updated_launch_plan
 
         if isinstance(self.backend_session, HeadlessInteractiveSession):
@@ -1893,42 +2068,40 @@ class RuntimeSessionController:
                 self._adopt_terminal_receipt()
                 self._bind_headless_terminal()
             except (BackendExecutionError, TmuxCommandError) as exc:
-                _stop_hook_observation_for_controller(self)
-                _rollback_stopped_session_revival(self)
-                return SessionControlResult(status="error", action="relaunch", detail=str(exc))
+                return _rollback(str(exc))
 
         try:
             result = _relaunch_backend_session(self, chat_session=effective_chat_session)
         except (OSError, ValueError, SessionManifestError, GatewayAccessError):
-            _stop_hook_observation_for_controller(self)
-            _rollback_stopped_session_revival(self)
-            return SessionControlResult(
-                status="error", action="relaunch", detail="Gateway generation setup failed."
-            )
+            return _rollback("Gateway generation setup failed.")
+        except (BackendExecutionError, TmuxCommandError) as exc:
+            return _rollback(str(exc))
         if result.status != "ok":
-            _stop_hook_observation_for_controller(self)
-            _rollback_stopped_session_revival(self)
-            return result
+            return _rollback(result.detail)
         self._adopt_terminal_receipt()
         self._bind_headless_terminal()
         self.m_stopped_revival = False
+        self.has_started = True
 
         try:
+            manifest_mutated = True
             self.persist_manifest(refresh_registry=False)
             if isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
                 self.refresh_shared_registry_record()
             self.ensure_gateway_capability()
             _refresh_pair_launch_registration(self)
-        except (OSError, SessionManifestError) as exc:
-            _rollback_stopped_session_revival(self)
-            return SessionControlResult(
-                status="error",
-                action="relaunch",
-                detail=str(exc),
-            )
+            self.persist_manifest()
+        except (OSError, SessionManifestError, TmuxCommandError) as exc:
+            return _rollback(str(exc))
 
-        self.persist_manifest()
-        return self._finish_gateway_relaunch(result)
+        gateway_attach_attempted = True
+        gateway_result = self._finish_gateway_relaunch(
+            SessionControlResult(status="ok", action="start", detail=result.detail),
+            action="start",
+        )
+        if gateway_result.status != "ok":
+            return _rollback(gateway_result.detail)
+        return gateway_result
 
     def _recover_original_gateway(self) -> SessionControlResult | None:
         """Recover a dead listener only under verified original body and provider authority."""
@@ -1952,24 +2125,27 @@ class RuntimeSessionController:
                 tui_tracking_timing_overrides=None,
             )
             if result.status != "ok":
-                return SessionControlResult(status="error", action="relaunch", detail=result.detail)
+                return SessionControlResult(status="error", action="restart", detail=result.detail)
             self.gateway_host, self.gateway_port = result.gateway_host, result.gateway_port
             self.refresh_shared_registry_record()
             return SessionControlResult(
                 status="ok",
-                action="relaunch",
+                action="restart",
                 detail="Gateway recovered with the verified original body, generation and registration.",
             )
 
-    def _finish_gateway_relaunch(self, result: SessionControlResult) -> SessionControlResult:
+    def _finish_gateway_relaunch(
+        self,
+        result: SessionControlResult,
+        *,
+        action: Literal["start", "restart"] = "restart",
+    ) -> SessionControlResult:
         """Start the successor generation's required listener after publishing its authority."""
 
         if self.gateway_mode == "managed":
             gateway = self._start_gateway()
             if gateway.status != "ok":
-                return SessionControlResult(
-                    status="error", action="relaunch", detail=gateway.detail
-                )
+                return SessionControlResult(status="error", action=action, detail=gateway.detail)
         return result
 
     @_execution_bound_controller
@@ -1999,6 +2175,7 @@ class RuntimeSessionController:
                 registry_launch_authority=self.registry_launch_authority,
                 agent_launch_authority=self.agent_launch_authority,
                 tmux_binding=self.m_tmux_binding,
+                has_started=self.has_started,
             )
         )
         committed = write_session_manifest(
@@ -2014,7 +2191,10 @@ class RuntimeSessionController:
             ),
         )
         if isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
-            self.m_web_manifest_identity = dict(committed.payload["backend_state"]["web_identity"])
+            raw_web_identity = committed.payload["backend_state"].get("web_identity")
+            self.m_web_manifest_identity = (
+                dict(raw_web_identity) if isinstance(raw_web_identity, dict) else None
+            )
         if self.m_tmux_binding is not None:
             self.m_committed_tmux_binding = self.m_tmux_binding
             self.agent_launch_authority = parse_session_manifest_payload(
@@ -2380,95 +2560,334 @@ def _managed_prompt_header_enabled_from_brain_manifest(manifest: dict[str, Any])
     return raw_enabled
 
 
-@_execution_scoped_start
-def start_runtime_session(
+def build_prepared_backend_state(
+    *,
+    launch_plan: LaunchPlan,
+    role_name: str,
+    session_id: str,
+    generation_id: str,
+    tmux_session_name: str,
+    tmux_socket_path: str,
+    preserved_headless: dict[str, Any] | None = None,
+) -> GatewayJsonObject:
+    """Build non-live prepared ``backend_state`` for any stopped-revival-capable backend."""
+
+    backend = launch_plan.backend
+    if backend not in _STOPPED_SESSION_RELAUNCH_BACKENDS:
+        raise SessionManifestError(
+            "Prepared backend state is only supported for local tmux-backed backends "
+            f"({sorted(_STOPPED_SESSION_RELAUNCH_BACKENDS)}), got {backend!r}."
+        )
+    if backend == "local_interactive":
+        return {
+            "prepared": True,
+            "turn_index": 0,
+            "role_bootstrap_applied": False,
+            "working_directory": str(launch_plan.working_directory),
+            "tmux_session_name": tmux_session_name,
+            "tmux_window_name": None,
+            "tmux_window_id": None,
+            "tmux_pane_id": None,
+        }
+    if backend in {
+        "codex_headless",
+        "claude_headless",
+        "kimi_headless",
+        "dsh_headless",
+        "hermes_headless",
+    }:
+        return {
+            "prepared": True,
+            "session_id": (
+                preserved_headless.get("session_id") if preserved_headless is not None else None
+            ),
+            "turn_index": (
+                int(preserved_headless.get("turn_index", 0))
+                if preserved_headless is not None
+                else 0
+            ),
+            "role_bootstrap_applied": (
+                bool(preserved_headless.get("role_bootstrap_applied", False))
+                if preserved_headless is not None
+                else False
+            ),
+            "working_directory": str(launch_plan.working_directory),
+            "tmux_session_name": tmux_session_name,
+            "tmux_window_name": None,
+            "tmux_window_id": None,
+            "tmux_pane_id": None,
+            "resume_selection_kind": "none",
+            "resume_selection_value": None,
+        }
+    if backend == "codex_app_server_tui":
+        return cast(
+            GatewayJsonObject,
+            CodexAppServerTuiSessionState(
+                runtime_session_id=session_id,
+                generation_id=generation_id,
+                tmux_session_name=tmux_session_name,
+                tmux_socket_path=tmux_socket_path,
+                home=str(launch_plan.home_path.resolve()),
+                working_directory=str(launch_plan.working_directory.resolve()),
+                prepared=True,
+            ).to_payload(),
+        )
+    if backend == "hermes_tui":
+        return cast(
+            GatewayJsonObject,
+            HermesTuiSessionState(
+                session_name=tmux_session_name,
+                tmux_socket_path=tmux_socket_path,
+                home=str(launch_plan.home_path.resolve()),
+                working_directory=str(launch_plan.working_directory.resolve()),
+                prepared=True,
+            ).to_payload(),
+        )
+    if backend == "dsh_web":
+        return cast(
+            GatewayJsonObject,
+            DshWebSessionState(
+                origin="",
+                web_identity={},
+                bootstrap_path="",
+                cookie_path="",
+                control_path="",
+                supervisor_pid=0,
+                supervisor_birth_token="",
+                tmux_session_name=tmux_session_name,
+                evidence_path="",
+                working_directory=str(launch_plan.working_directory.resolve()),
+                turn_index=0,
+                role_name=role_name,
+                prepared=True,
+            ).to_payload(),
+        )
+    if backend == "kimi_web":
+        return cast(
+            GatewayJsonObject,
+            KimiWebSessionState(
+                origin="",
+                web_identity={},
+                bootstrap_path="",
+                cookie_path=str(launch_plan.home_path.resolve() / "server.token"),
+                control_path="",
+                supervisor_pid=0,
+                supervisor_birth_token="",
+                tmux_session_name=tmux_session_name,
+                evidence_path="",
+                working_directory=str(launch_plan.working_directory.resolve()),
+                native_pid=0,
+                native_birth_token="",
+                turn_index=0,
+                role_name=role_name,
+                prepared=True,
+            ).to_payload(),
+        )
+    return cast(
+        GatewayJsonObject,
+        ManagedServiceSessionState(
+            runtime_session_id=session_id,
+            generation_id=generation_id,
+            tmux_session_name=tmux_session_name,
+            working_directory=str(launch_plan.working_directory.resolve()),
+            prepared=True,
+        ).to_payload(),
+    )
+
+
+def _seed_mail_notifier_appendix(
+    *,
+    paths: GatewayPaths,
+    mailboxes: MailboxesResolvedConfig,
+    appendix_text: str,
+) -> None:
+    """Persist an optional launch-profile mail-notifier appendix into gateway storage."""
+
+    paths.gateway_root.mkdir(parents=True, exist_ok=True)
+    for channel in ("offline", "online"):
+        binding = mailboxes.binding_for(channel)
+        if binding is not None:
+            scope_key = json.dumps(
+                [binding.agent_id, channel, binding.binding_id],
+                separators=(",", ":"),
+            )
+            write_gateway_mail_notifier_record(
+                paths.queue_path,
+                scope_key=scope_key,
+                appendix_text=appendix_text,
+            )
+
+
+def _validate_gateway_options_for_session(
+    *,
+    gateway_mode: GatewayMode,
+    gateway_host: str | None,
+    gateway_port: int | None,
+    gateway_execution_mode_override: GatewayCurrentExecutionMode | None,
+    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None,
+    gateway_plugins: GatewayPluginConfiguration | None,
+    gateway_plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
+    gateway_access_config: GatewayDeployment | None,
+    gateway_admin_seed: GatewayLaunchSeed | None = None,
+    mail_notifier_appendix_text: str | None = None,
+    retained_deployment: GatewayDeployment | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+) -> None:
+    """Validate gateway listener, plugin, deployment, and bare-mode constraints."""
+
+    if gateway_mode == "bare":
+        if gateway_host is not None or gateway_port is not None:
+            raise SessionManifestError(
+                "Gateway host or port overrides require launch-time gateway attach."
+            )
+        if gateway_execution_mode_override is not None:
+            raise SessionManifestError(
+                "Gateway execution-mode overrides require launch-time gateway attach."
+            )
+        if gateway_plugins is not None or gateway_plugin_config_overrides:
+            raise SessionManifestError(
+                "Gateway plugin selections require launch-time gateway attach."
+            )
+        if gateway_access_config is not None:
+            raise SessionManifestError(
+                "Gateway deployment settings require launch-time gateway attach."
+            )
+        if (
+            gateway_tui_tracking_timing_overrides is not None
+            and gateway_tui_tracking_timing_overrides.has_values()
+        ):
+            raise SessionManifestError(
+                "Gateway TUI tracking timing overrides require launch-time gateway attach."
+            )
+        if mail_notifier_appendix_text is not None:
+            raise SessionManifestError(
+                "Gateway mail-notifier appendix requires a managed gateway session."
+            )
+        return
+
+    deployment = gateway_access_config if gateway_access_config is not None else retained_deployment
+    if deployment is not None and (
+        (gateway_host is not None and gateway_host != deployment.bind_host)
+        or (gateway_port is not None and gateway_port != deployment.bind_port)
+    ):
+        raise SessionManifestError(
+            "Gateway listener overrides conflict with the selected access configuration."
+        )
+    if gateway_host is not None and gateway_host not in {"127.0.0.1", "0.0.0.0"}:
+        raise SessionManifestError("Gateway host must resolve to exactly '127.0.0.1' or '0.0.0.0'.")
+    if gateway_port is not None and (gateway_port < 0 or gateway_port > 65535):
+        raise SessionManifestError("Gateway port must be between 1 and 65535.")
+    effective_host = (
+        deployment.bind_host
+        if deployment is not None
+        else (
+            gateway_host
+            or (blueprint_gateway_defaults.host if blueprint_gateway_defaults is not None else None)
+        )
+    )
+    if effective_host == "0.0.0.0" and deployment is None:
+        raise SessionManifestError(
+            "An all-interface gateway requires explicit access configuration."
+        )
+    del gateway_admin_seed
+
+
+def _prepare_non_live_session_inputs(
     *,
     agent_def_dir: Path,
     brain_manifest_path: Path,
     role_name: str | None,
-    runtime_root: Path | None = None,
-    project_overlay_dir: Path | None = None,
-    shared_runtime_root: Path | None = None,
-    shared_mailbox_root: Path | None = None,
-    private_workspace_root: Path | None = None,
-    jobs_root: Path | None = None,
-    memory_paths: AgentMemoryPaths | None = None,
-    backend: BackendKind | None = None,
-    mode: RunMode | None = None,
-    working_directory: Path | None = None,
-    api_base_url: str = "http://localhost:9889",
-    cao_profile_store_dir: Path | None = None,
-    agent_identity: str | None = None,
-    agent_name: str | None = None,
-    agent_id: str | None = None,
-    agent_id_mode: AgentIdMode | None = None,
-    cao_parsing_mode: CaoParsingMode | None = None,
-    mailboxes: MailboxesDeclarativeConfig | None = None,
-    mailbox_transport: str | None = None,
-    mailbox_root: Path | None = None,
-    mailbox_account_dir: Path | None = None,
-    mailbox_principal_id: str | None = None,
-    mailbox_address: str | None = None,
-    mailbox_stalwart_base_url: str | None = None,
-    mailbox_stalwart_jmap_url: str | None = None,
-    mailbox_stalwart_management_url: str | None = None,
-    mailbox_stalwart_login_identity: str | None = None,
-    headless_display_style: HeadlessDisplayStyle | None = None,
-    headless_display_detail: HeadlessDisplayDetail | None = None,
-    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
-    gateway_auto_attach: bool = True,
-    gateway_host: str | None = None,
-    gateway_port: int | None = None,
-    gateway_execution_mode_override: GatewayCurrentExecutionMode | None = None,
-    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None = None,
-    gateway_plugins: GatewayPluginConfiguration | None = None,
-    gateway_admin_seed: GatewayLaunchSeed | None = None,
-    gateway_access_config: GatewayDeployment | None = None,
-    tmux_session_name: str | None = None,
-    resolved_tmux_server: ResolvedTmuxServer | None = None,
-    default_tmux_session_name: str | None = None,
-    launch_env_overrides: dict[str, str] | None = None,
-    managed_force_mode: ManagedLaunchForceMode | None = None,
-    registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime",
-    publish_external_startup: Callable[[RuntimeSessionController], None] | None = None,
-) -> RuntimeSessionController:
-    """Start a new runtime session and persist its session manifest."""
+    runtime_root: Path | None,
+    project_overlay_dir: Path | None,
+    shared_runtime_root: Path | None,
+    shared_mailbox_root: Path | None,
+    private_workspace_root: Path | None,
+    memory_paths: AgentMemoryPaths | None,
+    backend: BackendKind | None,
+    mode: RunMode | None,
+    working_directory: Path | None,
+    api_base_url: str,
+    agent_identity: str | None,
+    agent_name: str | None,
+    agent_id: str | None,
+    agent_id_mode: AgentIdMode | None,
+    cao_parsing_mode: CaoParsingMode | None,
+    mailboxes: MailboxesDeclarativeConfig | None,
+    mailbox_transport: str | None,
+    mailbox_root: Path | None,
+    mailbox_account_dir: Path | None,
+    mailbox_principal_id: str | None,
+    mailbox_address: str | None,
+    mailbox_stalwart_base_url: str | None,
+    mailbox_stalwart_jmap_url: str | None,
+    mailbox_stalwart_management_url: str | None,
+    mailbox_stalwart_login_identity: str | None,
+    headless_display_style: HeadlessDisplayStyle | None,
+    headless_display_detail: HeadlessDisplayDetail | None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None,
+    gateway_auto_attach: bool,
+    gateway_host: str | None,
+    gateway_port: int | None,
+    gateway_execution_mode_override: GatewayCurrentExecutionMode | None,
+    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None,
+    gateway_plugins: GatewayPluginConfiguration | None,
+    gateway_admin_seed: GatewayLaunchSeed | None,
+    gateway_access_config: GatewayDeployment | None,
+    mail_notifier_appendix_text: str | None,
+    tmux_session_name: str | None,
+    launch_env_overrides: dict[str, str] | None,
+    require_revivable_backend: bool,
+    reject_existing_registry_states: frozenset[str],
+    probe_tmux: bool,
+) -> _PreparedSessionInputs:
+    """Validate and assemble non-live launch inputs shared by create and start."""
 
     if backend == "houmao_server_rest":
         raise SessionManifestError(
             "backend='houmao_server_rest' is retired. Use maintained local/headless "
             "manager workflows or `houmao-passive-server` API-managed launches instead."
         )
-    if publish_external_startup is not None and registry_launch_authority != "external":
-        raise SessionManifestError(
-            "External startup publication requires external registry authority."
+    gateway_mode: GatewayMode = "managed" if gateway_auto_attach else "bare"
+    if gateway_mode == "bare":
+        _validate_gateway_options_for_session(
+            gateway_mode=gateway_mode,
+            gateway_host=gateway_host,
+            gateway_port=gateway_port,
+            gateway_execution_mode_override=gateway_execution_mode_override,
+            gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+            gateway_plugins=gateway_plugins,
+            gateway_access_config=gateway_access_config,
+            gateway_admin_seed=gateway_admin_seed,
+            mail_notifier_appendix_text=mail_notifier_appendix_text,
         )
-    if (gateway_host is not None or gateway_port is not None) and not gateway_auto_attach:
-        raise SessionManifestError(
-            "Gateway host or port overrides require launch-time gateway attach."
-        )
-    if gateway_execution_mode_override is not None and not gateway_auto_attach:
-        raise SessionManifestError(
-            "Gateway execution-mode overrides require launch-time gateway attach."
-        )
-    if gateway_plugins is not None and not gateway_auto_attach:
-        raise SessionManifestError("Gateway plugin selections require launch-time gateway attach.")
-    if gateway_access_config is not None and not gateway_auto_attach:
-        raise SessionManifestError(
-            "Gateway deployment settings require launch-time gateway attach."
-        )
-    if (
-        gateway_tui_tracking_timing_overrides is not None
-        and gateway_tui_tracking_timing_overrides.has_values()
-        and not gateway_auto_attach
-    ):
-        raise SessionManifestError(
-            "Gateway TUI tracking timing overrides require launch-time gateway attach."
-        )
-
     manifest = load_brain_manifest(brain_manifest_path)
     tool = str(manifest.get("inputs", {}).get("tool", ""))
-    selected_backend = resolve_run_mode(tool, mode=mode, backend=backend).backend
+    selected_resolution = resolve_run_mode(tool, mode=mode, backend=backend)
+    selected_backend = selected_resolution.backend
+    selected_mode = selected_resolution.mode
+    if require_revivable_backend and not _backend_supports_stopped_session_relaunch(
+        selected_backend
+    ):
+        raise SessionManifestError(
+            "Non-starting session creation is only supported for local tmux-backed backends "
+            f"({sorted(_STOPPED_SESSION_RELAUNCH_BACKENDS)}), got {selected_backend!r}."
+        )
+    resolved_gateway_defaults = blueprint_gateway_defaults or _gateway_defaults_from_brain_manifest(
+        manifest,
+        source=str(brain_manifest_path),
+    )
+    _validate_gateway_options_for_session(
+        gateway_mode=gateway_mode,
+        gateway_host=gateway_host,
+        gateway_port=gateway_port,
+        gateway_execution_mode_override=gateway_execution_mode_override,
+        gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+        gateway_plugins=gateway_plugins,
+        gateway_access_config=gateway_access_config,
+        gateway_admin_seed=gateway_admin_seed,
+        mail_notifier_appendix_text=mail_notifier_appendix_text,
+        blueprint_gateway_defaults=resolved_gateway_defaults,
+    )
     if tool == "hermes":
         if manifest.get("runtime", {}).get("hermes_profile") is None:
             raise LaunchPlanError(
@@ -2484,10 +2903,6 @@ def start_runtime_session(
             raise LaunchPlanError("Kimi Web brain manifest is missing runtime.launch_executable.")
         validate_kimi_web_launch_version(executable=executable)
     preflight_launch_permissions(manifest, backend=selected_backend)
-    resolved_gateway_defaults = blueprint_gateway_defaults or _gateway_defaults_from_brain_manifest(
-        manifest,
-        source=str(brain_manifest_path),
-    )
     resolved_role_name = role_name.strip() if role_name is not None and role_name.strip() else None
     if resolved_role_name is None:
         role_package = RolePackage(
@@ -2562,9 +2977,35 @@ def start_runtime_session(
             requested_agent_id=agent_id,
             requested_agent_id_mode=agent_id_mode,
             requested_tmux_session_name=tmux_session_name,
-            default_tmux_session_name=default_tmux_session_name,
+            probe_tmux=probe_tmux,
         )
         agent_identity_warnings = resolved_runtime_identity.warnings
+        existing_any = load_managed_agent_record_by_agent_id(resolved_runtime_identity.agent_id)
+        if (
+            existing_any is not None
+            and existing_any.lifecycle.state in reject_existing_registry_states
+        ):
+            if existing_any.lifecycle.state == "stopped":
+                raise SessionManifestError(
+                    f"Managed agent `{resolved_runtime_identity.agent_id}` already exists in "
+                    "state `stopped`. Use `houmao-mgr project agents rebuild --agent-id "
+                    f"{resolved_runtime_identity.agent_id}` and "
+                    f"`houmao-mgr agents single --agent-id {resolved_runtime_identity.agent_id} start`, "
+                    f"or remove it with `houmao-mgr agents single --agent-id "
+                    f"{resolved_runtime_identity.agent_id} remove --purge` first."
+                )
+            if existing_any.lifecycle.state == "active":
+                raise SessionManifestError(
+                    f"Managed agent `{resolved_runtime_identity.agent_id}` already exists in "
+                    "state `active`. Stop and rebuild it, or run `houmao-mgr agents single "
+                    f"--agent-id {resolved_runtime_identity.agent_id} remove --force --purge` first."
+                )
+            raise SessionManifestError(
+                f"Managed agent `{resolved_runtime_identity.agent_id}` already exists in "
+                f"state `{existing_any.lifecycle.state}`. Remove it with "
+                f"`houmao-mgr agents single --agent-id {resolved_runtime_identity.agent_id} "
+                "remove --purge` before reusing that agent_id."
+            )
         existing_record = resolve_live_agent_record_by_agent_id(resolved_runtime_identity.agent_id)
         if (
             existing_record is not None
@@ -2598,7 +3039,12 @@ def start_runtime_session(
                 .agent_id
             )
 
-    _ = jobs_root
+    resolved_agent_id = (
+        resolved_runtime_identity.agent_id if resolved_runtime_identity else non_tmux_agent_id
+    )
+    if resolved_agent_id is None:
+        raise SessionManifestError("New agent creation did not resolve its required identity")
+
     resolved_memory = memory_paths
     if selected_backend in _TMUX_BACKED_BACKENDS and resolved_runtime_identity is not None:
         if resolved_memory is None:
@@ -2638,11 +3084,6 @@ def start_runtime_session(
         )
     )
     try:
-        resolved_agent_id = (
-            resolved_runtime_identity.agent_id if resolved_runtime_identity else non_tmux_agent_id
-        )
-        if resolved_agent_id is None:
-            raise SessionManifestError("New agent creation did not resolve its required identity")
         resolved_mailboxes = resolve_effective_mailboxes_config(
             declared_config=declared_mailboxes,
             agent_id=resolved_agent_id,
@@ -2687,10 +3128,7 @@ def start_runtime_session(
         if selected_backend in _TMUX_BACKED_BACKENDS
         else launch_plan.metadata,
     )
-    launch_plan = _launch_plan_with_memory(
-        launch_plan,
-        memory=resolved_memory,
-    )
+    launch_plan = _launch_plan_with_memory(launch_plan, memory=resolved_memory)
     launch_plan = _launch_plan_with_transient_env_overrides(
         launch_plan,
         env_overrides=launch_env_overrides,
@@ -2732,18 +3170,11 @@ def start_runtime_session(
         style=headless_display_style,
         detail=headless_display_detail,
     )
-    if managed_force_mode is not None:
-        launch_plan = replace(
-            launch_plan,
-            metadata={
-                **launch_plan.metadata,
-                "managed_force_mode": managed_force_mode,
-            },
-        )
 
     registry_generation_id = (
         new_registry_generation_id() if selected_backend in _TMUX_BACKED_BACKENDS else None
     )
+    resolved_admin_seed = gateway_admin_seed
     if registry_generation_id is not None:
         assert launch_plan.execution_binding is not None
         startup.watch_registry_publication(
@@ -2751,14 +3182,14 @@ def start_runtime_session(
             manifest_path=manifest_path,
             generation_id=registry_generation_id,
         )
-        gateway_admin_seed = gateway_admin_seed or GatewayLaunchSeed()
+        resolved_admin_seed = resolved_admin_seed or GatewayLaunchSeed()
         provision_gateway_generation(
             binding=launch_plan.execution_binding,
             agent_id=resolved_agent_id,
             generation_id=registry_generation_id,
-            seed=gateway_admin_seed,
+            seed=resolved_admin_seed,
         )
-    elif gateway_admin_seed is not None:
+    elif resolved_admin_seed is not None:
         raise SessionManifestError(
             "Gateway admin seeding requires a managed gateway-capable backend."
         )
@@ -2781,23 +3212,1054 @@ def start_runtime_session(
             session_id=session_id,
             generation=registry_generation_id,
         )
-    hook_observation_root = manifest_path.parent
-    launch_plan = persist_runtime_launch_inputs(launch_plan, session_root=hook_observation_root)
+    launch_plan = persist_runtime_launch_inputs(launch_plan, session_root=manifest_path.parent)
+    return _PreparedSessionInputs(
+        manifest=manifest,
+        tool=tool,
+        selected_backend=selected_backend,
+        selected_mode=selected_mode,
+        role_package=role_package,
+        effective_runtime_root=effective_runtime_root,
+        selected_workdir=selected_workdir,
+        session_id=session_id,
+        manifest_path=manifest_path,
+        resolved_runtime_identity=resolved_runtime_identity,
+        resolved_agent_id=resolved_agent_id,
+        resolved_memory=resolved_memory,
+        resolved_mailboxes=resolved_mailboxes,
+        resolved_gateway_defaults=resolved_gateway_defaults,
+        gateway_mode=gateway_mode,
+        gateway_admin_seed=resolved_admin_seed,
+        launch_plan=launch_plan,
+        registry_generation_id=registry_generation_id,
+        agent_identity_warnings=agent_identity_warnings,
+        startup_warnings=startup_warnings,
+    )
+
+
+@_execution_scoped_start
+def prepare_runtime_session(
+    *,
+    agent_def_dir: Path,
+    brain_manifest_path: Path,
+    role_name: str | None,
+    runtime_root: Path | None = None,
+    project_overlay_dir: Path | None = None,
+    shared_runtime_root: Path | None = None,
+    shared_mailbox_root: Path | None = None,
+    private_workspace_root: Path | None = None,
+    memory_paths: AgentMemoryPaths | None = None,
+    backend: BackendKind | None = None,
+    mode: RunMode | None = None,
+    working_directory: Path | None = None,
+    agent_identity: str | None = None,
+    agent_name: str | None = None,
+    agent_id: str | None = None,
+    agent_id_mode: AgentIdMode | None = None,
+    mailboxes: MailboxesDeclarativeConfig | None = None,
+    mailbox_transport: str | None = None,
+    mailbox_root: Path | None = None,
+    mailbox_account_dir: Path | None = None,
+    mailbox_principal_id: str | None = None,
+    mailbox_address: str | None = None,
+    mailbox_stalwart_base_url: str | None = None,
+    mailbox_stalwart_jmap_url: str | None = None,
+    mailbox_stalwart_management_url: str | None = None,
+    mailbox_stalwart_login_identity: str | None = None,
+    headless_display_style: HeadlessDisplayStyle | None = None,
+    headless_display_detail: HeadlessDisplayDetail | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+    gateway_auto_attach: bool = True,
+    gateway_host: str | None = None,
+    gateway_port: int | None = None,
+    gateway_execution_mode_override: GatewayCurrentExecutionMode | None = None,
+    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None = None,
+    gateway_plugins: GatewayPluginConfiguration | None = None,
+    gateway_admin_seed: GatewayLaunchSeed | None = None,
+    gateway_access_config: GatewayDeployment | None = None,
+    mail_notifier_appendix_text: str | None = None,
+    tmux_session_name: str | None = None,
+    resolved_tmux_server: ResolvedTmuxServer | None = None,
+    registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime",
+) -> PreparedRuntimeSession:
+    """Materialize a stopped runtime session and registry record without starting processes."""
+
+    del resolved_tmux_server
+    prepared = _prepare_non_live_session_inputs(
+        agent_def_dir=agent_def_dir,
+        brain_manifest_path=brain_manifest_path,
+        role_name=role_name,
+        runtime_root=runtime_root,
+        project_overlay_dir=project_overlay_dir,
+        shared_runtime_root=shared_runtime_root,
+        shared_mailbox_root=shared_mailbox_root,
+        private_workspace_root=private_workspace_root,
+        memory_paths=memory_paths,
+        backend=backend,
+        mode=mode,
+        working_directory=working_directory,
+        api_base_url="",
+        agent_identity=agent_identity,
+        agent_name=agent_name,
+        agent_id=agent_id,
+        agent_id_mode=agent_id_mode,
+        cao_parsing_mode=None,
+        mailboxes=mailboxes,
+        mailbox_transport=mailbox_transport,
+        mailbox_root=mailbox_root,
+        mailbox_account_dir=mailbox_account_dir,
+        mailbox_principal_id=mailbox_principal_id,
+        mailbox_address=mailbox_address,
+        mailbox_stalwart_base_url=mailbox_stalwart_base_url,
+        mailbox_stalwart_jmap_url=mailbox_stalwart_jmap_url,
+        mailbox_stalwart_management_url=mailbox_stalwart_management_url,
+        mailbox_stalwart_login_identity=mailbox_stalwart_login_identity,
+        headless_display_style=headless_display_style,
+        headless_display_detail=headless_display_detail,
+        blueprint_gateway_defaults=blueprint_gateway_defaults,
+        gateway_auto_attach=gateway_auto_attach,
+        gateway_host=gateway_host,
+        gateway_port=gateway_port,
+        gateway_execution_mode_override=gateway_execution_mode_override,
+        gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+        gateway_plugins=gateway_plugins,
+        gateway_admin_seed=gateway_admin_seed,
+        gateway_access_config=gateway_access_config,
+        mail_notifier_appendix_text=mail_notifier_appendix_text,
+        tmux_session_name=tmux_session_name,
+        launch_env_overrides=None,
+        require_revivable_backend=True,
+        reject_existing_registry_states=frozenset({"active", "stopped", "retired"}),
+        probe_tmux=False,
+    )
+    startup = current_runtime_startup()
+    assert startup is not None
+    assert prepared.resolved_runtime_identity is not None
+    assert prepared.registry_generation_id is not None
+
+    planned_tmux_session_name = prepared.resolved_runtime_identity.tmux_session_name
+    socket_path = (
+        prepared.launch_plan.execution_binding.tmux_socket
+        if prepared.launch_plan.execution_binding is not None
+        and prepared.launch_plan.execution_binding.tmux_socket is not None
+        else validate_tmux_socket_path(
+            str(prepared.launch_plan.metadata.get("tmux_socket_path") or capture_tmux_socket_path())
+        )
+    )
+    tmux_binding = SessionManifestTmuxSectionV1(
+        session_name=planned_tmux_session_name,
+        socket_path=socket_path,
+        server_allow_start=current_tmux_allow_start(),
+        primary_window_role=(
+            "supervisor_logs"
+            if prepared.selected_mode in {"service", "web"}
+            else "managed_agent_surface"
+        ),
+        primary_window_name=None,
+        primary_window_id=None,
+        primary_pane_id=None,
+    )
+    backend_state = build_prepared_backend_state(
+        launch_plan=prepared.launch_plan,
+        role_name=prepared.role_package.role_name,
+        session_id=prepared.session_id,
+        generation_id=prepared.registry_generation_id,
+        tmux_session_name=planned_tmux_session_name,
+        tmux_socket_path=socket_path,
+    )
+    manifest_payload = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=prepared.launch_plan,
+            role_name=prepared.role_package.role_name,
+            brain_manifest_path=brain_manifest_path.resolve(),
+            backend_state=backend_state,
+            gateway_mode=prepared.gateway_mode,
+            agent_name=prepared.resolved_runtime_identity.agent_name,
+            agent_id=prepared.resolved_agent_id,
+            tmux_session_name=planned_tmux_session_name,
+            session_id=prepared.session_id,
+            memory_root=(
+                prepared.resolved_memory.memory_root
+                if prepared.resolved_memory is not None
+                else None
+            ),
+            memo_file=(
+                prepared.resolved_memory.memo_file if prepared.resolved_memory is not None else None
+            ),
+            pages_dir=(
+                prepared.resolved_memory.pages_dir if prepared.resolved_memory is not None else None
+            ),
+            agent_def_dir=agent_def_dir.resolve(),
+            registry_generation_id=prepared.registry_generation_id,
+            gateway_admin_seed=prepared.gateway_admin_seed,
+            registry_launch_authority=registry_launch_authority,
+            tmux_binding=tmux_binding,
+            has_started=False,
+        )
+    )
+    write_session_manifest(prepared.manifest_path, manifest_payload)
+
+    gateway_paths: GatewayPaths | None = None
+    if prepared.gateway_mode == "managed":
+        if gateway_access_config is not None:
+            save_gateway_deployment(prepared.manifest_path, gateway_access_config)
+        effective_host_override = (
+            gateway_access_config.bind_host if gateway_access_config is not None else gateway_host
+        )
+        effective_port_override = (
+            gateway_access_config.bind_port if gateway_access_config is not None else gateway_port
+        )
+        gateway_paths = prepare_gateway_storage(
+            manifest_path=prepared.manifest_path,
+            backend=prepared.selected_backend,
+            tool=prepared.tool,
+            session_id=prepared.session_id,
+            tmux_session_name=planned_tmux_session_name,
+            working_directory=prepared.selected_workdir,
+            agent_def_dir=agent_def_dir.resolve(),
+            host_override=effective_host_override,
+            port_override=effective_port_override,
+            execution_mode_override=gateway_execution_mode_override,
+            tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+            plugin_config=gateway_plugins,
+            blueprint_gateway_defaults=prepared.resolved_gateway_defaults,
+        )
+        if mail_notifier_appendix_text is not None:
+            _seed_mail_notifier_appendix(
+                paths=gateway_paths,
+                mailboxes=prepared.resolved_mailboxes,
+                appendix_text=mail_notifier_appendix_text,
+            )
+
+    stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
+    registry_record = ManagedAgentRegistryRecordV3(
+        mode=prepared.selected_mode,
+        agent_name=canonicalize_registry_agent_name(prepared.resolved_runtime_identity.agent_name),
+        execution_binding=prepared.launch_plan.execution_binding,
+        agent_id=prepared.resolved_agent_id,
+        generation_id=prepared.registry_generation_id,
+        lifecycle=RegistryLifecycleV1(
+            state="stopped",
+            relaunchable=True,
+            state_updated_at=stopped_at,
+            stopped_at=stopped_at,
+            stop_reason="created",
+        ),
+        identity=RegistryIdentityV1(
+            backend=prepared.selected_backend,
+            tool=prepared.tool,
+        ),
+        runtime=RegistryRuntimeV1(
+            manifest_path=str(prepared.manifest_path.resolve()),
+            session_root=str(prepared.manifest_path.parent.resolve()),
+            agent_def_dir=str(agent_def_dir.resolve()),
+        ),
+        terminal=RegistryTerminalV2(
+            kind="tmux",
+            socket_path=socket_path,
+            current_session_name=None,
+            last_session_name=planned_tmux_session_name,
+        ),
+        liveness=None,
+        gateway=None,
+        mailboxes=RegistryMailboxesV1.model_validate(
+            safe_registry_mailboxes_projection(prepared.resolved_mailboxes)
+        ),
+        canonical_mail_identity=prepared.resolved_mailboxes.canonical_mail_identity,
+        native_surface=None,
+    )
+    if registry_launch_authority == "runtime":
+        registry_record = publish_live_agent_record(registry_record)
+
+    startup.commit()
+    return PreparedRuntimeSession(
+        agent_id=prepared.resolved_agent_id,
+        agent_name=prepared.resolved_runtime_identity.agent_name,
+        agent_identity=prepared.resolved_runtime_identity.agent_name,
+        tool=prepared.tool,
+        mode=prepared.selected_mode,
+        backend=prepared.selected_backend,
+        gateway_mode=prepared.gateway_mode,
+        role_name=prepared.role_package.role_name,
+        brain_manifest_path=brain_manifest_path.resolve(),
+        home_path=prepared.launch_plan.home_path.resolve(),
+        manifest_path=prepared.manifest_path.resolve(),
+        session_root=prepared.manifest_path.parent.resolve(),
+        agent_def_dir=agent_def_dir.resolve(),
+        tmux_session_name=planned_tmux_session_name,
+        registry_generation_id=prepared.registry_generation_id,
+        lifecycle_state="stopped",
+        stop_reason="created",
+        has_started=False,
+        launch_plan=prepared.launch_plan,
+        registry_record=registry_record,
+        memory_root=(
+            prepared.resolved_memory.memory_root if prepared.resolved_memory is not None else None
+        ),
+        memo_file=(
+            prepared.resolved_memory.memo_file if prepared.resolved_memory is not None else None
+        ),
+        pages_dir=(
+            prepared.resolved_memory.pages_dir if prepared.resolved_memory is not None else None
+        ),
+        gateway_root=gateway_paths.gateway_root if gateway_paths is not None else None,
+        gateway_desired_config_path=(
+            gateway_paths.desired_config_path if gateway_paths is not None else None
+        ),
+        gateway_manifest_path=(
+            gateway_paths.gateway_manifest_path if gateway_paths is not None else None
+        ),
+        agent_identity_warnings=prepared.agent_identity_warnings,
+        startup_warnings=prepared.startup_warnings,
+    )
+
+
+def rebuild_stopped_session(
+    *,
+    agent_id: str,
+    brain_build_request: BuildRequest,
+    agent_def_dir: Path,
+    role_name: str | None,
+    runtime_root: Path | None = None,
+    project_overlay_dir: Path | None = None,
+    shared_runtime_root: Path | None = None,
+    shared_mailbox_root: Path | None = None,
+    private_workspace_root: Path | None = None,
+    memory_paths: AgentMemoryPaths | None = None,
+    backend: BackendKind | None = None,
+    mode: RunMode | None = None,
+    working_directory: Path | None = None,
+    agent_name: str | None = None,
+    mailboxes: MailboxesDeclarativeConfig | None = None,
+    mailbox_transport: str | None = None,
+    mailbox_root: Path | None = None,
+    mailbox_account_dir: Path | None = None,
+    mailbox_principal_id: str | None = None,
+    mailbox_address: str | None = None,
+    mailbox_stalwart_base_url: str | None = None,
+    mailbox_stalwart_jmap_url: str | None = None,
+    mailbox_stalwart_management_url: str | None = None,
+    mailbox_stalwart_login_identity: str | None = None,
+    headless_display_style: HeadlessDisplayStyle | None = None,
+    headless_display_detail: HeadlessDisplayDetail | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+    gateway_mode: GatewayMode | None = None,
+    gateway_host: str | None = None,
+    gateway_port: int | None = None,
+    gateway_execution_mode_override: GatewayCurrentExecutionMode | None = None,
+    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None = None,
+    gateway_plugins: GatewayPluginConfiguration | None = None,
+    gateway_plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
+    gateway_admin_seed: GatewayLaunchSeed | None = None,
+    gateway_access_config: GatewayDeployment | None = None,
+    mail_notifier_appendix_text: str | None = None,
+    tmux_session_name: str | None = None,
+    resolved_tmux_server: ResolvedTmuxServer | None = None,
+) -> PreparedRuntimeSession:
+    """Re-project Houmao-managed home files onto a compatible ``stopped`` agent in place."""
+
+    if execution_is_read_only():
+        raise SessionManifestError("Read-only execution scope cannot rebuild an agent")
+    normalized_agent_id = normalize_managed_agent_id(agent_id)
+    initial_record = load_managed_agent_record_by_agent_id(normalized_agent_id)
+    if initial_record is None:
+        raise SessionManifestError(
+            f"Managed agent `{normalized_agent_id}` was not found in the shared registry."
+        )
+    if initial_record.lifecycle.state == "active":
+        raise SessionManifestError(
+            f"Managed agent `{normalized_agent_id}` is active and cannot be rebuilt in place. "
+            f"Stop it first with `houmao-mgr agents single --agent-id {normalized_agent_id} stop`."
+        )
+    if initial_record.lifecycle.state != "stopped":
+        raise SessionManifestError(
+            f"Managed agent `{normalized_agent_id}` is in state "
+            f"`{initial_record.lifecycle.state}` and cannot be rebuilt."
+        )
+    if not initial_record.lifecycle.relaunchable:
+        raise SessionManifestError(
+            f"Managed agent `{normalized_agent_id}` is not relaunchable and cannot be rebuilt."
+        )
+    manifest_path = Path(initial_record.runtime.manifest_path).resolve()
+    session_root = runtime_owned_session_root_from_manifest_path(manifest_path)
+    if session_root is None:
+        raise SessionManifestError(
+            f"Managed agent `{normalized_agent_id}` does not have a runtime-owned session root."
+        )
+
+    with _session_manifest_lock(manifest_path, require_manifest=True):
+        record = load_managed_agent_record_by_agent_id(normalized_agent_id)
+        if (
+            record is None
+            or record.lifecycle.state != "stopped"
+            or not record.lifecycle.relaunchable
+        ):
+            raise SessionManifestError(
+                f"Managed agent `{normalized_agent_id}` changed state before rebuild; "
+                "re-verify it is stopped and retry."
+            )
+        handle = load_session_manifest(manifest_path)
+        existing_manifest = parse_session_manifest_payload(handle.payload, source=str(handle.path))
+        if existing_manifest.agent_id != normalized_agent_id:
+            raise SessionManifestError(
+                f"Manifest owner `{existing_manifest.agent_id}` does not match `{normalized_agent_id}`."
+            )
+        binding = existing_manifest.runtime.execution_binding
+        _validate_saved_execution_binding(binding)
+
+        existing_brain_manifest_path = Path(existing_manifest.brain_manifest_path).resolve()
+        existing_runtime_root = existing_brain_manifest_path.parent.parent.resolve()
+        try:
+            effective_runtime_root = resolve_runtime_root(
+                explicit_root=runtime_root
+                if runtime_root is not None
+                else (Path(binding.runtime_root) if binding is not None else existing_runtime_root)
+            ).resolve()
+        except ValueError as exc:
+            raise SessionManifestError(str(exc)) from exc
+        if effective_runtime_root != existing_runtime_root:
+            raise SessionManifestError(
+                f"Stopped-home rebuild requires the same runtime root (`{existing_runtime_root}`), "
+                f"got `{effective_runtime_root}`."
+            )
+
+        if brain_build_request.tool != existing_manifest.tool:
+            raise SessionManifestError(
+                f"Stopped-home rebuild cannot change tool family from `{existing_manifest.tool}` "
+                f"to `{brain_build_request.tool}`."
+            )
+
+        if gateway_mode is not None and gateway_mode != existing_manifest.gateway_mode:
+            raise SessionManifestError(
+                f"Stopped-home rebuild cannot change gateway_mode from "
+                f"`{existing_manifest.gateway_mode}` to `{gateway_mode}`. "
+                f"Use `houmao-mgr agents single --agent-id {normalized_agent_id} remove --purge` "
+                "and create or launch a fresh agent to switch gateway mode."
+            )
+        effective_gateway_mode = existing_manifest.gateway_mode
+
+        if mode is None and backend is None:
+            selected_mode = existing_manifest.mode
+            selected_backend = existing_manifest.backend
+        else:
+            resolution = resolve_run_mode(brain_build_request.tool, mode=mode, backend=backend)
+            selected_mode = resolution.mode
+            selected_backend = resolution.backend
+        if not _backend_supports_stopped_session_relaunch(selected_backend):
+            raise SessionManifestError(
+                "Stopped-home rebuild is only supported for local tmux-backed backends "
+                f"({sorted(_STOPPED_SESSION_RELAUNCH_BACKENDS)}), got {selected_backend!r}."
+            )
+
+        gateway_capabilities = gateway_backend_capabilities(selected_backend)
+        if not gateway_capabilities.runtime_launch_timings and (
+            headless_display_style is not None
+            or headless_display_detail is not None
+            or (
+                gateway_tui_tracking_timing_overrides is not None
+                and gateway_tui_tracking_timing_overrides.has_values()
+            )
+        ):
+            if gateway_capabilities.mode == "web":
+                raise SessionManifestError(
+                    "Web mode does not support terminal parser, display, or timing controls."
+                )
+            if gateway_capabilities.structured_tui:
+                label = (
+                    "Hermes TUI" if selected_backend == "hermes_tui" else "Structured native TUI"
+                )
+                raise SessionManifestError(
+                    f"{label} uses native control and does not support terminal parser, display, "
+                    "or timing controls."
+                )
+            raise SessionManifestError(
+                "Managed service mode does not support terminal parser, display, or timing controls."
+            )
+
+        existing_tmux = existing_manifest.tmux
+        if existing_tmux is None or existing_tmux.socket_path is None:
+            raise SessionManifestError(
+                "Stopped-home rebuild requires saved tmux binding authority."
+            )
+        socket_path = existing_tmux.socket_path
+        if resolved_tmux_server is not None:
+            if binding is not None and binding.tmux_socket is not None:
+                if resolved_tmux_server.socket_path != binding.tmux_socket:
+                    raise SessionManifestError(
+                        "Selected tmux server differs from execution binding"
+                    )
+            socket_path = resolved_tmux_server.socket_path
+        elif binding is not None and binding.tmux_socket is not None:
+            socket_path = binding.tmux_socket
+        allow_start = (
+            resolved_tmux_server.allow_start
+            if resolved_tmux_server is not None
+            else (existing_tmux.server_allow_start is not False)
+        )
+
+        with (
+            execution_binding_scope(binding),
+            tmux_server_scope(socket_path, allow_start=allow_start),
+        ):
+            retained_deployment = (
+                load_gateway_deployment(manifest_path)
+                if effective_gateway_mode == "managed"
+                else None
+            )
+            _validate_gateway_options_for_session(
+                gateway_mode=effective_gateway_mode,
+                gateway_host=gateway_host,
+                gateway_port=gateway_port,
+                gateway_execution_mode_override=gateway_execution_mode_override,
+                gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+                gateway_plugins=gateway_plugins,
+                gateway_plugin_config_overrides=gateway_plugin_config_overrides,
+                gateway_access_config=gateway_access_config,
+                gateway_admin_seed=gateway_admin_seed,
+                mail_notifier_appendix_text=mail_notifier_appendix_text,
+                retained_deployment=retained_deployment,
+                blueprint_gateway_defaults=blueprint_gateway_defaults,
+            )
+            if effective_gateway_mode == "managed" and gateway_plugin_config_overrides:
+                existing_gw_paths = gateway_paths_from_manifest_path(manifest_path)
+                existing_desired = (
+                    _load_optional_desired_config(existing_gw_paths)
+                    if existing_gw_paths is not None
+                    else None
+                )
+                base_plugins = (
+                    gateway_plugins
+                    if gateway_plugins is not None
+                    else (
+                        existing_desired.desired_plugins if existing_desired is not None else None
+                    )
+                )
+                apply_plugin_config_overrides(base_plugins, gateway_plugin_config_overrides)
+
+            existing_brain_manifest = load_brain_manifest(existing_brain_manifest_path)
+            raw_home_id = existing_brain_manifest.get("home_id")
+            preserved_home_id = (
+                raw_home_id.strip()
+                if isinstance(raw_home_id, str) and raw_home_id.strip()
+                else existing_brain_manifest_path.stem
+            )
+            if brain_build_request.tool == "hermes":
+                if existing_manifest.launch_plan.hermes_profile is None:
+                    raise SessionManifestError(
+                        "An existing standalone Hermes worker cannot be rebuilt into a named profile."
+                    )
+
+            resolved_agent_name = (
+                normalize_user_managed_agent_name(agent_name)
+                if agent_name is not None
+                else (existing_manifest.agent_name or record.agent_name)
+            )
+            canonical_agent_name = _canonical_runtime_agent_name(resolved_agent_name)
+            selected_workdir = (
+                working_directory.resolve()
+                if working_directory is not None
+                else Path(existing_manifest.working_directory).resolve()
+            )
+
+            build_result = build_brain_home(
+                replace(
+                    brain_build_request,
+                    runtime_root=effective_runtime_root,
+                    agent_name=resolved_agent_name,
+                    agent_id=normalized_agent_id,
+                    agent_id_mode=None,
+                    home_id=preserved_home_id,
+                    reuse_home=True,
+                    existing_home_mode=None,
+                )
+            )
+            rebuilt_brain_manifest_path = build_result.manifest_path.resolve()
+            rebuilt_brain_manifest = load_brain_manifest(rebuilt_brain_manifest_path)
+            if selected_backend == "kimi_web":
+                executable = rebuilt_brain_manifest.get("runtime", {}).get("launch_executable")
+                if not isinstance(executable, str) or not executable.strip():
+                    raise LaunchPlanError(
+                        "Kimi Web brain manifest is missing runtime.launch_executable."
+                    )
+                validate_kimi_web_launch_version(executable=executable)
+            if brain_build_request.tool == "dsh":
+                executable = rebuilt_brain_manifest.get("runtime", {}).get("launch_executable")
+                if not isinstance(executable, str) or not executable.strip():
+                    raise LaunchPlanError(
+                        "DSH brain manifest is missing runtime.launch_executable."
+                    )
+                validate_dsh_launch_version(executable=executable, backend=selected_backend)
+            preflight_launch_permissions(rebuilt_brain_manifest, backend=selected_backend)
+
+            resolved_gateway_defaults = (
+                blueprint_gateway_defaults
+                or _gateway_defaults_from_brain_manifest(
+                    rebuilt_brain_manifest,
+                    source=str(rebuilt_brain_manifest_path),
+                )
+            )
+            resolved_role_name = (
+                role_name.strip() if role_name is not None and role_name.strip() else None
+            )
+            if resolved_role_name is None:
+                role_package = RolePackage(
+                    role_name=_BRAIN_ONLY_ROLE_NAME,
+                    system_prompt="",
+                    path=(
+                        agent_def_dir / "roles" / _BRAIN_ONLY_ROLE_NAME / "system-prompt.md"
+                    ).resolve(),
+                )
+            else:
+                role_package = load_role_package(agent_def_dir, resolved_role_name)
+            role_package = replace(
+                role_package,
+                system_prompt=_effective_role_prompt_from_brain_manifest(
+                    rebuilt_brain_manifest,
+                    fallback=role_package.system_prompt,
+                ),
+            )
+
+            resolved_memory = memory_paths or _memory_from_manifest_payload(
+                payload=existing_manifest
+            )
+            if resolved_memory is not None:
+                ensure_agent_memory(resolved_memory)
+
+            has_mailbox_overrides = mailboxes is not None or any(
+                value is not None
+                for value in (
+                    mailbox_transport,
+                    mailbox_root,
+                    mailbox_account_dir,
+                    mailbox_principal_id,
+                    mailbox_address,
+                    mailbox_stalwart_base_url,
+                    mailbox_stalwart_jmap_url,
+                    mailbox_stalwart_management_url,
+                    mailbox_stalwart_login_identity,
+                )
+            )
+            if has_mailbox_overrides:
+                declared_mailboxes = mailboxes or _declared_mailbox_from_manifest(
+                    rebuilt_brain_manifest, source=str(rebuilt_brain_manifest_path)
+                )
+                overrides = {
+                    "transport_override": mailbox_transport,
+                    "filesystem_root_override": mailbox_root,
+                    "filesystem_account_dir_override": mailbox_account_dir,
+                    "principal_id_override": mailbox_principal_id,
+                    "address_override": mailbox_address,
+                    "stalwart_base_url_override": mailbox_stalwart_base_url,
+                    "stalwart_jmap_url_override": mailbox_stalwart_jmap_url,
+                    "stalwart_management_url_override": mailbox_stalwart_management_url,
+                    "stalwart_login_identity_override": mailbox_stalwart_login_identity,
+                }
+                use_online = mailbox_transport == "stalwart" or any(
+                    (
+                        mailbox_stalwart_base_url,
+                        mailbox_stalwart_jmap_url,
+                        mailbox_stalwart_management_url,
+                        mailbox_stalwart_login_identity,
+                    )
+                )
+                try:
+                    resolved_mailboxes = resolve_effective_mailboxes_config(
+                        declared_config=declared_mailboxes,
+                        agent_id=normalized_agent_id,
+                        runtime_root=effective_runtime_root,
+                        tool=brain_build_request.tool,
+                        role_name=role_package.role_name,
+                        agent_identity=canonical_agent_name,
+                        manifest_path_hint=manifest_path,
+                        offline_overrides=None if use_online else overrides,
+                        online_overrides=overrides if use_online else None,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    raise SessionManifestError(f"Failed to prepare mail bindings: {exc}") from exc
+            else:
+                resolved_mailboxes = _resolved_mailbox_from_manifest_payload(
+                    existing_manifest,
+                    session_manifest_path=manifest_path,
+                )
+
+            launch_plan = build_launch_plan(
+                LaunchPlanRequest(
+                    brain_manifest=rebuilt_brain_manifest,
+                    role_package=role_package,
+                    backend=selected_backend,
+                    working_directory=selected_workdir,
+                    mailboxes=resolved_mailboxes,
+                    session_root=session_root,
+                )
+            )
+            launch_plan = replace(
+                launch_plan,
+                execution_binding=binding,
+                metadata={
+                    **launch_plan.metadata,
+                    "tmux_socket_path": socket_path,
+                },
+            )
+            launch_plan = _launch_plan_with_memory(launch_plan, memory=resolved_memory)
+            existing_root_context = existing_manifest.launch_plan.metadata.get(
+                "launch_root_context"
+            )
+            root_context: dict[str, str] = (
+                {
+                    str(key): value
+                    for key, value in existing_root_context.items()
+                    if isinstance(value, str)
+                }
+                if isinstance(existing_root_context, dict)
+                else {}
+            )
+            for name, path_value in (
+                (HOUMAO_GLOBAL_RUNTIME_DIR_ENV_VAR, shared_runtime_root),
+                (HOUMAO_GLOBAL_MAILBOX_DIR_ENV_VAR, shared_mailbox_root),
+                (PROJECT_OVERLAY_DIR_ENV_VAR, project_overlay_dir),
+                ("HOUMAO_AGENT_PRIVATE_WORKSPACE_ROOT", private_workspace_root),
+            ):
+                if path_value is not None:
+                    root_context[name] = str(path_value.resolve())
+            launch_plan = _resolve_managed_launch_environment(
+                launch_plan,
+                root_context=root_context,
+                agent_id=normalized_agent_id,
+                manifest_path=manifest_path,
+                agent_def_dir=agent_def_dir,
+            )
+            launch_plan = _launch_plan_with_headless_display_controls(
+                launch_plan,
+                style=headless_display_style,
+                detail=headless_display_detail,
+            )
+
+            generation_id = existing_manifest.registry_generation_id or record.generation_id
+            session_id = existing_manifest.runtime.session_id or session_root.name
+            if selected_mode == "web":
+                launch_plan = replace(
+                    launch_plan,
+                    metadata={
+                        **launch_plan.metadata,
+                        "managed_web_identity": {
+                            "agent_id": normalized_agent_id,
+                            "runtime_session_id": session_id,
+                            "generation": generation_id,
+                        },
+                    },
+                )
+            elif selected_mode == "service" or selected_backend == "codex_app_server_tui":
+                launch_plan = _launch_plan_with_service_identity(
+                    launch_plan,
+                    agent_id=normalized_agent_id,
+                    session_id=session_id,
+                    generation=generation_id,
+                )
+            launch_plan = persist_runtime_launch_inputs(launch_plan, session_root=session_root)
+
+            planned_tmux_session_name = (
+                tmux_session_name.strip()
+                if tmux_session_name is not None and tmux_session_name.strip()
+                else existing_tmux.session_name
+            )
+            updated_tmux_binding = SessionManifestTmuxSectionV1(
+                session_name=planned_tmux_session_name,
+                socket_path=socket_path,
+                server_allow_start=allow_start,
+                primary_window_role=(
+                    "supervisor_logs"
+                    if selected_mode in {"service", "web"}
+                    else "managed_agent_surface"
+                ),
+                primary_window_name=None,
+                primary_window_id=None,
+                primary_pane_id=None,
+            )
+            preserved_headless: dict[str, Any] | None = None
+            if (
+                existing_manifest.backend == selected_backend
+                and existing_manifest.headless is not None
+                and Path(existing_manifest.working_directory).resolve() == selected_workdir
+            ):
+                preserved_headless = existing_manifest.headless.model_dump(mode="json")
+            prepared_backend_state = build_prepared_backend_state(
+                launch_plan=launch_plan,
+                role_name=role_package.role_name,
+                session_id=session_id,
+                generation_id=generation_id,
+                tmux_session_name=planned_tmux_session_name,
+                tmux_socket_path=socket_path,
+                preserved_headless=preserved_headless,
+            )
+            effective_admin_seed = (
+                gateway_admin_seed
+                if gateway_admin_seed is not None
+                else existing_manifest.gateway_admin_seed
+            )
+            updated_payload = build_session_manifest_payload(
+                SessionManifestRequest(
+                    launch_plan=launch_plan,
+                    role_name=role_package.role_name,
+                    brain_manifest_path=rebuilt_brain_manifest_path,
+                    backend_state=prepared_backend_state,
+                    gateway_mode=effective_gateway_mode,
+                    agent_name=resolved_agent_name,
+                    agent_id=normalized_agent_id,
+                    tmux_session_name=planned_tmux_session_name,
+                    session_id=session_id,
+                    memory_root=(
+                        resolved_memory.memory_root if resolved_memory is not None else None
+                    ),
+                    memo_file=resolved_memory.memo_file if resolved_memory is not None else None,
+                    pages_dir=resolved_memory.pages_dir if resolved_memory is not None else None,
+                    agent_def_dir=agent_def_dir.resolve(),
+                    created_at_utc=existing_manifest.created_at_utc,
+                    registry_generation_id=generation_id,
+                    gateway_admin_seed=effective_admin_seed,
+                    registry_launch_authority=existing_manifest.registry_launch_authority,
+                    tmux_binding=updated_tmux_binding,
+                    has_started=existing_manifest.runtime.has_started,
+                )
+            )
+            _write_session_manifest_locked(manifest_path, updated_payload)
+
+            gateway_paths: GatewayPaths | None = None
+            if effective_gateway_mode == "managed":
+                if gateway_access_config is not None:
+                    save_gateway_deployment(manifest_path, gateway_access_config)
+                effective_host_override = (
+                    gateway_access_config.bind_host
+                    if gateway_access_config is not None
+                    else gateway_host
+                )
+                effective_port_override = (
+                    gateway_access_config.bind_port
+                    if gateway_access_config is not None
+                    else gateway_port
+                )
+                gateway_paths = prepare_gateway_storage(
+                    manifest_path=manifest_path,
+                    backend=selected_backend,
+                    tool=brain_build_request.tool,
+                    session_id=session_id,
+                    tmux_session_name=planned_tmux_session_name,
+                    working_directory=selected_workdir,
+                    agent_def_dir=agent_def_dir.resolve(),
+                    host_override=effective_host_override,
+                    port_override=effective_port_override,
+                    execution_mode_override=gateway_execution_mode_override,
+                    tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+                    plugin_config=gateway_plugins,
+                    plugin_config_overrides=gateway_plugin_config_overrides,
+                    blueprint_gateway_defaults=resolved_gateway_defaults,
+                    clear_stale_attach_contract=True,
+                )
+                if mail_notifier_appendix_text is not None:
+                    _seed_mail_notifier_appendix(
+                        paths=gateway_paths,
+                        mailboxes=resolved_mailboxes,
+                        appendix_text=mail_notifier_appendix_text,
+                    )
+
+            rebuilt_at = datetime.now(UTC).isoformat(timespec="seconds")
+            rebuilt_record = ManagedAgentRegistryRecordV3(
+                mode=selected_mode,
+                agent_name=canonicalize_registry_agent_name(resolved_agent_name),
+                execution_binding=binding,
+                agent_id=normalized_agent_id,
+                generation_id=generation_id,
+                lifecycle=RegistryLifecycleV1(
+                    state="stopped",
+                    relaunchable=True,
+                    state_updated_at=rebuilt_at,
+                    stopped_at=rebuilt_at,
+                    stop_reason="rebuilt",
+                ),
+                identity=RegistryIdentityV1(
+                    backend=selected_backend,
+                    tool=brain_build_request.tool,
+                ),
+                runtime=RegistryRuntimeV1(
+                    manifest_path=str(manifest_path),
+                    session_root=str(session_root.resolve()),
+                    agent_def_dir=str(agent_def_dir.resolve()),
+                ),
+                terminal=RegistryTerminalV2(
+                    kind="tmux",
+                    socket_path=socket_path,
+                    current_session_name=None,
+                    last_session_name=planned_tmux_session_name,
+                ),
+                liveness=None,
+                gateway=None,
+                mailboxes=RegistryMailboxesV1.model_validate(
+                    safe_registry_mailboxes_projection(resolved_mailboxes)
+                ),
+                canonical_mail_identity=resolved_mailboxes.canonical_mail_identity,
+                native_surface=None,
+            )
+            published_record = publish_live_agent_record(rebuilt_record)
+            startup_warnings: tuple[str, ...] = (
+                (CODEX_LEGACY_TUI_TRACKING_WARNING,)
+                if is_legacy_codex_tui_backend(brain_build_request.tool, selected_backend)
+                else ()
+            )
+            return PreparedRuntimeSession(
+                agent_id=normalized_agent_id,
+                agent_name=resolved_agent_name,
+                agent_identity=resolved_agent_name,
+                tool=brain_build_request.tool,
+                mode=selected_mode,
+                backend=selected_backend,
+                gateway_mode=effective_gateway_mode,
+                role_name=role_package.role_name,
+                brain_manifest_path=rebuilt_brain_manifest_path,
+                home_path=launch_plan.home_path.resolve(),
+                manifest_path=manifest_path,
+                session_root=session_root.resolve(),
+                agent_def_dir=agent_def_dir.resolve(),
+                tmux_session_name=planned_tmux_session_name,
+                registry_generation_id=generation_id,
+                lifecycle_state="stopped",
+                stop_reason="rebuilt",
+                has_started=existing_manifest.runtime.has_started,
+                launch_plan=launch_plan,
+                registry_record=published_record,
+                memory_root=(resolved_memory.memory_root if resolved_memory is not None else None),
+                memo_file=resolved_memory.memo_file if resolved_memory is not None else None,
+                pages_dir=resolved_memory.pages_dir if resolved_memory is not None else None,
+                gateway_root=gateway_paths.gateway_root if gateway_paths is not None else None,
+                gateway_desired_config_path=(
+                    gateway_paths.desired_config_path if gateway_paths is not None else None
+                ),
+                gateway_manifest_path=(
+                    gateway_paths.gateway_manifest_path if gateway_paths is not None else None
+                ),
+                startup_warnings=startup_warnings,
+            )
+
+
+@_execution_scoped_start
+def start_runtime_session(
+    *,
+    agent_def_dir: Path,
+    brain_manifest_path: Path,
+    role_name: str | None,
+    runtime_root: Path | None = None,
+    project_overlay_dir: Path | None = None,
+    shared_runtime_root: Path | None = None,
+    shared_mailbox_root: Path | None = None,
+    private_workspace_root: Path | None = None,
+    jobs_root: Path | None = None,
+    memory_paths: AgentMemoryPaths | None = None,
+    backend: BackendKind | None = None,
+    mode: RunMode | None = None,
+    working_directory: Path | None = None,
+    api_base_url: str = "http://localhost:9889",
+    cao_profile_store_dir: Path | None = None,
+    agent_identity: str | None = None,
+    agent_name: str | None = None,
+    agent_id: str | None = None,
+    agent_id_mode: AgentIdMode | None = None,
+    cao_parsing_mode: CaoParsingMode | None = None,
+    mailboxes: MailboxesDeclarativeConfig | None = None,
+    mailbox_transport: str | None = None,
+    mailbox_root: Path | None = None,
+    mailbox_account_dir: Path | None = None,
+    mailbox_principal_id: str | None = None,
+    mailbox_address: str | None = None,
+    mailbox_stalwart_base_url: str | None = None,
+    mailbox_stalwart_jmap_url: str | None = None,
+    mailbox_stalwart_management_url: str | None = None,
+    mailbox_stalwart_login_identity: str | None = None,
+    headless_display_style: HeadlessDisplayStyle | None = None,
+    headless_display_detail: HeadlessDisplayDetail | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+    gateway_auto_attach: bool = True,
+    gateway_host: str | None = None,
+    gateway_port: int | None = None,
+    gateway_execution_mode_override: GatewayCurrentExecutionMode | None = None,
+    gateway_tui_tracking_timing_overrides: GatewayTuiTrackingTimingOverridesV1 | None = None,
+    gateway_plugins: GatewayPluginConfiguration | None = None,
+    gateway_admin_seed: GatewayLaunchSeed | None = None,
+    gateway_access_config: GatewayDeployment | None = None,
+    tmux_session_name: str | None = None,
+    resolved_tmux_server: ResolvedTmuxServer | None = None,
+    launch_env_overrides: dict[str, str] | None = None,
+    registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime",
+    publish_external_startup: Callable[[RuntimeSessionController], None] | None = None,
+) -> RuntimeSessionController:
+    """Start a new runtime session and persist its session manifest."""
+
+    del jobs_root, resolved_tmux_server
+    if publish_external_startup is not None and registry_launch_authority != "external":
+        raise SessionManifestError(
+            "External startup publication requires external registry authority."
+        )
+    prepared = _prepare_non_live_session_inputs(
+        agent_def_dir=agent_def_dir,
+        brain_manifest_path=brain_manifest_path,
+        role_name=role_name,
+        runtime_root=runtime_root,
+        project_overlay_dir=project_overlay_dir,
+        shared_runtime_root=shared_runtime_root,
+        shared_mailbox_root=shared_mailbox_root,
+        private_workspace_root=private_workspace_root,
+        memory_paths=memory_paths,
+        backend=backend,
+        mode=mode,
+        working_directory=working_directory,
+        api_base_url=api_base_url,
+        agent_identity=agent_identity,
+        agent_name=agent_name,
+        agent_id=agent_id,
+        agent_id_mode=agent_id_mode,
+        cao_parsing_mode=cao_parsing_mode,
+        mailboxes=mailboxes,
+        mailbox_transport=mailbox_transport,
+        mailbox_root=mailbox_root,
+        mailbox_account_dir=mailbox_account_dir,
+        mailbox_principal_id=mailbox_principal_id,
+        mailbox_address=mailbox_address,
+        mailbox_stalwart_base_url=mailbox_stalwart_base_url,
+        mailbox_stalwart_jmap_url=mailbox_stalwart_jmap_url,
+        mailbox_stalwart_management_url=mailbox_stalwart_management_url,
+        mailbox_stalwart_login_identity=mailbox_stalwart_login_identity,
+        headless_display_style=headless_display_style,
+        headless_display_detail=headless_display_detail,
+        blueprint_gateway_defaults=blueprint_gateway_defaults,
+        gateway_auto_attach=gateway_auto_attach,
+        gateway_host=gateway_host,
+        gateway_port=gateway_port,
+        gateway_execution_mode_override=gateway_execution_mode_override,
+        gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+        gateway_plugins=gateway_plugins,
+        gateway_admin_seed=gateway_admin_seed,
+        gateway_access_config=gateway_access_config,
+        mail_notifier_appendix_text=None,
+        tmux_session_name=tmux_session_name,
+        launch_env_overrides=launch_env_overrides,
+        require_revivable_backend=False,
+        reject_existing_registry_states=frozenset({"active", "stopped"}),
+        probe_tmux=True,
+    )
+    startup = current_runtime_startup()
+    assert startup is not None
     launch_plan = activate_hook_observation_for_provider_start(
-        launch_plan,
-        session_root=hook_observation_root,
+        prepared.launch_plan,
+        session_root=prepared.manifest_path.parent,
     )
     backend_session = _create_backend_session(
         launch_plan=launch_plan,
-        role_name=role_package.role_name,
-        role_prompt=role_package.system_prompt,
+        role_name=prepared.role_package.role_name,
+        role_prompt=prepared.role_package.system_prompt,
         agent_def_dir=agent_def_dir,
         api_base_url=api_base_url,
         cao_profile_store_dir=cao_profile_store_dir,
-        session_manifest_path=manifest_path,
+        session_manifest_path=prepared.manifest_path,
         agent_identity=(
-            resolved_runtime_identity.tmux_session_name
-            if resolved_runtime_identity is not None
+            prepared.resolved_runtime_identity.tmux_session_name
+            if prepared.resolved_runtime_identity is not None
             else None
         ),
         cao_parsing_mode=cao_parsing_mode,
@@ -2805,6 +4267,7 @@ def start_runtime_session(
 
     resolved_tmux_session_name: str | None = None
     resolved_parsing_mode: CaoParsingMode | None = None
+    startup_warnings = prepared.startup_warnings
     if isinstance(backend_session, CaoRestSession):
         resolved_tmux_session_name = backend_session.state.session_name
         resolved_parsing_mode = backend_session.state.parsing_mode
@@ -2820,35 +4283,42 @@ def start_runtime_session(
 
     controller = RuntimeSessionController(
         launch_plan=launch_plan,
-        role_name=role_package.role_name,
+        role_name=prepared.role_package.role_name,
         brain_manifest_path=brain_manifest_path.resolve(),
-        manifest_path=manifest_path,
+        manifest_path=prepared.manifest_path,
         agent_def_dir=agent_def_dir.resolve(),
         backend_session=backend_session,
         agent_identity=(
-            resolved_runtime_identity.agent_name if resolved_runtime_identity is not None else None
+            prepared.resolved_runtime_identity.agent_name
+            if prepared.resolved_runtime_identity is not None
+            else None
         ),
-        agent_id=resolved_runtime_identity.agent_id
-        if resolved_runtime_identity is not None
-        else non_tmux_agent_id,
+        agent_id=prepared.resolved_agent_id,
         tmux_session_name=resolved_tmux_session_name,
-        memory_root=resolved_memory.memory_root if resolved_memory is not None else None,
-        memo_file=resolved_memory.memo_file if resolved_memory is not None else None,
-        pages_dir=resolved_memory.pages_dir if resolved_memory is not None else None,
-        agent_identity_warnings=agent_identity_warnings,
+        memory_root=(
+            prepared.resolved_memory.memory_root if prepared.resolved_memory is not None else None
+        ),
+        memo_file=(
+            prepared.resolved_memory.memo_file if prepared.resolved_memory is not None else None
+        ),
+        pages_dir=(
+            prepared.resolved_memory.pages_dir if prepared.resolved_memory is not None else None
+        ),
+        agent_identity_warnings=prepared.agent_identity_warnings,
         startup_warnings=startup_warnings,
         parsing_mode=resolved_parsing_mode,
-        registry_generation_id=registry_generation_id,
-        gateway_mode="managed" if gateway_auto_attach else "bare",
-        gateway_admin_seed=gateway_admin_seed,
+        registry_generation_id=prepared.registry_generation_id,
+        gateway_mode=prepared.gateway_mode,
+        gateway_admin_seed=prepared.gateway_admin_seed,
         registry_launch_authority=registry_launch_authority,
         agent_launch_authority=None,
+        has_started=True,
     )
-    if registry_generation_id is not None and resolved_tmux_session_name is not None:
-        startup.hold(_owner_operation_gate(manifest_path))
+    if prepared.registry_generation_id is not None and resolved_tmux_session_name is not None:
+        startup.hold(_owner_operation_gate(prepared.manifest_path))
     controller.persist_manifest(refresh_registry=False)
     controller.ensure_gateway_capability(
-        blueprint_gateway_defaults=resolved_gateway_defaults,
+        blueprint_gateway_defaults=prepared.resolved_gateway_defaults,
     )
     if publish_external_startup is not None:
         publish_external_startup(controller)
@@ -3170,6 +4640,7 @@ def _resume_runtime_session_controller(
         gateway_admin_seed=manifest_payload.gateway_admin_seed,
         registry_launch_authority=manifest_payload.registry_launch_authority,
         agent_launch_authority=manifest_payload.agent_launch_authority,
+        has_started=manifest_payload.runtime.has_started,
         m_tmux_binding=tmux_binding,
         m_read_only=read_only,
         m_stopped_revival=stopped_revival,
@@ -3201,6 +4672,10 @@ def _create_backend_session(
             if resume_state is not None
             else None
         )
+        if codex_tui_state is not None and stopped_revival and agent_identity is not None:
+            codex_tui_state = codex_tui_state.model_copy(
+                update={"tmux_session_name": agent_identity}
+            )
         return cast(
             InteractiveSession,
             CodexAppServerTuiSession.from_launch_plan(
@@ -3217,6 +4692,13 @@ def _create_backend_session(
         )
 
     if launch_plan.backend == "hermes_tui":
+        hermes_tui_state = (
+            HermesTuiSessionState.from_payload(resume_state.backend_state)
+            if resume_state is not None
+            else None
+        )
+        if hermes_tui_state is not None and stopped_revival and agent_identity is not None:
+            hermes_tui_state = hermes_tui_state.model_copy(update={"session_name": agent_identity})
         return cast(
             InteractiveSession,
             HermesTuiSession.from_launch_plan(
@@ -3224,11 +4706,7 @@ def _create_backend_session(
                 session_manifest_path=_require_session_manifest_path(
                     session_manifest_path, backend=launch_plan.backend
                 ),
-                state=(
-                    HermesTuiSessionState.from_payload(resume_state.backend_state)
-                    if resume_state is not None
-                    else None
-                ),
+                state=hermes_tui_state,
                 tmux_session_name=agent_identity,
                 provider_start=resume_state is None,
             ),
@@ -3240,6 +4718,8 @@ def _create_backend_session(
             if resume_state is not None
             else None
         )
+        if web_state is not None and stopped_revival and agent_identity is not None:
+            web_state = replace(web_state, tmux_session_name=agent_identity)
         return cast(
             InteractiveSession,
             DshWebSession.from_launch_plan(
@@ -3261,6 +4741,8 @@ def _create_backend_session(
             if resume_state is not None
             else None
         )
+        if kimi_web_state is not None and stopped_revival and agent_identity is not None:
+            kimi_web_state = replace(kimi_web_state, tmux_session_name=agent_identity)
         return cast(
             InteractiveSession,
             KimiWebSession.from_launch_plan(
@@ -3282,6 +4764,8 @@ def _create_backend_session(
             if resume_state is not None
             else None
         )
+        if service_state is not None and stopped_revival and agent_identity is not None:
+            service_state = service_state.model_copy(update={"tmux_session_name": agent_identity})
         return cast(
             InteractiveSession,
             ManagedServiceSession.from_launch_plan(
@@ -3876,7 +5360,24 @@ def _relaunch_backend_session(
             return SessionControlResult(
                 status="error", action="relaunch", detail="Web relaunch authority is stale"
             )
-        previous_generation = str(backend_session.state.web_identity["generation"])
+        previous_generation = (
+            str(backend_session.state.web_identity["generation"])
+            if backend_session.state.prepared is not True and backend_session.state.web_identity
+            else (
+                controller.registry_generation_id
+                or str(handle.payload.get("registry_generation_id") or "")
+            )
+        )
+        web_agent_id = (
+            str(backend_session.state.web_identity["agent_id"])
+            if backend_session.state.prepared is not True and backend_session.state.web_identity
+            else (controller.agent_id or str(handle.payload.get("agent_id") or ""))
+        )
+        web_runtime_session_id = (
+            str(backend_session.state.web_identity["runtime_session_id"])
+            if backend_session.state.prepared is not True and backend_session.state.web_identity
+            else str(handle.payload.get("runtime", {}).get("session_id") or "")
+        )
         existing_record = (
             load_managed_agent_record_by_agent_id(controller.agent_id)
             if controller.agent_id is not None
@@ -3898,8 +5399,8 @@ def _relaunch_backend_session(
             metadata={
                 **previous_plan.metadata,
                 "managed_web_identity": {
-                    "agent_id": backend_session.state.web_identity["agent_id"],
-                    "runtime_session_id": backend_session.state.web_identity["runtime_session_id"],
+                    "agent_id": web_agent_id,
+                    "runtime_session_id": web_runtime_session_id,
                     "generation": generation,
                 },
             },
@@ -4689,7 +6190,7 @@ def _resolve_start_session_identity(
     requested_agent_id: str | None,
     requested_agent_id_mode: AgentIdMode | None = None,
     requested_tmux_session_name: str | None = None,
-    default_tmux_session_name: str | None = None,
+    probe_tmux: bool = True,
 ) -> ResolvedRuntimeIdentity:
     """Resolve canonical name, authoritative id, and tmux handle for session start."""
 
@@ -4764,34 +6265,18 @@ def _resolve_start_session_identity(
         if requested_tmux_session_name is not None and requested_tmux_session_name.strip()
         else None
     )
-    stripped_default_tmux_session_name = (
-        default_tmux_session_name.strip()
-        if default_tmux_session_name is not None and default_tmux_session_name.strip()
-        else None
-    )
     if stripped_requested_tmux_session_name is not None:
         resolved_tmux_session_name = stripped_requested_tmux_session_name
-    elif stripped_default_tmux_session_name is not None:
-        try:
-            occupied_session_names = list_tmux_sessions_shared()
-        except TmuxCommandError as exc:
-            raise SessionManifestError(
-                "start-session requires `tmux` on PATH for tmux-backed backends."
-            ) from exc
-        if stripped_default_tmux_session_name in occupied_session_names:
-            raise SessionManifestError(
-                "Managed reused-home restart cannot restore preserved tmux session name "
-                f"`{stripped_default_tmux_session_name}` because a live tmux session already "
-                "uses it. Stop that session or pass an explicit `--session-name` override."
-            )
-        resolved_tmux_session_name = stripped_default_tmux_session_name
     else:
-        try:
-            occupied_session_names = list_tmux_sessions_shared()
-        except TmuxCommandError as exc:
-            raise SessionManifestError(
-                "start-session requires `tmux` on PATH for tmux-backed backends."
-            ) from exc
+        if probe_tmux:
+            try:
+                occupied_session_names: set[str] | tuple[str, ...] = list_tmux_sessions_shared()
+            except TmuxCommandError as exc:
+                raise SessionManifestError(
+                    "start-session requires `tmux` on PATH for tmux-backed backends."
+                ) from exc
+        else:
+            occupied_session_names = ()
 
         resolved_tmux_session_name = derive_tmux_session_name(
             canonical_agent_name=canonical_agent_name,
@@ -5384,6 +6869,18 @@ def _shared_registry_record_is_relaunchable(
 def _rollback_stopped_session_revival(controller: RuntimeSessionController) -> None:
     """Best-effort cleanup for a failed stopped-session revival attempt."""
 
+    if isinstance(controller.backend_session, HermesTuiSession):
+        try:
+            result = controller.backend_session.terminate()
+        except (BackendExecutionError, OSError, TmuxCommandError) as exc:
+            result = SessionControlResult(status="error", action="terminate", detail=str(exc))
+        controller.m_tmux_binding = controller.m_committed_tmux_binding
+        controller.tmux_session_name = None
+        if result.status != "ok":
+            message = f"Stopped-session revival cleanup failed: {result.detail}"
+            controller.operation_warnings = (*controller.operation_warnings, message)
+            _LOGGER.warning(message)
+        return
     if not isinstance(
         controller.backend_session,
         (
@@ -5397,7 +6894,10 @@ def _rollback_stopped_session_revival(controller: RuntimeSessionController) -> N
         controller.tmux_session_name = None
         return
     controller.backend_session.configure_stop_force_cleanup(force_cleanup=True)
-    result = controller.backend_session.terminate()
+    try:
+        result = controller.backend_session.terminate()
+    except (BackendExecutionError, OSError, TmuxCommandError) as exc:
+        result = SessionControlResult(status="error", action="terminate", detail=str(exc))
     controller.m_tmux_binding = controller.m_committed_tmux_binding
     controller.tmux_session_name = None
     if result.status == "ok":
@@ -5671,9 +7171,10 @@ def _attach_gateway_for_controller(
         if deployment_changed and deployment is not None:
             save_gateway_deployment(controller.manifest_path, deployment)
         if plugin_config is not None or plugin_config_overrides:
-            write_gateway_desired_config(
-                paths.desired_config_path,
-                desired_config.model_copy(update={"desired_plugins": selection}),
+            persist_gateway_desired_config(
+                paths,
+                backend=controller.launch_plan.backend,
+                plugin_config=selection,
             )
         starting = True
         resolved_port = _start_gateway_process(
@@ -6505,16 +8006,13 @@ def _start_gateway_process(
                         f"Gateway health returned incompatible protocol version "
                         f"{health.protocol_version!r}."
                     )
-                write_gateway_desired_config(
-                    paths.desired_config_path,
-                    GatewayDesiredConfigV1(
-                        desired_host=host,
-                        desired_port=endpoint.port,
-                        desired_execution_mode=execution_mode,
-                        desired_tui_tracking_timings=tui_tracking_timings,
-                        desired_diagnostic_logging=_load_desired_diagnostic_logging(paths),
-                        desired_plugins=_load_desired_plugins(paths),
-                    ),
+                persist_gateway_desired_config(
+                    paths,
+                    backend=controller.launch_plan.backend,
+                    host_override=host,
+                    port_override=endpoint.port,
+                    execution_mode_override=execution_mode,
+                    tui_tracking_timing_overrides=tui_tracking_timings,
                 )
                 refresh_internal_gateway_publication(paths)
                 publish_live_gateway_env(
@@ -6604,16 +8102,13 @@ def _start_gateway_process(
                     f"Gateway health returned incompatible protocol version "
                     f"{health.protocol_version!r}."
                 )
-            write_gateway_desired_config(
-                paths.desired_config_path,
-                GatewayDesiredConfigV1(
-                    desired_host=host,
-                    desired_port=endpoint.port,
-                    desired_execution_mode=execution_mode,
-                    desired_tui_tracking_timings=tui_tracking_timings,
-                    desired_diagnostic_logging=_load_desired_diagnostic_logging(paths),
-                    desired_plugins=_load_desired_plugins(paths),
-                ),
+            persist_gateway_desired_config(
+                paths,
+                backend=controller.launch_plan.backend,
+                host_override=host,
+                port_override=endpoint.port,
+                execution_mode_override=execution_mode,
+                tui_tracking_timing_overrides=tui_tracking_timings,
             )
             refresh_internal_gateway_publication(paths)
             publish_live_gateway_env(
@@ -6776,24 +8271,6 @@ def _load_optional_desired_config(paths: GatewayPaths) -> GatewayDesiredConfigV1
     if not paths.desired_config_path.is_file():
         return None
     return load_gateway_desired_config(paths.desired_config_path)
-
-
-def _load_desired_diagnostic_logging(
-    paths: GatewayPaths,
-) -> GatewayDiagnosticLoggingConfigV1 | None:
-    """Load persisted gateway diagnostic logging config when present."""
-
-    desired_config = _load_optional_desired_config(paths)
-    if desired_config is None:
-        return None
-    return desired_config.desired_diagnostic_logging
-
-
-def _load_desired_plugins(paths: GatewayPaths) -> GatewayPluginConfiguration | None:
-    """Read persisted selections without resolving implementations or credentials."""
-
-    desired_config = _load_optional_desired_config(paths)
-    return desired_config.desired_plugins if desired_config is not None else None
 
 
 def _live_gateway_for_plugin_attach(

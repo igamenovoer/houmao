@@ -104,7 +104,6 @@ from .cleanup_support import emit_cleanup_payload
 from .common import (
     build_destructive_confirmation_callback,
     confirm_destructive_action,
-    managed_launch_force_option,
     overwrite_confirm_option,
 )
 from .output import emit
@@ -2620,7 +2619,6 @@ __all__ = [
     "emit_cleanup_payload",
     "build_destructive_confirmation_callback",
     "confirm_destructive_action",
-    "managed_launch_force_option",
     "overwrite_confirm_option",
     "emit",
     "clear_mailbox_account_messages_at_root",

@@ -83,15 +83,19 @@
           "items": {
             "enum": [
               "describe",
+              "create",
               "launch",
+              "rebuild",
               "state",
               "inspect",
               "capture",
               "resume",
               "prompt",
               "interrupt",
+              "start",
               "stop",
-              "relaunch",
+              "restart",
+              "remove",
               "home",
               "status",
               "refresh_check",
@@ -1542,6 +1546,11 @@
           ],
           "title": "Registry Launch Authority",
           "type": "string"
+        },
+        "has_started": {
+          "default": true,
+          "title": "Has Started",
+          "type": "boolean"
         }
       },
       "title": "SessionManifestRuntimeSectionV1",

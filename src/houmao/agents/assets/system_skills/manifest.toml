@@ -195,7 +195,7 @@ member_name = "houmao-agent-instance"
 route_name = "agent-instance"
 audiences = ["admin", "agent"]
 dependencies = []
-commands = ["help", "launch", "list", "stop", "relaunch", "cleanup", "native-resources", "runtime-variables", "mindsets", "private-workspace"]
+commands = ["help", "create", "launch", "rebuild", "list", "start", "stop", "restart", "remove", "cleanup", "native-resources", "runtime-variables", "mindsets", "private-workspace"]
 aliases = []
 
 [[shared_routines]]

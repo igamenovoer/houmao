@@ -692,13 +692,13 @@ def test_legacy_codex_local_interactive_relaunch_gated_and_tracking_warns(
 
     monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
 
-    # Part A: _RestBackedGatewayAdapter._attempt_relaunch_recovery gates legacy Codex relaunch.
-    relaunch_mock = Mock(
-        return_value=SessionControlResult(action="relaunch", status="ok", detail="relaunched")
+    # Part A: _RestBackedGatewayAdapter._attempt_relaunch_recovery gates legacy Codex restart.
+    restart_mock = Mock(
+        return_value=SessionControlResult(action="restart", status="ok", detail="restarted")
     )
     fake_controller = SimpleNamespace(
         launch_plan=SimpleNamespace(tool="codex", backend="local_interactive"),
-        relaunch=relaunch_mock,
+        restart=restart_mock,
     )
     manifest_file = tmp_path / "legacy-manifest.json"
     manifest_file.write_text("{}", encoding="utf-8")
@@ -723,12 +723,12 @@ def test_legacy_codex_local_interactive_relaunch_gated_and_tracking_warns(
     )
     rest_adapter = _RestBackedGatewayAdapter(attach_contract=rest_contract)
     assert rest_adapter._attempt_relaunch_recovery() is False
-    relaunch_mock.assert_not_called()
+    restart_mock.assert_not_called()
 
     monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     with caplog.at_level(logging.WARNING):
         assert rest_adapter._attempt_relaunch_recovery() is True
-    relaunch_mock.assert_called_once()
+    restart_mock.assert_called_once()
     assert any(
         CODEX_LEGACY_TUI_TRACKING_WARNING in record.getMessage() for record in caplog.records
     )

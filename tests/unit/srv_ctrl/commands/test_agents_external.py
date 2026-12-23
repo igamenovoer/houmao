@@ -46,7 +46,7 @@ from houmao.srv_ctrl.commands.managed_agents import (
 )
 from houmao.srv_ctrl.commands.runtime_cleanup import (
     CleanupResolutionError,
-    cleanup_managed_session,
+    remove_managed_agent_session,
 )
 
 
@@ -262,13 +262,14 @@ def test_external_cleanup_selector_is_rejected_before_local_scan(
     publish_external_managed_agent_record(_external_record(local_name="remote-a"))
 
     with pytest.raises(CleanupResolutionError) as exc_info:
-        cleanup_managed_session(
+        remove_managed_agent_session(
             agent_id=None,
             agent_name="remote-a",
             manifest_path=None,
             session_root=None,
             dry_run=True,
-            purge_registry=False,
+            force=False,
+            purge=False,
         )
 
     assert "external communication-only" in str(exc_info.value)

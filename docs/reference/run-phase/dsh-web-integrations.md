@@ -42,12 +42,12 @@ The mount starts with an empty revision. Each skill has a kebab-case top-level d
 
 An authorized push prepares a complete revision in owner-private storage. The native host acquires immediate maintenance for the bound Agent, checks for active work, pending input, interaction waits, and host sharing, then switches the published revision. Native catalog and skill-tool lookups resolve each loaded definition and its relative assets from one immutable revision. A later lookup can see a newer revision while older lookups and recorded skill-tool results retain their original paths and content.
 
-The provider invalidates native skill discovery. DSH shares this cache across its skill providers, so a push checks that the other visible live providers have complete, current catalogs before switching the revision. Pending edits to native MCP declarations and the profile stay pending. Publication starts no model request and preserves the native process and conversation. The receipt reports publication, native activation, and native readiness separately. Explicit same-home relaunch reopens the retained mount and verified published revision.
+The provider invalidates native skill discovery. DSH shares this cache across its skill providers, so a push checks that the other visible live providers have complete, current catalogs before switching the revision. Pending edits to native MCP declarations and the profile stay pending. Publication starts no model request and preserves the native process and conversation. The receipt reports publication, native activation, and native readiness separately. Explicit same-home `start` or `restart` reopens the retained mount and verified published revision.
 
 ## Capability and Recovery Boundaries
 
 Raw keys, terminal capture, terminal parser snapshots, terminal history, terminal tracking, and TUI timing options are unsupported for Web agents. Use semantic prompt/interrupt operations and the Web state/history routes. A healthy supervisor pane cannot replace unavailable native control.
 
-A managed Web agent requires a live gateway for continued control. Stop shuts down its owned host. A full relaunch creates a new incarnation. A new authorized observer can reconnect to the existing live gateway.
+A managed Web agent requires a live gateway for continued control. `stop` shuts down its owned host. A full `restart --full` (or `stop` + `start`) creates a new incarnation. A new authorized observer can reconnect to the existing live gateway.
 
 When a source reports unavailable, inspect the token-free origin and current binding, then use the supported explicit lifecycle or credential-reconnection operation. Reconciliation reads receipts/history without resending input. An uncertain admission remains uncertain until native metadata resolves it. The first release does not adopt manually launched Web Hosts or use browser automation for production control.

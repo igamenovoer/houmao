@@ -22,15 +22,19 @@
           "items": {
             "enum": [
               "describe",
+              "create",
               "launch",
+              "rebuild",
               "state",
               "inspect",
               "capture",
               "resume",
               "prompt",
               "interrupt",
+              "start",
               "stop",
-              "relaunch",
+              "restart",
+              "remove",
               "home",
               "status",
               "refresh_check",
@@ -388,7 +392,6 @@
               "enum": [
                 "active",
                 "stopped",
-                "relaunching",
                 "retired"
               ],
               "type": "string"

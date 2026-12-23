@@ -108,12 +108,45 @@ class KimiWebSessionState:
     role_name: str = ""
     tmux_window_id: str | None = None
     tmux_pane_id: str | None = None
+    prepared: bool = False
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> KimiWebSessionState:
         """Validate reconstructed Web identity without touching its native host."""
 
         names = {field.name for field in fields(cls)}
+        if payload.get("prepared") is True:
+            if payload.get("web_identity") is not None:
+                raise BackendExecutionError("Prepared Kimi Web state must omit web_identity")
+            tmux_session_name = payload.get("tmux_session_name")
+            working_directory = payload.get("working_directory")
+            cookie_path = payload.get("cookie_path")
+            if (
+                not isinstance(tmux_session_name, str)
+                or not tmux_session_name.strip()
+                or not isinstance(working_directory, str)
+                or not Path(working_directory).is_absolute()
+                or not isinstance(cookie_path, str)
+                or not Path(cookie_path).is_absolute()
+            ):
+                raise BackendExecutionError("Prepared Kimi Web state is invalid")
+            return cls(
+                origin="",
+                web_identity={},
+                bootstrap_path="",
+                cookie_path=cookie_path,
+                control_path="",
+                supervisor_pid=0,
+                supervisor_birth_token="",
+                tmux_session_name=tmux_session_name,
+                evidence_path="",
+                working_directory=working_directory,
+                native_pid=0,
+                native_birth_token="",
+                turn_index=int(payload.get("turn_index", 0)),
+                role_name=str(payload.get("role_name", "")),
+                prepared=True,
+            )
         state = cls(**{name: value for name, value in payload.items() if name in names})
         GatewayWebExecutionIdentityV1.model_validate(state.web_identity)
         native_id(state.web_identity["native_session_id"])
@@ -144,7 +177,12 @@ class KimiWebSessionState:
     def to_payload(self) -> dict[str, Any]:
         """Return owner evidence without any bearer value."""
 
-        return {**asdict(self), "browser_url": self.browser_url}
+        payload = {**asdict(self), "browser_url": self.browser_url}
+        if self.prepared:
+            payload["web_identity"] = None
+        else:
+            payload.pop("prepared", None)
+        return payload
 
     @property
     def browser_url(self) -> str:
@@ -202,7 +240,10 @@ class KimiWebSession:
             or Path(state.working_directory) != launch_plan.working_directory.resolve()
         ):
             raise BackendExecutionError("Kimi Web requires its exact persisted workspace")
-        elif Path(state.cookie_path) != launch_plan.home_path.resolve() / "server.token":
+        elif (
+            state.prepared is not True
+            and Path(state.cookie_path) != launch_plan.home_path.resolve() / "server.token"
+        ):
             raise BackendExecutionError("Kimi Web credential escaped its private home")
         return instance
 
@@ -649,6 +690,8 @@ class KimiWebSession:
         """Stop only the captured supervisor and native descendants."""
 
         state = self.state
+        if state.prepared is True:
+            return SessionControlResult("ok", "terminate", "Stopped prepared Kimi Web host.")
         try:
             (Path(state.bootstrap_path).parent / "open-browser.html").unlink(missing_ok=True)
             supervisor_file = Path(state.bootstrap_path).parent / "supervisor.json"
@@ -683,6 +726,29 @@ class KimiWebSession:
 
         selected = chat_session or RelaunchChatSessionSelection(mode="new")
         previous = self.state
+        if previous.prepared is True:
+            if selected.mode not in {"new", "exact"} or (
+                selected.mode == "exact" and not selected.session_id
+            ):
+                return SessionControlResult(
+                    "error", "relaunch", "Kimi Web requires new or an exact saved session ID."
+                )
+            self.m_state = None
+            try:
+                self._start(
+                    role_name=previous.role_name,
+                    tmux_session_name=previous.tmux_session_name,
+                    resume_id=selected.session_id if selected.mode == "exact" else None,
+                )
+            except BackendExecutionError as exc:
+                self.m_state = previous
+                return SessionControlResult("error", "relaunch", str(exc))
+            except (OSError, ValueError, RuntimeError):
+                self.m_state = previous
+                return SessionControlResult(
+                    "error", "relaunch", "Kimi Web relaunch could not be verified."
+                )
+            return SessionControlResult("ok", "relaunch", "Started the owned Kimi Web host.")
         exact = previous.web_identity["native_session_id"]
         if selected.mode not in {"new", "exact"} or (
             selected.mode == "exact" and selected.session_id != exact

@@ -79,9 +79,9 @@ The explicit `houmao-mgr cao ...` namespace and top-level `houmao-mgr launch` ar
 Useful pair runtime controls:
 
 - `houmao-mgr agents global list` shows active lifecycle records by default. Use `--state stopped`, `--state retired`, or `--state all` when you intentionally want lifecycle-inclusive discovery instead of the normal live-control view.
-- `houmao-mgr agents single --agent-name <friendly-name> state|prompt|interrupt|stop|relaunch ...` targets exactly one explicitly selected local managed agent.
-- `houmao-mgr agents self relaunch` refreshes only the active current managed tmux session. Broader stopped/degraded recovery belongs to `houmao-mgr agents single --agent-name <friendly-name> relaunch`.
-- `houmao-mgr agents single --agent-name <friendly-name> stop` stops a live tmux-backed managed agent. For local relaunchable sessions, stop preserves a stopped lifecycle registry record with the durable manifest path, session root, last-known tmux session name, and relaunch posture needed for later selected-agent relaunch or cleanup.
+- `houmao-mgr agents single --agent-name <friendly-name> state|control|start|stop|restart|remove ...` targets exactly one explicitly selected local managed agent.
+- `houmao-mgr agents self restart` refreshes only the active current managed session. Selected-agent `start` (`stopped -> active`), degraded/stale `restart`, `stop`, and `remove` belong to `houmao-mgr agents single --agent-name <friendly-name> ...`.
+- `houmao-mgr agents single --agent-name <friendly-name> stop` stops a live tmux-backed managed agent. For local relaunchable sessions, stop preserves a `stopped` lifecycle registry record with the durable manifest path, session root, and last-known tmux session name needed for later `project agents rebuild`, `agents single ... start`, or `agents single ... remove`.
 Run the maintained server API surface with `houmao-passive-server serve`. Manager commands that accept a pair-authority port default to the passive-server port `9891` when no explicit port is supplied.
 
 For sessions adopted under an earlier release, see [Upgrading From Manual Session Adoption](run-phase/session-lifecycle.md#upgrading-from-manual-session-adoption).
@@ -96,7 +96,7 @@ For pair-owned mailbox follow-up, use `houmao-mgr agents single --agent-name <na
 
 For actor-pack work outside managed launch, use `houmao-mgr system-skills list|install|status|doctor|upgrade|uninstall ...`. `--home` is optional for single-target lifecycle commands: omitted `--home` resolves from the tool-native home env var first and otherwise falls back to the project-scoped default home for tool targets, while `--tool universal` resolves to `~/.agents`. External install and upgrade default to the `admin` pack; repeat `--pack admin|agent` for an explicit selection. Read-only doctor defaults to the expected `agent` pack and can also resolve a persistent home through `--agent-id` or unique `--agent-name`. Uninstall removes only selected config-owned packs, or every owned pack when `--pack` is omitted. That surface is documented in [system-skills](cli/system-skills.md).
 
-Selected-agent cleanup commands under `houmao-mgr agents single ... cleanup session|logs|mailbox` support `--dry-run` and return structured `planned_actions`, `applied_actions`, `blocked_actions`, and `preserved_actions`. Plain and fancy modes print populated cleanup actions line by line, while `--print-json` preserves the machine-readable output. `agents self cleanup` is not a maintained public path.
+Session removal and registry retirement or purge run through `houmao-mgr agents single ... remove [--dry-run] [--force] [--purge]`, while session-local log and mailbox-secret maintenance stays under `houmao-mgr agents single ... cleanup logs|mailbox [--dry-run]`. Both return structured `planned_actions`, `applied_actions`, `blocked_actions`, and `preserved_actions`. Plain and fancy modes print populated actions line by line, while `--print-json` preserves the machine-readable output. `agents self` omits `remove` and `cleanup`.
 
 For API-backed validation, run `houmao-passive-server` on `9891` and target it from `houmao-mgr` commands that accept pair-authority options:
 
@@ -105,7 +105,7 @@ houmao-mgr agents single --agent-id <agent-id> state --port 9891
 houmao-mgr agents single --agent-id <agent-id> control prompt --port 9891 --text "Summarize the latest turn."
 ```
 
-Select gateway settings at launch. Managed launches start a healthy gateway before acknowledging success. If it dies, inspect saved state or run `houmao-mgr agents single --agent-id ID relaunch`.
+Select gateway settings at create or launch. Managed launches start a healthy gateway before acknowledging success. If it dies, inspect saved state or run `houmao-mgr agents single --agent-id ID restart`.
 
 The low-level runtime `mail` command operates on resumed mailbox-enabled sessions and supports `list`, `send`, and `reply` among its TUI-mediated mailbox prompt surfaces.
 

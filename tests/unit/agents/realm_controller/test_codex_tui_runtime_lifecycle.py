@@ -566,8 +566,8 @@ def test_runtime_codex_tui_launch_hydrate_observe_prompt_stop_and_revive(
         assert revived_obs.connection_ready is True
         assert revived_obs.terminal_attachment == "attached"
 
-        # Live fresh relaunch rotates generation and binds a brand new Codex thread.
-        fresh_result = revived.relaunch(chat_session=RelaunchChatSessionSelection(mode="new"))
+        # Live fresh restart rotates generation and binds a brand new Codex thread.
+        fresh_result = revived.restart(chat_session=RelaunchChatSessionSelection(mode="new"))
         assert fresh_result.status == "ok", fresh_result.detail
         assert revived.backend_session.native_session_id != original_thread
         assert revived.observe_managed_tui().terminal_attachment == "attached"
@@ -889,8 +889,8 @@ def test_persisted_legacy_codex_local_interactive_inspect_and_stop_allowed_but_r
         assert any(CODEX_LEGACY_TUI_TRACKING_WARNING in msg for msg in inspected.startup_warnings)
         assert any(CODEX_LEGACY_TUI_TRACKING_WARNING in rec.message for rec in caplog.records)
 
-        # 2. Relaunch fails explicitly BEFORE mutating generation, manifest, or registry.
-        refused = controller.relaunch()
+        # 2. Restart fails explicitly BEFORE mutating generation, manifest, or registry.
+        refused = controller.restart()
         assert refused.status == "error"
         assert refused.detail == codex_legacy_tui_tracking_rejection_message(action="relaunch")
         assert controller.registry_generation_id == original_generation

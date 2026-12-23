@@ -319,7 +319,7 @@ def test_owned_web_exact_relaunch_atomically_hands_registry_and_gateway_to_new_g
             )
         )
         _wait(runtime)
-        result = controller.relaunch(
+        result = controller.restart(
             chat_session=RelaunchChatSessionSelection(
                 mode="exact", session_id=original["native_session_id"]
             )

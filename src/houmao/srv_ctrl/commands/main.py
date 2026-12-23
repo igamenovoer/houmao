@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             code = "retired_operation"
         corrections = {
             "gateway_outcome_unknown": "Inspect the original operation or saved evidence before taking another action.",
-            "gateway_dead": "Inspect saved state, usage or turn logs, or relaunch the agent.",
+            "gateway_dead": "Inspect saved state, usage or turn logs, or restart the agent.",
             "gateway_required": "Bare agents support immediate same-host control and one-off email. Launch without --no-gateway for gateway services.",
             "retired_operation": GATEWAY_LIFECYCLE_GUIDANCE,
             "invalid_gateway_url": "Use --gateway-base-url https://HOST/PREFIX and select --instance NAME separately.",

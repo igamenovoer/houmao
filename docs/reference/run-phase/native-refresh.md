@@ -36,35 +36,35 @@ Manual refresh first observes common state. Complete current evidence permits `m
 
 Check mode exits zero only for complete confirmed common freshness. Refresh exits zero for verified already-current, confirmed common refresh, or qualified automatic coverage with explicit future boundaries. Busy, partial/unverified, restart-required, unsupported, unavailable, failed, and uncertain results exit nonzero while preserving typed evidence in JSON output.
 
-## Refresh and Relaunch
+## Refresh and Restart
 
 Refresh preserves the running harness process and bound conversation. Internal plugin resources or MCP subprocesses can reload. Pending native-special-plugin or host-module updates do not invalidate confirmed current skills/MCP unless they impair those resources or native readiness. Partial application is retained; no rollback is claimed.
 
-Refresh never invokes agent restart, a host-exit hook, cold activation, or relaunch. It rejects force/restart/install options. A common resource known to require restart produces `restart_required`, preserving any already-applied changes. The operator can separately invoke:
+Refresh never invokes agent `restart`, a host-exit hook, or cold activation. It rejects force/restart/install options. A common resource known to require restart produces `restart_required`, preserving any already-applied changes. The operator can separately invoke:
 
 ```sh
-houmao-mgr agents single --agent-id <id> relaunch
+houmao-mgr agents single --agent-id <id> restart
 ```
 
-Relaunch remains manifest-backed and can regenerate launch-derived material. Its existing stored/default conversation policy applies, which is not exact continuation by default. Refresh neither resolves edited Houmao launch profiles nor regenerates system prompts, brain configuration, or installed skills. It does not repair missing native files from a saved launch snapshot.
+`restart` remains manifest-backed and uses the agent's existing built home, with its stored or default conversation policy (not exact continuation by default). Refresh neither resolves edited Houmao launch profiles nor regenerates system prompts, brain configuration, or installed skills. To apply edited launch profiles onto a `stopped` home, use `project agents rebuild --agent-id <id>` followed by `agents single --agent-id <id> start`. Refresh does not repair missing native files from a saved launch snapshot.
 
 ## Gateway and Failure Handling
 
 The owning gateway exposes `GET /v1/native-home`, read-only `GET /v1/control/refresh`, and observe-first `POST /v1/control/refresh`. The passive server mirrors them under `/houmao/agents/{agent_ref}/gateway/`. GET returns a normal typed observation when freshness is pending or unknown. POST preserves typed action statuses and partial effects; the proxy adds no activation, retry, or freshness evaluation.
 
-Managed native-home and refresh operations require the live gateway. After gateway loss, inspect saved artifacts or relaunch. An explicitly bare agent supports qualified local reads and automatic/no-op refresh observations. Native reload requires a managed launch.
+Managed native-home and refresh operations require the live gateway. After gateway loss, inspect saved artifacts or recover with `agents single ... restart`. An explicitly bare agent supports qualified local reads and automatic/no-op refresh observations. Native reload requires a managed launch.
 
 The manager and passive server verify that the reached gateway belongs to the selected native execution. Later requests carry a captured identity precondition, so port reuse or agent replacement cannot silently retarget refresh. Authentication and preflight consume the original refresh deadline; expiry prevents a later native handoff.
 
 Live manual reload requires immediate native admission. Busy agents, pending input/interactions, or shared active execution produce a refusal instead of waiting inside a calling agent's own tool invocation. Native automatic updates remain allowed independently.
 
-A lost response can leave a native operation active. Report uncertainty and inspect state; do not automatically replay it. Managed ordinary work stays blocked while native settlement/readiness is uncertain. Unknown freshness alone does not keep an otherwise settled valid runtime blocked. Status, interruption, and explicit relaunch remain available.
+A lost response can leave a native operation active. Report uncertainty and inspect state; do not automatically replay it. Managed ordinary work stays blocked while native settlement/readiness is uncertain. Unknown freshness alone does not keep an otherwise settled valid runtime blocked. Status, interruption, and explicit `restart` remain available.
 
 ## Execution Owner Routing
 
 For an executor-managed agent, `home`, `refresh --check`, and refresh enter the recorded owner context before reading manifests or contacting native/gateway endpoints. The returned home descriptor's `identity` includes `execution_context_id`, `execution_host_id`, and owner UID/GID/account metadata. The path belongs to that context. Check/inspection creates no caller-local home or repaired runtime state.
 
-Owner routing retains the refresh/relaunch boundary described above. It does not restart the harness, regenerate launch-profile-derived material, or alter another same-user agent's credential selection. An unavailable owner or a failed binding/generation check produces an explicit result without trying a caller-local manifest, similarly named tmux session, or loopback port. A lost refresh response remains indeterminate until owner inspection establishes current state; it is not replayed automatically. See [execution contexts](execution-contexts.md).
+Owner routing retains the refresh/restart boundary described above. It does not restart the harness, regenerate launch-profile-derived material, or alter another same-user agent's credential selection. An unavailable owner or a failed binding/generation check produces an explicit result without trying a caller-local manifest, similarly named tmux session, or loopback port. A lost refresh response remains indeterminate until owner inspection establishes current state; it is not replayed automatically. See [execution contexts](execution-contexts.md).
 
 ## Qualification
 

@@ -36,7 +36,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 ## Actor Frame Gate
 
-This parent-scoped routine loads only through `houmao-shared-routines` and requires an immutable `admin` or verified `agent` frame; missing or mismatched frames fail closed. Inspection is strictly read-only in both branches. Route `request`/`prompt`/`interrupt`/`send-keys` to `houmao-shared-routines->houmao-agent-messaging`, gateway `attach`/`detach`/reminders/`mail-notifier` to `houmao-shared-routines->houmao-agent-gateway`, mailbox binding/root mutations to `houmao-shared-routines->houmao-mailbox-mgr`, and `stop`/`relaunch`/`cleanup` to `houmao-shared-routines->houmao-agent-instance`.
+This parent-scoped routine loads only through `houmao-shared-routines` and requires an immutable `admin` or verified `agent` frame; missing or mismatched frames fail closed. Inspection is strictly read-only in both branches. Route `request`/`prompt`/`interrupt`/`send-keys` to `houmao-shared-routines->houmao-agent-messaging`, gateway reminders/`mail-notifier`/recovery details to `houmao-shared-routines->houmao-agent-gateway`, mailbox binding/root mutations to `houmao-shared-routines->houmao-mailbox-mgr`, and `create`/`launch`/`rebuild`/`start`/`stop`/`restart`/`remove`/`cleanup` to `houmao-shared-routines->houmao-agent-instance`.
 
 ## Subcommands
 

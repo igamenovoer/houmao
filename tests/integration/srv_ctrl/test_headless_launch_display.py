@@ -219,7 +219,7 @@ def test_headless_launch_display_survives_profile_edit(
     session_name = launch["tmux_session_name"]
     _assert_live_display(display_tmux_socket, session_name, agent_def_dir, manifest_path, **display)
 
-    _invoke(*agent_selector, "relaunch")
+    _invoke(*agent_selector, "restart")
     metadata = _manifest(manifest_path)["launch_plan"]["metadata"]
     assert metadata["headless_display_style"] == style
     assert metadata["headless_display_detail"] == "detail"
@@ -241,7 +241,7 @@ def test_headless_launch_display_survives_profile_edit(
             display_tmux_socket, session_name, agent_def_dir, manifest_path, **fallback
         )
         _omit_display_detail(manifest_path)
-        _invoke(*agent_selector, "relaunch")
+        _invoke(*agent_selector, "restart")
         metadata = _manifest(manifest_path)["launch_plan"]["metadata"]
         assert metadata["headless_display_style"] == "json"
         assert metadata["headless_display_detail"] == "concise"

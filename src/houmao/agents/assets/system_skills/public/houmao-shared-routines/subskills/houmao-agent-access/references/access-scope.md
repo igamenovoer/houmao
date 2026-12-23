@@ -2,7 +2,7 @@
 
 The actor frame routes a request. Retained policy administration requires the verified execution owner's local authority. An enrolled gateway administrator has all supported gateway permissions subject to operation prerequisites. A verified initialized empty roster gives that same gateway authority to reachable callers. An unavailable or uninitialized policy establishes no open access.
 
-Retained policy is scoped to a logical agent and execution context. A peer principal stays stable through key rotation, source relaunch, and changes to the source's operating-system account or tmux topology, provided the source can prove the currently enrolled key. The target gateway uses current retained policy when it admits work and can recheck permissions at the effect boundary.
+Retained policy is scoped to a logical agent and execution context. A peer principal stays stable through key rotation, source `stop`/`start` or `restart`, and changes to the source's operating-system account or tmux topology, provided the source can prove the currently enrolled key. The target gateway uses current retained policy when it admits work and can recheck permissions at the effect boundary.
 
 ## Select a Gateway
 

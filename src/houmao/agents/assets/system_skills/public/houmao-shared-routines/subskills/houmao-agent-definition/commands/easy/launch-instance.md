@@ -58,7 +58,6 @@ Add optional flags only when the user supplied them explicitly or the selected t
 - `--gateway-background` only when the user explicitly requests detached background gateway execution
 - gateway TUI timing overrides only when explicitly requested
 - `--workdir` and `--executor <profile>` (trusted execution profile for the target context)
-- `--reuse-home` (restart on a compatible stopped preserved home for the resolved identity) and `--force [keep-stale|clean]` (replace an existing fresh live owner when explicitly requested)
 - `--env-set NAME=value|NAME`
 - `--mail-transport filesystem|email`, `--mail-root`, `--mail-account-dir`
 - `--managed-header` / `--no-managed-header` and repeatable `--managed-header-section SECTION=enabled|disabled` (`MANAGED_PROMPT_HEADER_VERSION = 2`)
@@ -69,7 +68,8 @@ Add optional flags only when the user supplied them explicitly or the selected t
 - `--specialist` and `--profile` are mutually exclusive.
 - Profile-backed launch applies stored profile defaults before direct CLI overrides.
 - A launch-level `--mode` overrides the stored mode for this instance. Omit it to preserve the profile default. See [Qualified Run Modes](../../references/common/profile-lanes.md#qualified-run-modes) for tool defaults.
-- A launch-level tmux choice overrides the saved profile for this birth. See [Tmux Server Choices](../../references/common/tmux-server.md) for owner-side resolution, fallback precedence, and relaunch.
+- `project agents launch` performs fresh birth only (`create` + `start`) and fails if an existing `active` or `stopped` agent owns the resolved `agent_id`. To materialize a `stopped` home without starting, use `project agents create`; to update a `stopped` home in place, use `project agents rebuild --agent-id <id>` followed by `agents single --agent-id <id> start`; for a clean replacement, run `agents single --agent-id <id> remove --force --purge` before launching.
+- A launch-level tmux choice overrides the saved profile for this birth. See [Tmux Server Choices](../../references/common/tmux-server.md) for owner-side resolution, fallback precedence, and `start`/`restart` continuity.
 - Choose prompt policy separately from run mode. For Kimi, set `--prompt-mode unattended` to disable interactive questions through Houmao.
 - Profile-backed launch applies any stored memo seed before prompt composition and provider startup.
 - Direct specialist-backed launch does not apply a stored memo seed because no reusable profile was selected.

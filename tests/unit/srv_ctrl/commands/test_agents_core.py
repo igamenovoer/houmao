@@ -39,8 +39,13 @@ from houmao.owned_paths import (
 from houmao.project.catalog import ManagedContentRef
 from houmao.project.launch_profiles import ResolvedLaunchProfileMemoSeed
 from houmao.srv_ctrl.commands.agents.core import (
+    LocalManagedAgentPreparedResult,
     _resolve_launch_profile_system_skill_policy_or_click,
+    build_local_prepared_completion,
+    create_managed_agent_locally,
     launch_managed_agent_locally,
+    rebuild_managed_agent_locally,
+    render_local_launch_completion,
 )
 from houmao.srv_ctrl.commands.main import cli
 
@@ -1340,10 +1345,22 @@ def test_launch_managed_agent_locally_can_disable_default_managed_header(
     }
 
 
-def test_launch_managed_agent_locally_fails_before_build_without_force_on_live_owner(
+@pytest.mark.parametrize(
+    ("lifecycle_state", "expected_guidance"),
+    [
+        ("active", "remove --force --purge"),
+        ("stopped", "project agents rebuild --agent-id"),
+        ("retired", "remove --purge"),
+    ],
+)
+def test_launch_managed_agent_locally_rejects_existing_agent_id_for_fresh_birth(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    lifecycle_state: str,
+    expected_guidance: str,
 ) -> None:
+    """Fresh `launch` refuses any active, stopped, or retired agent_id before building."""
+
     runtime_root = (tmp_path / "runtime").resolve()
     jobs_root = (tmp_path / "jobs").resolve()
     mailbox_root = (tmp_path / "mailbox").resolve()
@@ -1369,23 +1386,27 @@ def test_launch_managed_agent_locally_fails_before_build_without_force_on_live_o
         overlay_root=overlay_root,
         source_agent_def_dir=source_agent_def_dir,
     )
+    existing_id = derive_agent_id_from_name("worker-a")
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
         lambda agent_id: SimpleNamespace(
+            agent_id=existing_id,
+            agent_name="worker-a",
+            lifecycle=SimpleNamespace(state=lifecycle_state),
             identity=SimpleNamespace(backend="codex_headless", tool="codex"),
             runtime=SimpleNamespace(manifest_path=str(tmp_path / "manifest.json")),
         ),
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: pytest.fail("builder should not run without `--force`"),
+        lambda request: pytest.fail("builder should not run on an existing agent_id"),
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: pytest.fail("runtime should not start without `--force`"),
+        lambda **kwargs: pytest.fail("runtime should not start on an existing agent_id"),
     )
 
-    with pytest.raises(click.ClickException, match="Rerun with `--force`"):
+    with pytest.raises(click.ClickException) as exc_info:
         launch_managed_agent_locally(
             agents="researcher",
             agent_name="worker-a",
@@ -1401,23 +1422,25 @@ def test_launch_managed_agent_locally_fails_before_build_without_force_on_live_o
             headless_display_detail="concise",
         )
 
+    assert expected_guidance in str(exc_info.value)
+
 
 @pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_keep_stale_reuses_predecessor_home(
+def test_create_managed_agent_locally_prepares_stopped_session_without_starting_processes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """`create_managed_agent_locally` builds the home and calls `prepare_runtime_session` only."""
+
     runtime_root = (tmp_path / "runtime").resolve()
     jobs_root = (tmp_path / "jobs").resolve()
     mailbox_root = (tmp_path / "mailbox").resolve()
     overlay_root = (tmp_path / "overlay").resolve()
     working_directory = (tmp_path / "workdir").resolve()
     source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_root = runtime_root / "codex_headless" / "session-1"
-    session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
-    home_path = runtime_root / "homes" / "home-123"
     build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
+    session_manifest_path = (runtime_root / "codex_headless" / "sess-1" / "manifest.json").resolve()
+    home_path = (runtime_root / "homes" / "home-1").resolve()
 
     for path in (
         runtime_root,
@@ -1426,11 +1449,10 @@ def test_launch_managed_agent_locally_keep_stale_reuses_predecessor_home(
         overlay_root,
         working_directory,
         source_agent_def_dir,
-        session_root,
-        job_dir,
         home_path,
     ):
         path.mkdir(parents=True, exist_ok=True)
+    build_manifest_path.write_text("{}\n", encoding="utf-8")
 
     _install_basic_launch_patches(
         monkeypatch,
@@ -1440,204 +1462,53 @@ def test_launch_managed_agent_locally_keep_stale_reuses_predecessor_home(
         overlay_root=overlay_root,
         source_agent_def_dir=source_agent_def_dir,
     )
-
-    record = SimpleNamespace(
-        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-    )
-    state = {"record_present": True}
-    stop_calls: list[object] = []
-    captured: dict[str, object] = {}
-
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: record if state["record_present"] else None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
-        lambda path: SimpleNamespace(path=path, payload={}),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
-        lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
-            launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding=None))
-            ),
-            tmux=None,
-            brain_manifest_path=str(tmp_path / "brain.yaml"),
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_brain_manifest",
-        lambda path: {
-            "runtime": {
-                "runtime_root": str(runtime_root),
-                "home_id": "home-123",
-                "home_path": str(home_path),
-            }
-        },
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
-        lambda **kwargs: SimpleNamespace(mode="local"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: (
-            stop_calls.append(target),
-            state.__setitem__("record_present", False),
-            SimpleNamespace(success=True, detail="stopped"),
-        )[2],
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: (
-            captured.setdefault("build_request", request),
-            SimpleNamespace(manifest_path=build_manifest_path),
-        )[1],
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: (
-            captured.setdefault("runtime_kwargs", kwargs),
-            SimpleNamespace(
-                agent_identity="worker-a",
-                agent_id="agent-123",
-                tmux_session_name="worker-a",
-                manifest_path=build_manifest_path,
-            ),
-        )[1],
-    )
-
-    launch_managed_agent_locally(
-        agents="researcher",
-        agent_name="worker-a",
-        agent_id=None,
-        agent_id_mode="name-hash",
-        auth=None,
-        session_name="worker-a",
-        mode="headless",
-        provider="codex",
-        working_directory=working_directory,
-        source_agent_def_dir=source_agent_def_dir,
-        headless_display_style="plain",
-        headless_display_detail="concise",
-        force_mode="keep-stale",
-    )
-
-    assert len(stop_calls) == 1
-    assert captured["build_request"].home_id == "home-123"
-    assert captured["build_request"].existing_home_mode == "keep-stale"
-    assert captured["runtime_kwargs"]["managed_force_mode"] == "keep-stale"
-
-
-@pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_reuse_home_rebuilds_stopped_predecessor_home(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_root = runtime_root / "codex_headless" / "session-1"
-    session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
-    home_path = runtime_root / "homes" / "home-123"
-    build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-        session_root,
-        job_dir,
-        home_path,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
-
-    record = SimpleNamespace(
-        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-        terminal=SimpleNamespace(last_session_name="HOUMAO-worker-a"),
-    )
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
         lambda agent_id: None,
     )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunchable_managed_agent_record_by_agent_id",
-        lambda agent_id: record,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: pytest.fail("stopped preserved-home reuse should not stop a live target"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
-        lambda path: SimpleNamespace(path=path, payload={}),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
-        lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
-            launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding=None))
-            ),
-            tmux=None,
-            brain_manifest_path=str(tmp_path / "brain.yaml"),
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_brain_manifest",
-        lambda path: {
-            "runtime": {
-                "runtime_root": str(runtime_root),
-                "home_id": "home-123",
-                "home_path": str(home_path),
-            }
-        },
-    )
+    captured: dict[str, object] = {}
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.build_brain_home",
         lambda request: (
             captured.setdefault("build_request", request),
-            SimpleNamespace(manifest_path=build_manifest_path),
+            SimpleNamespace(manifest_path=build_manifest_path, acquired_hermes_profile=None),
         )[1],
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: (
-            captured.setdefault("runtime_kwargs", kwargs),
-            SimpleNamespace(
-                agent_identity="worker-a",
-                agent_id="agent-123",
-                tmux_session_name="worker-a",
-                manifest_path=build_manifest_path,
-            ),
-        )[1],
+        lambda **kwargs: pytest.fail("create must not invoke start_runtime_session"),
+    )
+    prepared_stub = SimpleNamespace(
+        agent_id=derive_agent_id_from_name("worker-created"),
+        agent_name="worker-created",
+        agent_identity="worker-created",
+        tool="codex",
+        mode="headless",
+        backend="codex_headless",
+        gateway_mode="managed",
+        role_name="researcher",
+        brain_manifest_path=build_manifest_path,
+        home_path=home_path,
+        manifest_path=session_manifest_path,
+        session_root=session_manifest_path.parent,
+        agent_def_dir=source_agent_def_dir,
+        tmux_session_name="HOUMAO-worker-created",
+        registry_generation_id="gen-1",
+        lifecycle_state="stopped",
+        stop_reason="created",
+        has_started=False,
+        gateway_desired_config_path=None,
+        agent_identity_warnings=(),
+        startup_warnings=(),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.prepare_runtime_session",
+        lambda **kwargs: (captured.setdefault("prepare_kwargs", kwargs), prepared_stub)[1],
     )
 
-    launch_managed_agent_locally(
+    result = create_managed_agent_locally(
         agents="researcher",
-        agent_name="worker-a",
+        agent_name="worker-created",
         agent_id=None,
         agent_id_mode="name-hash",
         auth=None,
@@ -1648,85 +1519,89 @@ def test_launch_managed_agent_locally_reuse_home_rebuilds_stopped_predecessor_ho
         source_agent_def_dir=source_agent_def_dir,
         headless_display_style="plain",
         headless_display_detail="concise",
-        launch_profile_provenance={
-            "relaunch": {
-                "chat_session": {
-                    "mode": "tool_last_or_new",
-                }
-            }
-        },
-        reuse_home=True,
+        launch_profile_mail_notifier_appendix_text="Check inbox first.",
     )
 
-    assert captured["build_request"].home_id == "home-123"
-    assert captured["build_request"].existing_home_mode is None
-    assert captured["build_request"].reuse_home is True
-    assert captured["build_request"].launch_profile_provenance == {
-        "relaunch": {
-            "chat_session": {
-                "mode": "tool_last_or_new",
-            }
-        }
-    }
-    assert captured["runtime_kwargs"]["managed_force_mode"] is None
-    assert captured["runtime_kwargs"]["tmux_session_name"] is None
-    assert captured["runtime_kwargs"]["default_tmux_session_name"] == "HOUMAO-worker-a"
-    assert "relaunch_chat_session" not in captured["runtime_kwargs"]
+    assert isinstance(result, LocalManagedAgentPreparedResult)
+    assert result.prepared is prepared_stub
+    assert captured["prepare_kwargs"]["mail_notifier_appendix_text"] == "Check inbox first."
+    assert captured["prepare_kwargs"]["gateway_auto_attach"] is True
+    assert captured["prepare_kwargs"]["agent_name"] == "worker-created"
+
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
+        lambda path: SimpleNamespace(path=path, payload={}),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
+        lambda payload, source: SimpleNamespace(
+            tool="codex",
+            mode="headless",
+            gateway_mode="managed",
+            backend="codex_headless",
+        ),
+    )
+
+    completion = build_local_prepared_completion(
+        prepared_result=result, agent_name="worker-created"
+    )
+    assert completion.payload["status"] == "Managed agent created"
+    assert completion.payload["lifecycle_state"] == "stopped"
+    assert completion.payload["stop_reason"] == "created"
+    assert completion.payload["has_started"] is False
+    assert completion.payload["native_surface"] is None
+    assert completion.payload["home_path"] == str(home_path)
+    assert completion.payload["next_step"] == (
+        f"houmao-mgr agents single --agent-id {prepared_stub.agent_id} start"
+    )
+    assert "attach_command" not in completion.payload
+    assert "terminal_handoff" not in completion.payload
 
 
-@pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_reuse_home_explicit_session_name_override_wins(
+def test_render_local_launch_completion_omits_tmux_auto_attach_for_stopped_results(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_root = runtime_root / "codex_headless" / "session-1"
-    session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
-    home_path = runtime_root / "homes" / "home-123"
-    build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
+    """Prepared `create`/`rebuild` results must never auto-attach to tmux."""
 
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-        session_root,
-        job_dir,
-        home_path,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
+    prepared_stub = SimpleNamespace(
+        agent_id="agent-stopped-1",
+        agent_name="worker-stopped",
+        agent_identity="worker-stopped",
+        tool="codex",
+        mode="tui",
+        backend="codex_app_server_tui",
+        gateway_mode="managed",
+        role_name="researcher",
+        brain_manifest_path=tmp_path / "brain.yaml",
+        home_path=tmp_path / "home",
+        manifest_path=tmp_path / "manifest.json",
+        session_root=tmp_path,
+        agent_def_dir=tmp_path / "agents",
+        tmux_session_name="HOUMAO-worker-stopped",
+        registry_generation_id="gen-1",
+        lifecycle_state="stopped",
+        stop_reason="created",
+        has_started=False,
+        gateway_desired_config_path=None,
+        agent_identity_warnings=(),
+        startup_warnings=(),
     )
-
-    record = SimpleNamespace(
-        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-        terminal=SimpleNamespace(last_session_name="HOUMAO-worker-a"),
-    )
-    captured: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunchable_managed_agent_record_by_agent_id",
-        lambda agent_id: record,
+    result = LocalManagedAgentPreparedResult(
+        prepared=prepared_stub,
+        memory=SimpleNamespace(
+            memory_root=tmp_path / "mem",
+            memo_file=tmp_path / "mem" / "houmao-memo.md",
+            pages_dir=tmp_path / "mem" / "pages",
+        ),
+        runtime_root=tmp_path / "runtime",
+        mailbox_root=tmp_path / "mailbox",
+        runtime_root_detail="default",
+        mailbox_root_detail="default",
+        overlay_root=tmp_path / "overlay",
+        overlay_root_detail="discovered",
+        project_overlay_bootstrapped=False,
+        overlay_bootstrap_detail="existing",
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
@@ -1735,269 +1610,53 @@ def test_launch_managed_agent_locally_reuse_home_explicit_session_name_override_
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
         lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
-            launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding=None))
-            ),
+            tool="codex",
+            mode="tui",
+            gateway_mode="managed",
+            backend="codex_app_server_tui",
+            native_surface=None,
             tmux=None,
-            brain_manifest_path=str(tmp_path / "brain.yaml"),
         ),
     )
+    completion = build_local_prepared_completion(
+        prepared_result=result, agent_name="worker-stopped"
+    )
+
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_brain_manifest",
-        lambda path: {
-            "runtime": {
-                "runtime_root": str(runtime_root),
-                "home_id": "home-123",
-                "home_path": str(home_path),
-            }
-        },
+        "houmao.srv_ctrl.commands.agents.core._caller_has_interactive_terminal",
+        lambda: True,
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: (
-            captured.setdefault("build_request", request),
-            SimpleNamespace(manifest_path=build_manifest_path),
-        )[1],
+        "houmao.srv_ctrl.commands.agents.core.attach_tmux_session_shared",
+        lambda **kwargs: pytest.fail("stopped create/rebuild result must never auto-attach"),
     )
+    emitted: list[dict[str, object]] = []
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: (
-            captured.setdefault("runtime_kwargs", kwargs),
-            SimpleNamespace(
-                agent_identity="worker-a",
-                agent_id="agent-123",
-                tmux_session_name="worker-a-debug",
-                manifest_path=build_manifest_path,
-            ),
-        )[1],
+        "houmao.srv_ctrl.commands.agents.core.emit",
+        lambda payload, **kwargs: emitted.append(dict(payload)),
     )
 
-    launch_managed_agent_locally(
-        agents="researcher",
-        agent_name="worker-a",
-        agent_id=None,
-        agent_id_mode="name-hash",
-        auth=None,
-        session_name="worker-a-debug",
-        mode="headless",
-        provider="codex",
-        working_directory=working_directory,
-        source_agent_def_dir=source_agent_def_dir,
-        headless_display_style="plain",
-        headless_display_detail="concise",
-        reuse_home=True,
-    )
+    render_local_launch_completion(completion=completion)
 
-    assert captured["build_request"].home_id == "home-123"
-    assert captured["runtime_kwargs"]["tmux_session_name"] == "worker-a-debug"
-    assert captured["runtime_kwargs"]["default_tmux_session_name"] is None
-
-
-def test_launch_managed_agent_locally_reuse_home_fails_without_preserved_home(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunchable_managed_agent_record_by_agent_id",
-        lambda agent_id: None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: pytest.fail("builder should not run without a preserved home"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: pytest.fail("runtime should not start without a preserved home"),
-    )
-
-    with pytest.raises(
-        click.ClickException, match="requires one compatible stopped preserved home"
-    ):
-        launch_managed_agent_locally(
-            agents="researcher",
-            agent_name="worker-a",
-            agent_id=None,
-            agent_id_mode="name-hash",
-            auth=None,
-            session_name="worker-a",
-            mode="headless",
-            provider="codex",
-            working_directory=working_directory,
-            source_agent_def_dir=source_agent_def_dir,
-            headless_display_style="plain",
-            headless_display_detail="concise",
-            reuse_home=True,
-        )
-
-
-def test_launch_managed_agent_locally_reuse_home_rejects_live_owner_even_with_force(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_manifest_path = (tmp_path / "manifest.json").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: SimpleNamespace(
-            identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-            runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-            terminal=SimpleNamespace(last_session_name="HOUMAO-worker-a"),
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: pytest.fail("reuse-home should not stand down a live owner"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: pytest.fail("builder should not run when reuse-home hits a live owner"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: pytest.fail("runtime should not start when reuse-home hits a live owner"),
-    )
-
-    with pytest.raises(
-        click.ClickException,
-        match=r"Stop the live owner before attempting `--reuse-home` restart\.",
-    ):
-        launch_managed_agent_locally(
-            agents="researcher",
-            agent_name="worker-a",
-            agent_id=None,
-            agent_id_mode="name-hash",
-            auth=None,
-            session_name=None,
-            mode="headless",
-            provider="codex",
-            working_directory=working_directory,
-            source_agent_def_dir=source_agent_def_dir,
-            headless_display_style="plain",
-            headless_display_detail="concise",
-            force_mode="keep-stale",
-            reuse_home=True,
-        )
-
-
-def test_launch_managed_agent_locally_rejects_reuse_home_with_clean_force(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: pytest.fail("builder should not run for `--reuse-home --force clean`"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: pytest.fail("runtime should not start for `--reuse-home --force clean`"),
-    )
-
-    with pytest.raises(
-        click.ClickException,
-        match=r"`--reuse-home` is incompatible with `--force clean`",
-    ):
-        launch_managed_agent_locally(
-            agents="researcher",
-            agent_name="worker-a",
-            agent_id=None,
-            agent_id_mode="name-hash",
-            auth=None,
-            session_name="worker-a",
-            mode="headless",
-            provider="codex",
-            working_directory=working_directory,
-            source_agent_def_dir=source_agent_def_dir,
-            headless_display_style="plain",
-            headless_display_detail="concise",
-            force_mode="clean",
-            reuse_home=True,
-        )
+    assert len(emitted) == 1
+    payload = emitted[0]
+    assert payload["status"] == "Managed agent created"
+    assert payload["lifecycle_state"] == "stopped"
+    assert payload["stop_reason"] == "created"
+    assert payload["has_started"] is False
+    assert payload["native_surface"] is None
+    assert payload["next_step"] == "houmao-mgr agents single --agent-id agent-stopped-1 start"
+    assert "attach_command" not in payload
+    assert "terminal_handoff" not in payload
 
 
 @pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inputs(
+def test_rebuild_managed_agent_locally_reprojects_stopped_home_in_place(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """`rebuild_managed_agent_locally` validates stopped state and delegates `BuildRequest(reuse_home=True)`."""
+
     runtime_root = (tmp_path / "runtime").resolve()
     jobs_root = (tmp_path / "jobs").resolve()
     mailbox_root = (tmp_path / "mailbox").resolve()
@@ -2006,9 +1665,8 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
     source_agent_def_dir = (tmp_path / "agents").resolve()
     session_root = runtime_root / "codex_headless" / "session-1"
     session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
     home_path = runtime_root / "homes" / "home-123"
-    build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
+    build_manifest_path = (tmp_path / "brain.yaml").resolve()
 
     for path in (
         runtime_root,
@@ -2018,10 +1676,10 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
         working_directory,
         source_agent_def_dir,
         session_root,
-        job_dir,
         home_path,
     ):
         path.mkdir(parents=True, exist_ok=True)
+    session_manifest_path.write_text("{}\n", encoding="utf-8")
 
     _install_basic_launch_patches(
         monkeypatch,
@@ -2031,7 +1689,6 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
         overlay_root=overlay_root,
         source_agent_def_dir=source_agent_def_dir,
     )
-
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.resolve_native_launch_target",
         lambda **kwargs: SimpleNamespace(
@@ -2055,20 +1712,18 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
         ),
     )
 
-    record = SimpleNamespace(
+    stopped_record = SimpleNamespace(
+        agent_id="agent-123",
+        agent_name="worker-a",
+        mode="headless",
+        lifecycle=SimpleNamespace(state="stopped", relaunchable=True),
         identity=SimpleNamespace(backend="codex_headless", tool="codex"),
         runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
         terminal=SimpleNamespace(last_session_name="HOUMAO-worker-a"),
     )
-    captured: dict[str, object] = {}
-
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunchable_managed_agent_record_by_agent_id",
-        lambda agent_id: record,
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
+        lambda agent_id: stopped_record if agent_id == "agent-123" else None,
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
@@ -2077,12 +1732,15 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
         lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
+            mode="headless",
+            working_directory=str(working_directory),
+            gateway_mode="managed",
+            brain_manifest_path=str(build_manifest_path),
             launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding=None))
+                working_directory=str(working_directory),
+                mode="headless",
+                hermes_profile=None,
             ),
-            tmux=None,
-            brain_manifest_path=str(tmp_path / "brain.yaml"),
         ),
     )
     monkeypatch.setattr(
@@ -2095,279 +1753,118 @@ def test_launch_managed_agent_locally_reuse_home_projects_current_specialist_inp
             }
         },
     )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: (
-            captured.setdefault("build_request", request),
-            SimpleNamespace(manifest_path=build_manifest_path),
-        )[1],
+    captured: dict[str, object] = {}
+    rebuilt_stub = SimpleNamespace(
+        agent_id="agent-123",
+        agent_name="worker-a",
+        agent_identity="worker-a",
+        tool="codex",
+        mode="headless",
+        backend="codex_headless",
+        gateway_mode="managed",
+        role_name="researcher",
+        brain_manifest_path=build_manifest_path,
+        home_path=home_path,
+        manifest_path=session_manifest_path,
+        session_root=session_root,
+        agent_def_dir=source_agent_def_dir,
+        tmux_session_name="HOUMAO-worker-a",
+        registry_generation_id="gen-2",
+        lifecycle_state="stopped",
+        stop_reason="rebuilt",
+        has_started=True,
+        agent_identity_warnings=(),
+        startup_warnings=(),
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: (
-            captured.setdefault("runtime_kwargs", kwargs),
-            SimpleNamespace(
-                agent_identity="worker-a",
-                agent_id="agent-123",
-                tmux_session_name="HOUMAO-worker-a",
-                manifest_path=build_manifest_path,
-            ),
-        )[1],
+        "houmao.srv_ctrl.commands.agents.core.rebuild_stopped_session",
+        lambda **kwargs: (captured.update(kwargs), rebuilt_stub)[1],
     )
 
-    launch_managed_agent_locally(
+    result = rebuild_managed_agent_locally(
+        agent_id="agent-123",
         agents="researcher",
-        agent_name="worker-a",
-        agent_id=None,
-        agent_id_mode="name-hash",
+        agent_name=None,
         auth=None,
         session_name=None,
-        mode="headless",
+        mode=None,
         provider="codex",
-        working_directory=working_directory,
+        working_directory=None,
         source_agent_def_dir=source_agent_def_dir,
         headless_display_style="plain",
         headless_display_detail="concise",
-        reuse_home=True,
     )
 
-    assert captured["build_request"].home_id == "home-123"
-    assert captured["build_request"].setup == "updated-default"
-    assert captured["build_request"].skills == ("notes", "mailbox")
-    assert captured["build_request"].auth == "updated-auth"
-    assert captured["build_request"].operator_prompt_mode == "unattended"
-    assert captured["build_request"].persistent_env_records == {"PROJECT_CONTEXT": "current"}
-    assert captured["build_request"].extra == {"theme": "fresh"}
+    assert result.prepared is rebuilt_stub
+    build_req = captured["brain_build_request"]
+    assert build_req.home_id == "home-123"
+    assert build_req.reuse_home is True
+    assert build_req.agent_id == "agent-123"
+    assert build_req.setup == "updated-default"
+    assert build_req.skills == ("notes", "mailbox")
+    assert build_req.auth == "updated-auth"
+    assert build_req.persistent_env_records == {"PROJECT_CONTEXT": "current"}
+    assert captured["agent_id"] == "agent-123"
+    assert captured["working_directory"] == working_directory
 
 
-@pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_clean_removes_replaceable_predecessor_artifacts(
+@pytest.mark.parametrize(
+    ("lifecycle_state", "expected_error"),
+    [
+        ("active", "Cannot rebuild active managed agent"),
+        ("retired", "in lifecycle state `retired`"),
+    ],
+)
+def test_rebuild_managed_agent_locally_rejects_non_stopped_agents(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    lifecycle_state: str,
+    expected_error: str,
 ) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_root = runtime_root / "codex_headless" / "session-1"
-    session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
-    home_path = runtime_root / "homes" / "home-123"
-    private_mailbox_dir = (tmp_path / "private-mailboxes" / "worker-a").resolve()
-    build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-        session_root,
-        job_dir,
-        private_mailbox_dir,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-    (session_manifest_path).write_text("{}\n", encoding="utf-8")
-    (session_root / "session.log").write_text("old session\n", encoding="utf-8")
-    (job_dir / "status.json").write_text("{}\n", encoding="utf-8")
-    (private_mailbox_dir / "message.eml").write_text("old message\n", encoding="utf-8")
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
-
-    record = SimpleNamespace(
-        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-    )
-    state = {"record_present": True}
-    captured: dict[str, object] = {}
+    """`rebuild_managed_agent_locally` refuses active or retired agents before touching disk."""
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: record if state["record_present"] else None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
-        lambda path: SimpleNamespace(path=path, payload={}),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
-        lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
-            launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding={}))
-            ),
-            tmux=None,
-            brain_manifest_path=str(tmp_path / "brain.yaml"),
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.load_brain_manifest",
-        lambda path: {
-            "runtime": {
-                "runtime_root": str(runtime_root),
-                "home_id": "home-123",
-                "home_path": str(home_path),
-            }
-        },
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
-        lambda **kwargs: SimpleNamespace(mode="local"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: (
-            state.__setitem__("record_present", False),
-            SimpleNamespace(success=True, detail="stopped"),
-        )[1],
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolved_mailbox_config_from_payload",
-        lambda payload, manifest_path=None: FilesystemMailboxResolvedConfig(
-            transport="filesystem",
-            principal_id="worker-a",
-            agent_id="worker-a",
-            binding_id="worker-binding",
-            address="worker-a@agents.localhost",
-            filesystem_root=mailbox_root,
-            bindings_version="2026-04-08T00:00:00Z",
-            mailbox_kind="symlink",
-            mailbox_path=private_mailbox_dir,
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: (
-            captured.setdefault("build_request", request),
-            SimpleNamespace(manifest_path=build_manifest_path),
-        )[1],
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: SimpleNamespace(
-            agent_identity="worker-a",
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
+        lambda agent_id: SimpleNamespace(
             agent_id="agent-123",
-            tmux_session_name="worker-a",
-            manifest_path=build_manifest_path,
+            agent_name="worker-a",
+            lifecycle=SimpleNamespace(state=lifecycle_state, relaunchable=True),
+            identity=SimpleNamespace(backend="codex_headless", tool="codex"),
+            runtime=SimpleNamespace(manifest_path=str(tmp_path / "manifest.json")),
         ),
     )
-
-    launch_managed_agent_locally(
-        agents="researcher",
-        agent_name="worker-a",
-        agent_id=None,
-        agent_id_mode="name-hash",
-        auth=None,
-        session_name="worker-a",
-        mode="headless",
-        provider="codex",
-        working_directory=working_directory,
-        source_agent_def_dir=source_agent_def_dir,
-        headless_display_style="plain",
-        headless_display_detail="concise",
-        force_mode="clean",
-    )
-
-    assert captured["build_request"].existing_home_mode == "clean"
-    assert not session_root.exists()
-    assert job_dir.exists()
-    assert not private_mailbox_dir.exists()
-
-
-@pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_force_does_not_target_unrelated_tmux_collision(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runtime_root = (tmp_path / "runtime").resolve()
-    jobs_root = (tmp_path / "jobs").resolve()
-    mailbox_root = (tmp_path / "mailbox").resolve()
-    overlay_root = (tmp_path / "overlay").resolve()
-    working_directory = (tmp_path / "workdir").resolve()
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    build_manifest_path = (tmp_path / "build-manifest.yaml").resolve()
-
-    for path in (
-        runtime_root,
-        jobs_root,
-        mailbox_root,
-        overlay_root,
-        working_directory,
-        source_agent_def_dir,
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-
-    _install_basic_launch_patches(
-        monkeypatch,
-        runtime_root=runtime_root,
-        jobs_root=jobs_root,
-        mailbox_root=mailbox_root,
-        overlay_root=overlay_root,
-        source_agent_def_dir=source_agent_def_dir,
-    )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: None,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: pytest.fail("unrelated tmux collision should not stop any managed agent"),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: SimpleNamespace(manifest_path=build_manifest_path),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.start_runtime_session",
-        lambda **kwargs: (_ for _ in ()).throw(
-            click.ClickException("Tmux session `worker-b` already exists.")
-        ),
+        "houmao.srv_ctrl.commands.agents.core.rebuild_stopped_session",
+        lambda **kwargs: pytest.fail("rebuild_stopped_session must not run on non-stopped agent"),
     )
 
-    with pytest.raises(click.ClickException, match="Tmux session `worker-b` already exists."):
-        launch_managed_agent_locally(
+    with pytest.raises(click.ClickException, match=expected_error):
+        rebuild_managed_agent_locally(
+            agent_id="agent-123",
             agents="researcher",
-            agent_name="worker-b",
-            agent_id=None,
-            agent_id_mode="name-hash",
+            agent_name=None,
             auth=None,
-            session_name="worker-b",
-            mode="headless",
+            session_name=None,
+            mode=None,
             provider="codex",
-            working_directory=working_directory,
-            source_agent_def_dir=source_agent_def_dir,
-            headless_display_style="plain",
-            headless_display_detail="concise",
-            force_mode="clean",
+            working_directory=None,
+            source_agent_def_dir=tmp_path,
         )
 
 
-@pytest.mark.usefixtures("stub_brain_preflight")
-def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
+def test_rebuild_managed_agent_locally_rejects_gateway_mode_switch(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """`rebuild_managed_agent_locally` refuses changing gateway_mode (bare <-> managed)."""
+
     runtime_root = (tmp_path / "runtime").resolve()
     jobs_root = (tmp_path / "jobs").resolve()
     mailbox_root = (tmp_path / "mailbox").resolve()
     overlay_root = (tmp_path / "overlay").resolve()
     working_directory = (tmp_path / "workdir").resolve()
     source_agent_def_dir = (tmp_path / "agents").resolve()
-    session_root = runtime_root / "codex_headless" / "session-1"
-    session_manifest_path = session_root / "manifest.json"
-    job_dir = jobs_root / "job-1"
-    home_path = runtime_root / "homes" / "home-123"
-
+    session_manifest_path = (runtime_root / "codex_headless" / "s1" / "manifest.json").resolve()
     for path in (
         runtime_root,
         jobs_root,
@@ -2375,8 +1872,7 @@ def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
         overlay_root,
         working_directory,
         source_agent_def_dir,
-        session_root,
-        job_dir,
+        session_manifest_path.parent,
     ):
         path.mkdir(parents=True, exist_ok=True)
     session_manifest_path.write_text("{}\n", encoding="utf-8")
@@ -2389,16 +1885,16 @@ def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
         overlay_root=overlay_root,
         source_agent_def_dir=source_agent_def_dir,
     )
-
-    record = SimpleNamespace(
-        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
-        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
-    )
-    state = {"record_present": True}
-
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_live_agent_record_by_agent_id",
-        lambda agent_id: record if state["record_present"] else None,
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
+        lambda agent_id: SimpleNamespace(
+            agent_id="agent-123",
+            agent_name="worker-a",
+            mode="headless",
+            lifecycle=SimpleNamespace(state="stopped", relaunchable=True),
+            identity=SimpleNamespace(backend="codex_headless", tool="codex"),
+            runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
+        ),
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
@@ -2407,12 +1903,118 @@ def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
         lambda payload, source: SimpleNamespace(
-            job_dir=str(job_dir),
-            launch_plan=SimpleNamespace(
-                mailboxes=SimpleNamespace(offline=SimpleNamespace(binding=None))
-            ),
-            tmux=None,
+            working_directory=str(working_directory),
+            gateway_mode="managed",
             brain_manifest_path=str(tmp_path / "brain.yaml"),
+            launch_plan=SimpleNamespace(mode="headless", hermes_profile=None),
+        ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.load_brain_manifest",
+        lambda path: {
+            "runtime": {
+                "runtime_root": str(runtime_root),
+                "home_id": "home-123",
+                "home_path": str(runtime_root / "homes" / "home-123"),
+            }
+        },
+    )
+
+    with pytest.raises(click.ClickException, match="Cannot change gateway_mode"):
+        rebuild_managed_agent_locally(
+            agent_id="agent-123",
+            agents="researcher",
+            agent_name=None,
+            auth=None,
+            session_name=None,
+            mode=None,
+            provider="codex",
+            working_directory=None,
+            source_agent_def_dir=source_agent_def_dir,
+            gateway_mode="bare",
+        )
+
+
+@pytest.mark.usefixtures("stub_brain_preflight")
+def test_rebuild_managed_agent_locally_preserves_managed_memory_despite_profile_memo_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`rebuild_managed_agent_locally` preserves modified memo/pages even if profile has a memo seed."""
+
+    runtime_root = (tmp_path / "runtime").resolve()
+    jobs_root = (tmp_path / "jobs").resolve()
+    mailbox_root = (tmp_path / "mailbox").resolve()
+    overlay_root = (tmp_path / "overlay").resolve()
+    working_directory = (tmp_path / "workdir").resolve()
+    source_agent_def_dir = (tmp_path / "agents").resolve()
+    session_root = runtime_root / "codex_headless" / "session-1"
+    session_manifest_path = session_root / "manifest.json"
+    home_path = runtime_root / "homes" / "home-123"
+    build_manifest_path = (tmp_path / "brain.yaml").resolve()
+    seed_root = (tmp_path / "seed-dir").resolve()
+
+    for path in (
+        runtime_root,
+        jobs_root,
+        mailbox_root,
+        overlay_root,
+        working_directory,
+        source_agent_def_dir,
+        session_root,
+        home_path,
+        seed_root,
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+    session_manifest_path.write_text("{}\n", encoding="utf-8")
+    (seed_root / "houmao-memo.md").write_text("seed memo should not overwrite\n", encoding="utf-8")
+
+    # Pre-seed existing agent memory and pages that must survive rebuild untouched.
+    memory_root = overlay_root / "memory" / "agents" / "agent-123"
+    pages_dir = memory_root / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    memo_file = memory_root / "houmao-memo.md"
+    page_file = pages_dir / "notes.md"
+    memo_file.write_text("operator runtime memo\n", encoding="utf-8")
+    page_file.write_text("operator page notes\n", encoding="utf-8")
+
+    _install_basic_launch_patches(
+        monkeypatch,
+        runtime_root=runtime_root,
+        jobs_root=jobs_root,
+        mailbox_root=mailbox_root,
+        overlay_root=overlay_root,
+        source_agent_def_dir=source_agent_def_dir,
+    )
+    stopped_record = SimpleNamespace(
+        agent_id="agent-123",
+        agent_name="worker-a",
+        mode="headless",
+        lifecycle=SimpleNamespace(state="stopped", relaunchable=True),
+        identity=SimpleNamespace(backend="codex_headless", tool="codex"),
+        runtime=SimpleNamespace(manifest_path=str(session_manifest_path)),
+        terminal=SimpleNamespace(last_session_name="HOUMAO-worker-a"),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.load_managed_agent_record_by_agent_id",
+        lambda agent_id: stopped_record if agent_id == "agent-123" else None,
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.load_session_manifest",
+        lambda path: SimpleNamespace(path=path, payload={}),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.parse_session_manifest_payload",
+        lambda payload, source: SimpleNamespace(
+            mode="headless",
+            working_directory=str(working_directory),
+            gateway_mode="managed",
+            brain_manifest_path=str(build_manifest_path),
+            launch_plan=SimpleNamespace(
+                working_directory=str(working_directory),
+                mode="headless",
+                hermes_profile=None,
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -2426,50 +2028,75 @@ def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
         },
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_managed_agent_target",
-        lambda **kwargs: SimpleNamespace(mode="local"),
+        "houmao.srv_ctrl.commands.agents.core.apply_launch_profile_memo_seed",
+        lambda **kwargs: pytest.fail("rebuild must not apply profile memo seed"),
+    )
+    captured: dict[str, object] = {}
+    rebuilt_stub = SimpleNamespace(
+        agent_id="agent-123",
+        agent_name="worker-a",
+        agent_identity="worker-a",
+        tool="codex",
+        mode="headless",
+        backend="codex_headless",
+        gateway_mode="managed",
+        role_name="researcher",
+        brain_manifest_path=build_manifest_path,
+        home_path=home_path,
+        manifest_path=session_manifest_path,
+        session_root=session_root,
+        agent_def_dir=source_agent_def_dir,
+        tmux_session_name="HOUMAO-worker-a",
+        registry_generation_id="gen-2",
+        lifecycle_state="stopped",
+        stop_reason="rebuilt",
+        has_started=True,
+        gateway_desired_config_path=None,
+        agent_identity_warnings=(),
+        startup_warnings=(),
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.stop_managed_agent",
-        lambda target: (
-            state.__setitem__("record_present", False),
-            SimpleNamespace(success=True, detail="stopped"),
-        )[1],
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.build_brain_home",
-        lambda request: (_ for _ in ()).throw(RuntimeError("builder exploded")),
+        "houmao.srv_ctrl.commands.agents.core.rebuild_stopped_session",
+        lambda **kwargs: (captured.update(kwargs), rebuilt_stub)[1],
     )
 
-    with pytest.raises(
-        click.ClickException,
-        match=r"after predecessor `worker-a` stood down under `--force clean`: builder exploded",
-    ):
-        launch_managed_agent_locally(
-            agents="researcher",
-            agent_name="worker-a",
-            agent_id=None,
-            agent_id_mode="name-hash",
-            auth=None,
-            session_name="worker-a",
-            mode="headless",
-            provider="codex",
-            working_directory=working_directory,
-            source_agent_def_dir=source_agent_def_dir,
-            headless_display_style="plain",
-            headless_display_detail="concise",
-            force_mode="clean",
-        )
+    memo_seed = ResolvedLaunchProfileMemoSeed(
+        source_kind="directory",
+        content_ref=ManagedContentRef(
+            content_kind="memo_seed",
+            storage_kind="tree",
+            relative_path="memo-seeds/launch-profiles/alice/seed",
+        ),
+        source_path=seed_root,
+    )
+    result = rebuild_managed_agent_locally(
+        agent_id="agent-123",
+        agents="researcher",
+        agent_name=None,
+        auth=None,
+        session_name=None,
+        mode=None,
+        provider="codex",
+        working_directory=None,
+        source_agent_def_dir=source_agent_def_dir,
+        headless_display_style="plain",
+        headless_display_detail="concise",
+        launch_profile_memo_seed=memo_seed,
+        gateway_plugin_config_overrides={"team": {"poll_timeout_seconds": 5}},
+    )
+
+    assert result.memo_seed_application is None
+    assert memo_file.read_text(encoding="utf-8") == "operator runtime memo\n"
+    assert page_file.read_text(encoding="utf-8") == "operator page notes\n"
+    assert captured["gateway_plugin_config_overrides"] == {"team": {"poll_timeout_seconds": 5}}
 
 
-@pytest.mark.parametrize("force_mode", ["keep-stale", "clean"])
 @pytest.mark.parametrize(
     ("tool_params", "claude_version", "error"),
     [
         ({"include_partial_messages": True}, "0.1.0", "include_partial_messages.*unsupported"),
         ({"output_format": "stream-json"}, "0.1.0", "output_format.*reserved"),
         ({"session_id": None}, "0.1.0", "session_id.*reserved.*relaunch"),
-        ({}, "0.1.0", "No compatible unattended launch strategy"),
         (
             {"permission_mode": "plan"},
             "2.1.296",
@@ -2477,15 +2104,14 @@ def test_launch_managed_agent_locally_reports_post_takeover_build_failure(
         ),
     ],
 )
-def test_invalid_merged_tool_params_leave_force_predecessor_intact(
+def test_invalid_merged_tool_params_leave_runtime_intact(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    force_mode: str,
     tool_params: dict[str, object],
     claude_version: str,
     error: str,
 ) -> None:
-    """Reject reserved values and unsupported backend settings before takeover."""
+    """Reject reserved values and unsupported backend settings before runtime mutation."""
 
     source = tmp_path / "source"
     runtime = tmp_path / "runtime"
@@ -2527,18 +2153,11 @@ def test_invalid_merged_tool_params_leave_force_predecessor_intact(
     previous = runtime / "previous"
     previous.mkdir(parents=True)
     (previous / "manifest.json").write_text("predecessor manifest", encoding="utf-8")
-    monkeypatch.setattr(
-        core,
-        "_resolve_managed_predecessor_home_context",
-        lambda **kwargs: SimpleNamespace(
-            target=object(), home_id="previous", force_mode=force_mode
-        ),
-    )
+    monkeypatch.setattr(core, "load_managed_agent_record_by_agent_id", lambda _: None)
 
     def unexpected_mutation(*args: object, **kwargs: object) -> None:
         pytest.fail("Invalid tool parameters reached runtime mutation")
 
-    monkeypatch.setattr(core, "_perform_managed_force_takeover", unexpected_mutation)
     monkeypatch.setattr(core, "build_brain_home", unexpected_mutation)
     with pytest.raises(click.ClickException, match=error):
         launch_managed_agent_locally(
@@ -2554,7 +2173,6 @@ def test_invalid_merged_tool_params_leave_force_predecessor_intact(
             source_agent_def_dir=source,
             headless_display_style="plain",
             headless_display_detail="concise",
-            force_mode=force_mode,
             direct_tool_params=tool_params,
         )
     assert (previous / "manifest.json").read_text(encoding="utf-8") == "predecessor manifest"
@@ -2572,10 +2190,10 @@ def test_invalid_merged_tool_params_leave_force_predecessor_intact(
         ),
     ],
 )
-def test_invalid_kimi_config_leaves_force_predecessor_intact(
+def test_invalid_kimi_config_leaves_runtime_intact(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str, error: str
 ) -> None:
-    """Validate private Kimi TOML before stopping an existing managed agent."""
+    """Validate private Kimi TOML before building a managed home."""
 
     from houmao.srv_ctrl.commands.agents import core
 
@@ -2613,14 +2231,8 @@ def test_invalid_kimi_config_leaves_force_predecessor_intact(
     monkeypatch.setattr(core, "resolve_native_launch_target", kimi_target)
     previous = runtime / "previous"
     previous.mkdir(parents=True)
-    monkeypatch.setattr(
-        core,
-        "_resolve_managed_predecessor_home_context",
-        lambda **kwargs: SimpleNamespace(target=object(), home_id="previous", force_mode="clean"),
-    )
-    takeover = Mock()
+    monkeypatch.setattr(core, "load_managed_agent_record_by_agent_id", lambda _: None)
     builder = Mock()
-    monkeypatch.setattr(core, "_perform_managed_force_takeover", takeover)
     monkeypatch.setattr(core, "build_brain_home", builder)
 
     with pytest.raises(click.ClickException, match=error) as raised:
@@ -2637,10 +2249,8 @@ def test_invalid_kimi_config_leaves_force_predecessor_intact(
             source_agent_def_dir=source,
             headless_display_style="plain",
             headless_display_detail="concise",
-            force_mode="clean",
             direct_model_config=ModelConfig(reasoning=ModelReasoningConfig(level=2)),
         )
-    takeover.assert_not_called()
     builder.assert_not_called()
     assert "synthetic-private" not in str(raised.value)
     assert list(runtime.iterdir()) == [previous]
@@ -2650,10 +2260,10 @@ def test_invalid_kimi_config_leaves_force_predecessor_intact(
     ("mode", "expected_backend"),
     [("service", "codex_app_server"), ("tui", "codex_app_server_tui")],
 )
-def test_codex_service_below_minimum_leaves_force_predecessor_intact(
+def test_codex_service_below_minimum_leaves_runtime_intact(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, expected_backend: str
 ) -> None:
-    """Native Codex app-server preflight runs before forced takeover in as-is mode."""
+    """Native Codex app-server preflight runs before home construction in as-is mode."""
 
     from houmao.srv_ctrl.commands.agents import core
 
@@ -2673,22 +2283,13 @@ def test_codex_service_below_minimum_leaves_force_predecessor_intact(
     executable = tmp_path / "codex"
     executable.write_text("#!/bin/sh\nprintf 'codex-cli 0.168.0\\n'\n", encoding="utf-8")
     executable.chmod(0o700)
+    monkeypatch.setattr(core, "load_managed_agent_record_by_agent_id", lambda _: None)
     monkeypatch.setattr(
         core,
         "validate_brain_inputs",
         lambda *args, **kwargs: SimpleNamespace(
             adapter=SimpleNamespace(launch_executable=str(executable))
         ),
-    )
-    monkeypatch.setattr(
-        core,
-        "_resolve_managed_predecessor_home_context",
-        lambda **kwargs: SimpleNamespace(target=object(), home_id="previous", force_mode="clean"),
-    )
-    monkeypatch.setattr(
-        core,
-        "_perform_managed_force_takeover",
-        lambda *args, **kwargs: pytest.fail("Below-minimum Codex backend reached force takeover"),
     )
     monkeypatch.setattr(
         core,
@@ -2714,7 +2315,6 @@ def test_codex_service_below_minimum_leaves_force_predecessor_intact(
             source_env={},
             headless_display_style="plain",
             headless_display_detail="concise",
-            force_mode="clean",
         )
     assert (previous / "manifest.json").read_text(encoding="utf-8") == "predecessor manifest"
 
@@ -2726,7 +2326,7 @@ def test_codex_service_below_minimum_leaves_force_predecessor_intact(
 def test_hermes_launch_preflight_preserves_existing_runtime(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, error: str
 ) -> None:
-    """Refuse unsupported modes and missing owner preparation before touching the predecessor."""
+    """Refuse unsupported modes and missing owner preparation before touching disk."""
 
     from houmao.srv_ctrl.commands.agents import core
 
@@ -2757,9 +2357,9 @@ def test_hermes_launch_preflight_preserves_existing_runtime(
     predecessor.mkdir(parents=True)
     manifest = predecessor / "manifest.json"
     manifest.write_text("existing manifest", encoding="utf-8")
-    probes = [Mock() for _ in range(3)]
+    probes = [Mock() for _ in range(2)]
     for name, probe in zip(
-        ("_resolve_managed_predecessor_home_context", "build_brain_home", "start_runtime_session"),
+        ("build_brain_home", "start_runtime_session"),
         probes,
         strict=True,
     ):
@@ -2779,7 +2379,6 @@ def test_hermes_launch_preflight_preserves_existing_runtime(
             source_env={"PATH": str(tmp_path / "missing-path")},
             headless_display_style=None,
             headless_display_detail=None,
-            force_mode="clean",
         )
     if mode == "service":
         assert "HOUMAO_HERMES_INSTALLATION_ROOT" in str(raised.value)

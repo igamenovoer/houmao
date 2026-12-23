@@ -917,7 +917,7 @@ def test_relaunch_keeps_local_interactive_mailbox_active_without_live_metadata(
         lambda *, backend_session, launch_plan: None,
     )
 
-    result = controller.relaunch()
+    result = controller.restart()
 
     assert result.status == "ok", result.detail
     assert controller.mailbox_activation_state() == "active"
@@ -999,7 +999,7 @@ def test_relaunch_drops_one_off_env_overrides_and_keeps_persistent_env_records(
     monkeypatch.setenv("HOUMAO_GLOBAL_MAILBOX_DIR", str(tmp_path / "other-mail"))
     monkeypatch.setenv("HOUMAO_PROJECT_OVERLAY_DIR", str(tmp_path / "other-overlay"))
     monkeypatch.chdir(agent_def_dir)
-    result = controller.relaunch()
+    result = controller.restart()
 
     assert result.status == "ok"
     assert controller.launch_plan.env["FEATURE_FLAG_X"] == "1"
@@ -1060,7 +1060,7 @@ def test_relaunch_of_older_manifest_recomputes_default_managed_header(
         lambda *, backend_session, launch_plan: None,
     )
 
-    result = controller.relaunch()
+    result = controller.restart()
 
     assert result.status == "ok"
     assert controller.launch_plan.role_injection.prompt.startswith(

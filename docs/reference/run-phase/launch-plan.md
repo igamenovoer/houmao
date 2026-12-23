@@ -62,7 +62,7 @@ When a managed agent was launched from a reusable launch profile (either an easy
 - managed-agent identity defaults (`agent_name`, optionally `agent_id`),
 - the **effective launch prompt** — prompt composition happens in this order: source role prompt, launch-profile prompt overlay resolution, launch-owned appendix append when present, structured render into `<houmao_system_prompt>`, then backend-specific role injection. The runtime does not replay the overlay, appendix, or managed header later as separate bootstrap steps on resumed turns.
 - secret-free `inputs.houmao_system_prompt_layout` metadata describing the rendered structured prompt layout for new builds.
-- secret-free relaunch chat-session policy, when the launch profile stores one. This policy is not consumed during first launch; the runtime reads it later when `agents single ... relaunch` is invoked without a direct chat-session override.
+- secret-free restart chat-session policy, when the launch profile stores one. This policy is not consumed during first launch or the initial `start` of a freshly `create`d agent; the runtime reads it on subsequent `agents single ... start`, `agents single ... restart`, and `agents self restart` invocations when no direct `--chat-session-mode` override is supplied.
 
 The build manifest and the resulting runtime launch metadata also preserve secret-free **launch-profile provenance** sufficient for inspection and replay: the source lane (specialist or recipe), the birth-time lane (`easy_profile` or `launch_profile`), and the originating profile name when available. Inspection commands such as `houmao-mgr agents single ... state`, `houmao-mgr agents global list`, and the easy `houmao-mgr project agents get|list` surfaces report that provenance.
 
@@ -90,13 +90,13 @@ For the shared conceptual model that ties launch profiles to this run-phase comp
 
 ### Managed Launch Environment
 
-Houmao starts the provider with an owner-side baseline, declared settings, and runtime bindings. Declare ordinary non-secret settings in a specialist or launch profile to keep them across relaunch. For one live generation, use `houmao-mgr project agents launch --env-set NAME=value` or `--env-set NAME` to resolve a value from the execution owner's environment. One-off settings override ordinary durable settings with the same name.
+Houmao starts the provider with an owner-side baseline, declared settings, and runtime bindings. Declare ordinary non-secret settings in a specialist or launch profile to keep them across `start` and `restart`. For one live generation, use `houmao-mgr project agents launch --env-set NAME=value` or `--env-set NAME` to resolve a value from the execution owner's environment (`create` and `rebuild` reject `--env-set`). One-off settings override ordinary durable settings with the same name and expire on later `start` or `restart`.
 
 Declared non-secret values are visible in the owning tmux session and to the provider and its tools. Supply API keys and other credentials through the selected auth bundle. Houmao delivers credential values through the owner-private launch inputs and keeps them out of tmux publication and public runtime metadata. Assignments using runtime-owned names or selected credential bindings fail with a diagnostic that names the variable.
 
 ### Kimi Config and Environment Ownership
 
-Use native Kimi TOML for model catalogs, provider routing, thinking, telemetry, and runtime preferences with persistent settings. Examples include `[loop_control].max_steps_per_turn`, `[mcp].startup_timeout_ms`, and `[identity].name`. Set background-task preferences in the `[task]` or `[background]` table supported by the installed Kimi version. Launch records and one-off assignments using the corresponding environment names fail with a diagnostic pointing to the native setting. Fresh launch and relaunch clear inherited values for those names from the owned tmux session. [Kimi configuration reference](https://github.com/MoonshotAI/kimi-code/blob/56145f849caa305d42acd09b67fb65d11146f887/docs/en/configuration/config-files.md)
+Use native Kimi TOML for model catalogs, provider routing, thinking, telemetry, and runtime preferences with persistent settings. Examples include `[loop_control].max_steps_per_turn`, `[mcp].startup_timeout_ms`, and `[identity].name`. Set background-task preferences in the `[task]` or `[background]` table supported by the installed Kimi version. Launch records and one-off assignments using the corresponding environment names fail with a diagnostic pointing to the native setting. Fresh launch, `start`, and `restart` clear inherited values for those names from the owned tmux session. [Kimi configuration reference](https://github.com/MoonshotAI/kimi-code/blob/56145f849caa305d42acd09b67fb65d11146f887/docs/en/configuration/config-files.md)
 
 The provider receives explicitly referenced credentials and selected sampling and completion-cap variables through private launch inputs. `KIMI_CODE_HOME` and startup controls remain process inputs. See [current reasoning projection](../build-phase/launch-policy.md#current-reasoning-projection) for the setup and credential config precedence.
 
@@ -110,7 +110,7 @@ For both `kimi_headless` and Kimi `local_interactive`, provider-start planning v
 
 Houmao resolves `hermes` with `command -v hermes` in the selected execution context. Service mode is the default. Select `tui` for the native terminal or `headless` for one-shot JSONL turns. The passive headless launch endpoint selects headless explicitly.
 
-Set `model.name` and `tool_params.base_url` to the model and its OpenAI-compatible Chat Completions endpoint. The selected credential bundle supplies `HERMES_MANAGED_API_KEY`. Houmao writes the role to `SOUL.md`, projects skills into `skills/`, and writes the route and credential reference to `config.yaml` in the private Hermes home. Choose the route at launch. To change it for a session, use a managed relaunch or start a new session.
+Set `model.name` and `tool_params.base_url` to the model and its OpenAI-compatible Chat Completions endpoint. The selected credential bundle supplies `HERMES_MANAGED_API_KEY`. Houmao writes the role to `SOUL.md`, projects skills into `skills/`, and writes the route and credential reference to `config.yaml` in the private Hermes home. Choose the route at create or launch. To change it for an existing agent, stop the agent, run `project agents rebuild`, and run `agents single ... start` (or remove and launch a new session).
 
 ### Codex App-Server TUI Launch Plans
 

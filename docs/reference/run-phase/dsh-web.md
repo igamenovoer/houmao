@@ -51,13 +51,13 @@ The fixture workflow prepares that specialist and its private model and credenti
 
 Houmao registers or reuses the native DSH Workspace for the resolved `--workdir`. Before the managed Web session becomes ready, Houmao verifies that the Workspace contains the native session ID recorded in the manifest.
 
-Use `houmao-mgr agents single --agent-id ID relaunch --chat-session-mode exact --chat-session-id SESSION_ID` to reopen the recorded conversation in the same Workspace. With `--chat-session-mode new`, relaunch creates one replacement session in that Workspace and retains the existing conversations as native history. In-place session reset also places its replacement in the same Workspace.
+Use `houmao-mgr agents single --agent-id ID start|restart --chat-session-mode exact --chat-session-id SESSION_ID` (`start` from `stopped`, `restart` from `active`) to reopen the recorded conversation in the same Workspace. With `--chat-session-mode new`, `start` or `restart` creates one replacement session in that Workspace and retains the existing conversations as native history. In-place session reset also places its replacement in the same Workspace.
 
 A supported launch establishes ownership of a local DSH host. The manager verifies its saved binding for observation and control. Read-only status, detail, and history preserve a stopped or cold native host.
 
-Public Web surface metadata contains `kind: web`, a token-free `origin`, and the exact `native_session_id`. Process supervision metadata remains separate. A logical runtime identity can survive explicit relaunch, but the host and agent incarnation change. Stale credentials or incarnation tokens cannot authorize the replacement.
+Public Web surface metadata contains `kind: web`, a token-free `origin`, and the exact `native_session_id` (prepared `create`d sessions report `native_surface = null` until first `start`). Process supervision metadata remains separate. A logical runtime identity survives `rebuild`, `start`, and `restart`, but the host and agent incarnation change. Stale credentials or incarnation tokens cannot authorize the replacement.
 
-Use the recorded managed ID for `houmao-mgr agents single --agent-id ID state` and `gateway status`. A managed agent with an unavailable gateway reports saved evidence until relaunch.
+Use the recorded managed ID for `houmao-mgr agents single --agent-id ID state` and `gateway status`. A managed agent with an unavailable gateway reports saved evidence until `agents single --agent-id ID restart`.
 
 ## Browser Entry and Exact Session Selection
 
@@ -95,15 +95,15 @@ An explicit operator interruption targets the bound live incarnation and native 
 
 After a lost admission response, an interrupted observer, or a gateway restart, owner-admission reconciliation inspects the verified live host or persisted native receipt store (`houmao-web-receipts.json`) for the exact operation and execution identity via `recover_dsh_web_prompt_result`. Once a verifiable terminal receipt exists, Houmao writes `web-result.json`, settles managed usage accounting, and reopens ordinary admission automatically without replaying the prompt. Host death or agent replacement without a terminal receipt leaves the attempt uncertain; neither condition authorizes an automatic resend or cold activation.
 
-Explicit relaunch reconciles provably abandoned, unclaimed Houmao input before activating the restored session. It preserves human input, explicitly queued operator input, and claimed history. Recovery refuses when it cannot establish that boundary safely. Inspect state/history and retained private evidence, then choose an explicit lifecycle action.
+Explicit `start` or `restart` reconciles provably abandoned, unclaimed Houmao input before activating the restored session. It preserves human input, explicitly queued operator input, and claimed history. Recovery refuses when it cannot establish that boundary safely. Inspect state/history and retained private evidence, then choose an explicit lifecycle action.
 
 ## Observation and Accounting
 
 Web detail and bounded history come from native state, history, and follow services. Terminal capture and production DOM automation do not provide Web authority. An unreachable or stale native source is unavailable even while the supervising tmux process remains alive. Sequence gaps require a new baseline; repeated events do not become new activity. The [integration reference](dsh-web-integrations.md) describes gateway, plugin, mail, and passive-server projections.
 
-The launch-time companion also supports owner-bound skills/MCP inspection and non-restarting refresh. The [common refresh contract](dsh-web-control.md#common-plugin-observation-and-refresh) defines evidence, external home edits, automatic watchers, native maintenance, broader partial effects, and explicit implementation-version limits. Refresh retains the process and conversation; lifecycle changes use separate relaunch.
+The launch-time companion also supports owner-bound skills/MCP inspection and non-restarting refresh. The [common refresh contract](dsh-web-control.md#common-plugin-observation-and-refresh) defines evidence, external home edits, automatic watchers, native maintenance, broader partial effects, and explicit implementation-version limits. Refresh retains the process and conversation; lifecycle changes use separate `restart` (or `stop` + `project agents rebuild` + `start`).
 
-The DSH journal collector includes verified human-origin turns. Managed input claims determine attribution; waiting for a programmatic result does not own later human work. Mixed managed/human input in one native turn charges that turn once, while a later human turn remains separate. Journal requests supply the actual provider/model and disjoint usage buckets, including a model changed in the browser. Reconnect, gateway restart, and explicit host relaunch preserve accounting cutoffs and immutable finalized records.
+The DSH journal collector includes verified human-origin turns. Managed input claims determine attribution; waiting for a programmatic result does not own later human work. Mixed managed/human input in one native turn charges that turn once, while a later human turn remains separate. Journal requests supply the actual provider/model and disjoint usage buckets, including a model changed in the browser. Reconnect, gateway restart, and explicit host `start`/`restart` preserve accounting cutoffs and immutable finalized records.
 
 ## Qualification Boundaries
 

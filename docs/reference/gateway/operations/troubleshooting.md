@@ -4,7 +4,7 @@ A managed launch succeeds after its gateway passes the health check. If startup 
 
 ## Recover a Managed Gateway
 
-Use `houmao-mgr agents single --agent-id "$agent_id" state` to inspect saved state. Compare the manifest with the owner and generation before running `houmao-mgr agents single --agent-id "$agent_id" relaunch`. When the native body and original CCCC registration still match, recovery preserves the generation and its self key. Use `relaunch --full` to replace the generation. A bare agent requires a new managed launch to obtain a gateway.
+Use `houmao-mgr agents single --agent-id "$agent_id" state` to inspect saved state. Compare the manifest with the owner and generation before running `houmao-mgr agents single --agent-id "$agent_id" restart`. When the native body and original CCCC registration still match, recovery preserves the generation and its self key. Use `restart --full` to replace the generation. A bare agent requires a new managed `create` or `launch` (under a new identity or after `remove --force --purge`) to obtain a gateway.
 
 Keep the owner policy and private keys under the execution owner's account. A missing key or revoked enrollment requires owner recovery. [Access and Remote Deployment](access.md)
 

@@ -50,7 +50,11 @@ from houmao.execution.protocol import decode_response, encode_request
 from houmao.execution.profiles import ExecutionProfileError
 from houmao.execution.tmux import tmux_server_scope
 from houmao.passive_server.models import PassiveHeadlessLaunchRequest
-from houmao.project.launch_request import ProjectLaunchRequest
+from houmao.project.launch_request import (
+    ProjectCreateRequest,
+    ProjectLaunchRequest,
+    ProjectRebuildRequest,
+)
 from houmao.srv_ctrl.commands import managed_agents as managed
 from houmao.srv_ctrl.commands import project_easy
 from houmao.srv_ctrl.commands.main import cli
@@ -74,7 +78,19 @@ def boundary(tmp_path: Path) -> SimpleNamespace:
     scope = ControllerScopeV1(
         controller_id="operator",
         authority="local_uid",
-        operations=("describe", "state", "launch", "relaunch", "gateway_attach", "refresh", "stop"),
+        operations=(
+            "describe",
+            "state",
+            "create",
+            "launch",
+            "rebuild",
+            "start",
+            "restart",
+            "remove",
+            "gateway_attach",
+            "refresh",
+            "stop",
+        ),
         project_roots=(str(project),),
     )
     policy = OwnerPolicyV1(
@@ -320,7 +336,9 @@ def test_owner_control_rechecks_authority_after_resolution(
         ("state", {"unexpected": "value"}),
         ("prompt", {"prompt": 42}),
         ("refresh", {"timeout_seconds": True}),
-        ("relaunch", {"chat_session": {"mode": "exact"}}),
+        ("start", {"chat_session": {"mode": "exact"}}),
+        ("restart", {"chat_session": {"mode": "exact"}}),
+        ("remove", {"purge": "yes"}),
         ("gateway_attach", {"background": "yes"}),
         ("gateway_attach", {"tui_tracking_timing_overrides": {"watch_poll_interval_seconds": -1}}),
     ],
@@ -336,7 +354,8 @@ def test_invalid_operation_parameters_fail_before_runtime_resolution(
     _registry(monkeypatch, boundary.record)
     resolve = Mock(side_effect=AssertionError("invalid input must not reconstruct runtime"))
     monkeypatch.setattr(managed, "resolve_managed_agent_target", resolve)
-    monkeypatch.setattr(managed, "resolve_relaunch_managed_agent_target", resolve)
+    monkeypatch.setattr(managed, "resolve_start_managed_agent_target", resolve)
+    monkeypatch.setattr(managed, "resolve_restart_managed_agent_target", resolve)
     request = ExecutionRequestV1.model_validate(
         {
             "operation": operation,
@@ -581,7 +600,6 @@ def test_owner_rejects_invalid_launch_posture_before_force_launch(
             "specialist": "reviewer",
             "name": "reviewer",
             "agent_id": "agent-1",
-            "force_mode": "clean",
             "mode": mode,
             **display_settings,
         },
@@ -726,6 +744,149 @@ def test_routed_web_launch_emits_only_the_verified_owner_relative_origin(
 
     assert transport.call_args.args[1].arguments["mode"] == "web"
     assert "owner-native-secret" not in json.dumps(output)
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool", "backend"),
+    [
+        ("web", "dsh", "dsh_web"),
+        ("tui", "codex", "codex_app_server_tui"),
+    ],
+)
+def test_delegated_create_publishes_locator_with_null_native_surface(
+    boundary: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    tool: str,
+    backend: str,
+) -> None:
+    """Delegated `create` publishes `ExecutorAgentLocatorV1` even when `native_surface` is null."""
+
+    monkeypatch.setattr(router, "load_execution_profile", lambda name: boundary.profile)
+    transport = Mock(
+        side_effect=lambda profile, request: _response(
+            request,
+            boundary,
+            status="Managed agent created",
+            agent_id="created-agent",
+            agent_name="reviewer",
+            tool=tool,
+            mode=mode,
+            backend=backend,
+            lifecycle_state="stopped",
+            stop_reason="created",
+            has_started=False,
+            native_surface=None,
+            attach_command="should-be-omitted",
+        )
+    )
+    monkeypatch.setattr(router, "execute_request", transport)
+    publish = Mock()
+    monkeypatch.setattr(router, "publish_executor_locator", publish)
+
+    with collect_output_payloads() as output:
+        router.create_with_executor("worker", ProjectCreateRequest(profile="reviewer", mode=mode))
+
+    assert transport.call_args.args[1].operation == "create"
+    published = publish.call_args.args[0]
+    assert published.agent_id == "created-agent"
+    assert published.mode == mode
+    assert published.backend == backend
+    assert output[0]["lifecycle_state"] == "stopped"
+    assert output[0]["stop_reason"] == "created"
+    assert output[0]["native_surface"] is None
+    assert "attach_command" not in output[0]
+    assert "terminal_handoff" not in output[0]
+
+
+def test_delegated_rebuild_routes_through_bound_owner_and_updates_locator(
+    boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delegated `rebuild` verifies saved binding, dispatches `rebuild`, and refreshes locator."""
+
+    monkeypatch.setattr(router, "load_execution_profile", lambda name: boundary.profile)
+    monkeypatch.setattr(router, "load_executor_locator", lambda agent_id: boundary.locator)
+    requests: list[ExecutionRequestV1] = []
+
+    def execute(profile: ExecutionProfileV1, request: ExecutionRequestV1) -> ExecutionResponseV1:
+        requests.append(request)
+        if request.operation == "describe":
+            return _response(
+                request,
+                boundary,
+                identity={
+                    "agent_id": "agent-1",
+                    "tool": "codex",
+                    "mode": "headless",
+                    "backend": "codex_headless",
+                },
+                generation_id="generation-1",
+            )
+        return _response(
+            request,
+            boundary,
+            status="Managed agent rebuilt",
+            agent_id="agent-1",
+            agent_name="reviewer",
+            tool="codex",
+            mode="headless",
+            backend="codex_headless",
+            lifecycle_state="stopped",
+            stop_reason="rebuilt",
+            native_surface=None,
+        )
+
+    monkeypatch.setattr(router, "execute_request", execute)
+    publish = Mock()
+    monkeypatch.setattr(router, "publish_executor_locator", publish)
+
+    with collect_output_payloads() as output:
+        router.rebuild_with_executor(
+            "worker", ProjectRebuildRequest(agent_id="agent-1", profile="reviewer")
+        )
+
+    assert [req.operation for req in requests] == ["describe", "rebuild"]
+    assert requests[1].expected_binding == boundary.binding
+    assert requests[1].generation_id == "generation-1"
+    publish.assert_called_once()
+    assert output[0]["stop_reason"] == "rebuilt"
+    assert "terminal_handoff" not in output[0]
+
+
+def test_owner_rebuild_rejects_active_agent_and_dispatches_stopped_agent(
+    boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner-side `rebuild` refuses active agents and dispatches stopped agents."""
+
+    _registry(monkeypatch, boundary.record)
+    request = ExecutionRequestV1(
+        operation="rebuild",
+        agent_id="agent-1",
+        generation_id="generation-1",
+        arguments={"agent_id": "agent-1", "profile": "reviewer"},
+    )
+    with pytest.raises(OwnerAdmissionError) as exc_info:
+        application.dispatch_operation(request, boundary.binding, boundary.policy)
+    assert exc_info.value.code == "invalid_lifecycle_state"
+
+    stopped = boundary.record.model_copy(
+        update={
+            "lifecycle": boundary.record.lifecycle.model_copy(
+                update={"state": "stopped", "stop_reason": "operator_stop"}
+            ),
+            "liveness": None,
+        }
+    )
+    _registry(monkeypatch, stopped)
+    monkeypatch.setattr(
+        project_easy,
+        "rebuild_project_agent",
+        lambda args, *, project_dir: SimpleNamespace(
+            payload={"agent_id": args.agent_id, "stop_reason": "rebuilt"}
+        ),
+    )
+    result = application.dispatch_operation(request, boundary.binding, boundary.policy)
+    assert result == {"agent_id": "agent-1", "stop_reason": "rebuilt"}
 
 
 def test_lost_launch_response_never_publishes_or_replays(

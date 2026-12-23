@@ -87,7 +87,7 @@ The canonical cleanup tree is `houmao-mgr admin cleanup registry` plus `houmao-m
 houmao-mgr agents [OPTIONS] COMMAND [ARGS]...
 ```
 
-`agents` is a namespace with four explicit scopes. The root no longer exposes direct action commands such as `launch`, `list`, `join`, `prompt`, `gateway`, `mail`, `mailbox`, `turn`, `cleanup`, `stop`, or `relaunch`.
+`agents` is a namespace with four explicit scopes. The root no longer exposes direct action commands such as `launch`, `list`, `join`, `prompt`, `gateway`, `mail`, `mailbox`, `turn`, `cleanup`, `start`, `stop`, `restart`, or `remove`.
 
 For dedicated coverage of complex nested command families, see:
 
@@ -109,36 +109,64 @@ For dedicated coverage of complex nested command families, see:
 
 #### Target Cardinality And Authority
 
-- `agents global` does not target exactly one agent and does not accept `--agent-id` or `--agent-name`. `agents global list` reads the shared local registry and may include local managed agents from multiple project overlays.
+- `agents global` does not target exactly one agent and does not accept `--agent-id` or `--agent-name`. `agents global list` reads the shared local registry (default `--state active`; accepts `--state active|stopped|retired|all`) and may include local managed agents from multiple project overlays. Persisted registry lifecycle states are `active`, `stopped`, and `retired`.
 - `agents single` requires exactly one group-level selector, either `--agent-id <id>` or `--agent-name <name>`. Nested commands consume that group selector; leaf commands do not repeat it.
 - `agents single` does not fall back to the current tmux session. Use `agents self ...` for the current managed session.
-- `agents single` owns selected-agent lifecycle controls: `state`, `home`, `refresh`, `prompt`, `interrupt`, `stop`, `relaunch`, `gateway`, `mail`, `mailbox`, `memory`, `turn`, and `cleanup`.
+- `agents single` owns selected-agent process lifecycle and runtime controls: `state`, `home`, `refresh`, `control`, `work`, `start`, `stop`, `restart`, `remove`, `gateway`, `email`, `mailbox`, `memory`, `files`, `turn`, `operations`, and `cleanup` (`logs` and `mailbox`).
 - `agents single --agent-id ID work submit --text TEXT` sends attributed work using the current caller’s peer signer. Choose `--source-agent-id` for another owned signer or `--unsigned` for anonymous access. `--gateway-base-url` selects a remote gateway, and `--passive-url` selects its authenticated passive proxy. Specify the expected context, generation, and listener presence for a remote gateway.
-- `agents single relaunch` has selected-agent recovery authority. It may refresh an active tmux-backed surface, revive stopped relaunchable records, and recover degraded or stale active records where the runtime supports those paths.
+- `agents single ... start` transitions a `stopped` relaunchable agent (created via `project agents create`, stopped via `agents single ... stop`, or rebuilt via `project agents rebuild`) to `active` on its existing home and persisted gateway configuration, rejecting healthy `active` records (directing to `restart`) and `retired` records.
+- `agents single ... restart` refreshes or recovers `active` (healthy, `degraded_missing_primary`, or `stale_missing_session`) agents in place without rebuilding the home, including dead-gateway recovery on a verified live body (`--full` forces a fresh provider body, runtime generation, and signing key), degraded primary rebuilds, and stale manifest revivals. It rejects `stopped` records (directing to `start`).
+- `agents single ... stop`, `agents single ... restart`, and `agents single ... remove --force --purge` probe the recorded tmux socket before acting when handling degraded or stale active authority; see [Degraded and Stale Active Recovery](../run-phase/degraded-stale-recovery.md).
+- `agents single ... remove [--dry-run] [--force] [--purge]` deletes the session envelope (and Hermes named-profile ownership) while preserving managed memory (`houmao-memo.md` and `pages/`). By default it requires a non-live `stopped` target and transitions the registry record to `retired` (`relaunchable = false`). `agents single ... remove --purge` deletes the registry entry completely; `--force` tears down healthy or confirmed broken `active` sessions first (`remove --force --purge` stops/tears down and deletes the record); `--dry-run` previews planned actions without mutating disk or registry state. Session-scoped log and mailbox-secret maintenance remains under `agents single ... cleanup logs|mailbox`.
 - `agents self` follow-up commands use the verified current runtime as their target. Tmux-backed runtimes can prove ownership through their socket and session. Supported headless runtimes can supply their runtime manifest locator. Hermes service and TUI tools can prove self through the current managed daemon, including when Ink is detached.
 - `agents self identity` reads the verified session manifest and checks the live registry generation. It works from a saved manifest and with the launch definition directory unavailable.
-- `agents self` exposes `identity`, `state`, `home`, `refresh`, `prompt`, `interrupt`, `relaunch`, `gateway`, `mail`, `mailbox`, `memory`, and `turn`. It intentionally does not expose `stop`, `cleanup`, or an effective-system-prompt retrieval command. Inspect secret-free prompt method and digest provenance in maintained manifests instead of retrieving prompt text through the manager.
-- `agents self relaunch` is active-current-session refresh only. Selected-agent stopped-record revival and degraded/stale recovery remain under `agents single --agent-id <id> relaunch` or `agents single --agent-name <name> relaunch`.
-- `agents external` manages remotely owned or communication-only references. It does not expose local lifecycle commands such as `prompt`, `interrupt`, `stop`, `relaunch`, `gateway`, `turn`, or `cleanup` under the `external` group.
+- `agents self` exposes `identity`, `state`, `capabilities`, `home`, `refresh`, `control`, `restart`, `gateway`, `email`, `mailbox`, `memory`, `files`, `turn`, and `operations` (plus installed plugin commands). It intentionally omits `start`, `stop`, `remove`, `cleanup`, and any effective-system-prompt retrieval command. Inspect secret-free prompt method and digest provenance in maintained manifests instead of retrieving prompt text through the manager.
+- `agents self restart` refreshes only the active current session. Selected-agent `start`, `stop`, degraded/stale `restart`, and `remove` remain under `agents single --agent-id <id> ...` or `agents single --agent-name <name> ...`.
+- `agents external` manages remotely owned or communication-only references. It does not expose local lifecycle commands such as `start`, `stop`, `restart`, `remove`, `control`, `gateway`, `turn`, or `cleanup` under the `external` group.
 
-Managed-agent birth is source-scoped. Public project-backed launch is `houmao-mgr project [--project-dir <dir>] agents launch --specialist <name>` or `houmao-mgr project [--project-dir <dir>] agents launch --profile <name>`. Root/global/single `agents launch` paths are not maintained public commands.
+Managed-agent home lifecycle is project-scoped:
 
-Project launch can select an already-provisioned execution owner with `--executor <name>`. Later selected-agent controls follow the saved owner route. See [agent execution contexts](../run-phase/execution-contexts.md) for trusted profile configuration, UID/credential separation, finite transport limits, and locator recovery.
+- `houmao-mgr project [--project-dir <dir>] agents create --profile <name>` (or `--specialist <name> --name <agent-name>`) materializes a managed home, memo seed, optional Agent Definition workspace, session manifest (`has_started = false`, `native_surface = null`), and non-live gateway `desired-config.json`, publishing a `stopped` (`relaunchable = true`, `stop_reason = "created"`) record without starting tmux, a provider process, or a gateway listener.
+- `houmao-mgr project [--project-dir <dir>] agents launch --profile <name>` (or `--specialist <name> --name <agent-name>`) performs fresh birth only (`create` followed by `start`). It fails if an existing `active` or `stopped` agent already owns the resolved `agent_id`.
+- `houmao-mgr project [--project-dir <dir>] agents rebuild --agent-id <id> --profile <name>` (or `--specialist <name>`) re-projects Houmao-managed home files onto one compatible `stopped` agent's preserved home (same runtime root and tool family), keeping `agent_id`, provider-local history, memory, and session/gateway continuity while leaving the agent `stopped` (`stop_reason = "rebuilt"`).
+
+Root/global/single `agents launch` paths are not maintained public commands.
+
+Project `create`, `launch`, and `rebuild` can select an already-provisioned execution owner with `--executor <name>`, and later selected-agent `start`, `stop`, `restart`, and `remove` commands preserve and route through the saved owner binding. Delegated `create` publishes an `ExecutorAgentLocatorV1` cleanly even when `native_surface` is `null`. See [agent execution contexts](../run-phase/execution-contexts.md) for trusted profile configuration, UID/credential separation, finite transport limits, and locator recovery.
+
+#### Chat-Session Selection on `start` and `restart`
+
+`agents single --agent-id <id> start|restart`, `agents single --agent-name <name> start|restart`, and `agents self restart` accept `--chat-session-mode` (`new`, `tool_last_or_new`, or `exact`) and `--chat-session-id <id>`:
+
+- **Initial `start` of a freshly `create`d agent (`has_started = false`)**: omitting `--chat-session-mode` starts a fresh provider chat (`new`) rather than firing a launch profile's stored restart chat-session policy, unless `--chat-session-mode` is passed explicitly. Once live, Houmao persists `has_started = true`, so later `stop` + `start` or `restart` cycles honor the stored profile policy (or `new` when unset).
+- **`tool_last_or_new`**: asks the provider CLI to continue its latest chat when supported, or start a fresh one. Example:
+
+```bash
+houmao-mgr agents single --agent-name reviewer start --chat-session-mode tool_last_or_new
+houmao-mgr agents single --agent-id <id> restart --chat-session-mode tool_last_or_new
+```
+
+- **`exact`**: requires `--chat-session-id <provider-native-id>`. Houmao validates that a non-empty provider-native chat-session ID is supplied and does not imply that Houmao always infers it for TUI sessions.
+- **Native headless timing**: for a native headless managed agent, `start` and `restart` record the selected chat-session policy for the next managed prompt and do not send a prompt themselves.
 
 #### Common Scoped Paths
 
 | Intent | Maintained path |
 |---|---|
-| List local managed agents across project overlays | `houmao-mgr agents global list` |
+| List local managed agents across project overlays | `houmao-mgr agents global list [--state active\|stopped\|retired\|all]` |
 | Inspect one selected agent | `houmao-mgr agents single --agent-id <id> state` |
 | Prompt one selected agent | `houmao-mgr agents single --agent-name <name> control prompt --text <text>` |
 | Prompt the current managed session | `houmao-mgr agents self control prompt --text <text>` |
-| Stop one selected agent | `houmao-mgr agents single --agent-id <id> stop` |
-| Relaunch one selected stopped/degraded agent | `houmao-mgr agents single --agent-id <id> relaunch` |
+| Create a stopped managed home without starting | `houmao-mgr project agents create --profile <name>` |
+| Fresh-birth launch (`create` + `start`) | `houmao-mgr project agents launch --profile <name>` |
+| Rebuild a stopped agent home in place | `houmao-mgr project agents rebuild --agent-id <id> --profile <name>` |
+| Start one stopped agent (`stopped -> active`) | `houmao-mgr agents single --agent-id <id> start` |
+| Stop one selected agent (`active -> stopped`) | `houmao-mgr agents single --agent-id <id> stop` |
+| Restart or recover one active/degraded/stale agent | `houmao-mgr agents single --agent-id <id> restart` |
 | Read the current native home | `houmao-mgr agents self home` |
 | Check current skill/MCP freshness | `houmao-mgr agents self refresh --check` |
 | Refresh native resources without agent restart | `houmao-mgr agents self refresh` |
-| Relaunch the current managed session | `houmao-mgr agents self relaunch` |
+| Restart the active current managed session | `houmao-mgr agents self restart` |
 | Selected-agent gateway operation | `houmao-mgr agents single --agent-id <id> gateway status` |
 | Current-session gateway operation | `houmao-mgr agents self gateway status` |
 | Selected-agent mail operation | `houmao-mgr agents single --agent-name <name> email read --channel offline --message-ref <ref>` |
@@ -147,9 +175,10 @@ Project launch can select an already-provisioned execution owner with `--executo
 | Current-session mailbox binding | `houmao-mgr agents self mailbox status` |
 | Selected-agent headless turn | `houmao-mgr agents single --agent-id <id> control prompt --text <text>` |
 | Current-session headless turn inspection | `houmao-mgr agents self turn status <turn-id>` |
-| Selected-agent cleanup | `houmao-mgr agents single --agent-id <id> cleanup session --dry-run` |
+| Remove one stopped session (retire record, preserve memory) | `houmao-mgr agents single --agent-id <id> remove [--dry-run] [--purge]` |
+| Force-remove a live or broken active agent and delete its record | `houmao-mgr agents single --agent-id <id> remove --force --purge` |
+| Clean session logs or mailbox secrets | `houmao-mgr agents single --agent-id <id> cleanup logs\|mailbox [--dry-run]` |
 | Register an external reference | `houmao-mgr agents external register --name <local-name> --api-base-url <url> --agent-ref <remote-ref>` |
-| Project-backed launch | `houmao-mgr project agents launch --profile <name>` |
 
 Plain and fancy `agents single state` output includes the retained roster mode and default permission setting when the CLI can verify the selected local owner's policy, and reports `terminal_attachment` separately from native readiness for structured TUI backends (`codex_app_server_tui` and `hermes_tui`). Use `agents single ... access list` for retained enrollments, signer identities, and per-principal fallback. To allow a verified principal to read only status, grant `agent agent.status.read` and use `access default-fallback set PRINCIPAL disabled` through the live, retained, or verified passive administration path. Use `access explain` to verify the principal's effective access. `--print-json` returns the operational state payload. [Gateway Authorization Policy](../gateway/operations/authorization-policy.md)
 
@@ -157,7 +186,7 @@ Use `control prompt --text TEXT` on the selected agent. Managed targets require 
 
 `control prompt` accepts optional `--turn-timeout-seconds` on service, `codex_app_server_tui`, and Web agents and `--inactivity-timeout-seconds` on service, `codex_app_server_tui`, and DSH Web agents, with both budgets unbounded by default. Request validation rejects non-positive, non-finite, or unsupported mode overrides before dispatch, including `--inactivity-timeout-seconds` on Kimi Web and either flag on Hermes TUI, parser-backed TUI, or headless agents.
 
-`control interrupt` pauses all unpaused gateway-owned in-memory reminders by default (`--pause-reminders`) before cancellation settles so overdue repeating reminders do not relaunch work immediately after an explicit stop. Pass `--no-pause-reminders` to keep active reminders armed, or resume paused reminders later through `gateway reminders set` (`PUT /v1/reminders/{reminder_id}`). On connected verified Web hosts (`dsh_web` and `kimi_web`), `control interrupt` remains available even while ordinary prompt admission is `blocked_reconciliation`.
+`control interrupt` pauses all unpaused gateway-owned in-memory reminders by default (`--pause-reminders`) before cancellation settles so overdue repeating reminders do not trigger new work immediately after an explicit stop. Pass `--no-pause-reminders` to keep active reminders armed, or resume paused reminders later through `gateway reminders set` (`PUT /v1/reminders/{reminder_id}`). On connected verified Web hosts (`dsh_web` and `kimi_web`), `control interrupt` remains available even while ordinary prompt admission is `blocked_reconciliation`.
 
 #### Migration Examples
 
@@ -169,7 +198,6 @@ Use `control prompt --text TEXT` on the selected agent. Managed targets require 
 | Manual session adoption | Start a new managed agent with `houmao-mgr project agents launch --profile <name>`. See [Upgrading From Manual Session Adoption](../run-phase/session-lifecycle.md#upgrading-from-manual-session-adoption) for existing sessions. |
 | `houmao-mgr agents prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self control prompt --text <text>` |
 | `houmao-mgr agents interrupt` from inside the managed session | `houmao-mgr agents self control interrupt` |
-| `houmao-mgr agents relaunch` from inside the managed session | `houmao-mgr agents self relaunch` |
 | `houmao-mgr agents gateway prompt --agent-id <id> --prompt <text>` | `houmao-mgr agents single --agent-id <id> control prompt --text <text>` |
 | `houmao-mgr agents gateway prompt --prompt <text>` from inside the managed session | `houmao-mgr agents self control prompt --text <text>` |
 | `houmao-mgr agents mail read --channel offline --message-ref <ref>` from inside the managed session | `houmao-mgr agents self email read --channel offline --message-ref <ref>` |
@@ -178,7 +206,7 @@ Use `control prompt --text TEXT` on the selected agent. Managed targets require 
 
 #### Gateway, Mail, Mailbox, Memory, And Turn
 
-New agents use UUIDs by default. `--agent-id` supplies an opaque stable ID; explicit `--agent-id-mode name-hash` selects deterministic name hashing when the caller guarantees name uniqueness. Combining supplied ID and explicit mode fails. Resume, relaunch, rename, and mail changes preserve the persisted ID. See [Agent Identity](../run-phase/agent-identity.md).
+New agents use UUIDs by default. `--agent-id` supplies an opaque stable ID; explicit `--agent-id-mode name-hash` selects deterministic name hashing when the caller guarantees name uniqueness. Combining supplied ID and explicit mode fails. `rebuild`, `start`, `restart`, rename, and mail changes preserve the persisted ID. See [Agent Identity](../run-phase/agent-identity.md).
 
 Mail lifecycle operations require `--channel offline|online`. Summary `email status` and `resolve-live` expose both slots. Use `--expected-binding-id` from status or round context to pin an operation; stale targeting fails without retrying another mailbox. Canonical mail identity prefers configured online mail, then offline, and never routes delivery. Offline join/leave uses `mailbox offline status|join|leave` without restarting the body.
 
@@ -194,7 +222,7 @@ Memory commands live under `agents single ... memory ...` and `agents self memor
 
 Use `control prompt --text TEXT` for headless submission. Its supported model and reasoning options apply to that turn. Use scoped `turn status|events|stdout|stderr` with the returned turn ID to read saved evidence.
 
-Cleanup is selected-agent lifecycle authority and is maintained under `agents single ... cleanup session|logs|mailbox`. `agents self cleanup` is not a maintained public path.
+Session removal and registry retirement or purge belong under `agents single ... remove [--dry-run] [--force] [--purge]` (preserving managed memory). Session-scoped maintenance cleanup remains under `agents single ... cleanup logs` and `agents single ... cleanup mailbox`. `agents self` omits `remove` and `cleanup`.
 
 ### `mailbox` — Local filesystem mailbox administration
 
@@ -275,7 +303,7 @@ Operational notes:
 - the lifecycle config records the Houmao release and collection projection mode plus one name, destination, complete-tree digest, and non-empty pack-owner set per standalone skill; unrelated and untracked paths remain outside Houmao ownership
 - `status` classifies each pack as absent, complete, incomplete, drifted, or conflicting without mutating the home
 - `upgrade` preserves modified, unknown, and partial legacy flat projections for operator review; `uninstall` removes only selected config-owned paths and preserves ownership conflicts
-- managed brain build and relaunch use exact copy-based agent-pack synchronization; stored source/profile policy may override or disable that managed default
+- managed brain build, `create`, `launch`, and `rebuild` use exact copy-based agent-pack synchronization; stored source/profile policy may override or disable that managed default
 
 For the detailed catalog, projection, and ownership contract, see [system-skills](system-skills.md).
 
@@ -311,7 +339,7 @@ houmao-mgr project
 ├── profile
 │   ├── create | set | list | get | remove
 ├── agents
-│   ├── launch | stop | list | get
+│   ├── create | launch | rebuild | stop | list | get
 └── mailbox
     ├── init | status | register | unregister | repair | cleanup
     ├── accounts list|get
@@ -328,7 +356,7 @@ houmao-mgr project
 | `skills` | Maintain canonical project-local custom skills under `.houmao/content/skills/`. |
 | `specialist` | Higher-level specialist workflow persisted in `.houmao/catalog.sqlite` with file-backed payloads under `.houmao/content/`. |
 | `profile` | Specialist-backed reusable project profiles. |
-| `agents` | Launch, inspect, and stop project-managed agents from specialists or profiles. |
+| `agents` | Create, launch, rebuild, inspect, and stop project-managed agents from specialists or profiles. |
 | `mailbox` | Project-scoped wrapper over the generic mailbox-root CLI targeting `mailbox/` under the active overlay root. |
 
 Project overlay notes:
@@ -408,13 +436,13 @@ Low-level boundary notes:
 
 `internals native-agent launch-dossiers` notes:
 
-- `launch-profiles add` requires `--name` and `--recipe`. It accepts: `--agent-name`, `--agent-id`, `--workdir`, `--auth`, `--prompt-mode {unattended|as_is}`, repeatable `--env-set NAME=value`, managed system-skill flags (`--system-skill-pack admin|agent`, `--system-skills-mode {inherit|extend|replace|none}`, `--no-system-skills`), mailbox flags (`--mail-transport {filesystem|stalwart}`, `--mail-principal-id`, `--mail-address`, `--mail-root`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url`), launch posture flags (`--mode {headless|service|tui|web}`, `--no-gateway`, `--gateway-port`), relaunch chat-session flags (`--relaunch-chat-session-mode {new|tool_last_or_new|exact}`, `--relaunch-chat-session-id`), prompt-overlay flags (`--prompt-overlay-mode {append|replace}`, `--prompt-overlay-text`, `--prompt-overlay-file`), `--gateway-mail-notifier-appendix-text`, and memo-seed flags (`--memo-seed-text`, `--memo-seed-file`, `--memo-seed-dir`).
+- `launch-profiles add` requires `--name` and `--recipe`. It accepts: `--agent-name`, `--agent-id`, `--workdir`, `--auth`, `--prompt-mode {unattended|as_is}`, repeatable `--env-set NAME=value`, managed system-skill flags (`--system-skill-pack admin|agent`, `--system-skills-mode {inherit|extend|replace|none}`, `--no-system-skills`), mailbox flags (`--mail-transport {filesystem|stalwart}`, `--mail-principal-id`, `--mail-address`, `--mail-root`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url`), launch posture flags (`--mode {headless|service|tui|web}`, `--no-gateway`, `--gateway-port`), restart chat-session flags (`--relaunch-chat-session-mode {new|tool_last_or_new|exact}`, `--relaunch-chat-session-id`), prompt-overlay flags (`--prompt-overlay-mode {append|replace}`, `--prompt-overlay-text`, `--prompt-overlay-file`), `--gateway-mail-notifier-appendix-text`, and memo-seed flags (`--memo-seed-text`, `--memo-seed-file`, `--memo-seed-dir`).
 - `launch-profiles add` rejects an existing profile name by default. Passing `--yes` confirms same-lane replacement of an existing explicit launch profile; replacement uses create semantics, so omitted optional fields are cleared instead of preserved. `--yes` does not allow replacing an project profile with an explicit launch profile.
 - `launch-profiles add` also accepts `--managed-header` or `--no-managed-header` to store explicit managed-header whole-header policy, plus repeatable `--managed-header-section SECTION=enabled|disabled` to store section policy. Omitting whole-header flags stores `inherit`; omitting section flags stores no section entries. For the conceptual model behind these flags, see [Managed Launch Prompt Header](../run-phase/managed-prompt-header.md).
 - `launch-profiles set` patches without dropping unspecified advanced blocks and exposes matching `--clear-*` flags for nullable fields (`--clear-agent-name`, `--clear-agent-id`, `--clear-workdir`, `--clear-auth`, `--clear-prompt-mode`, `--clear-env`, `--clear-system-skills`, `--clear-mailbox`, `--clear-mode`, `--clear-relaunch-chat-session`, `--clear-managed-header`, `--clear-managed-header-section`, `--clear-managed-header-sections`, `--clear-prompt-overlay`, `--clear-gateway-mail-notifier-appendix`, `--clear-memo-seed`).
 - Managed system-skill pack selectors without `--system-skills-mode` infer `extend`. Profile mode `inherit` uses the source recipe's effective selection, `extend` adds packs to that source selection, `replace` uses exactly the selected packs, and `none` installs no Houmao system-skill packs for future launches.
 - Supplying `--gateway-mail-notifier-appendix-text` on `launch-profiles add|set` stores a default appended to future runtime notifier prompts. Launching from the profile seeds that text into gateway notifier state without enabling notifier polling. Later live `agents single ... gateway mail-notifier enable --channel <offline|online> --appendix-text ...` or `agents self gateway mail-notifier enable --channel <offline|online> --appendix-text ...` edits runtime state only and do not rewrite the stored profile.
-- Stored relaunch chat-session policy is applied only by future selected-agent `agents single ... relaunch` operations. `--relaunch-chat-session-mode exact` requires `--relaunch-chat-session-id`; ids are omitted for `new` and `tool_last_or_new`.
+- Stored restart chat-session policy applies to subsequent `agents single ... start`, `agents single ... restart`, and `agents self restart` operations; it does not apply to first launch or the initial `start` of a freshly `create`d agent unless `--chat-session-mode` is passed explicitly. `--relaunch-chat-session-mode exact` requires `--relaunch-chat-session-id`; IDs are omitted for `new` and `tool_last_or_new`.
 - Supplying a new `--memo-seed-text`, `--memo-seed-file`, or `--memo-seed-dir` source on `launch-profiles set` replaces the stored seed. `--clear-memo-seed` cannot be combined with a new memo seed source.
 - Memo seeds always replace only the managed-memory components represented by the seed source. `--memo-seed-text` and `--memo-seed-file` touch only `houmao-memo.md`; `--memo-seed-dir` touches `houmao-memo.md` only when that file is present and touches pages only when `pages/` is present. `--memo-seed-text ''` stores an intentional empty memo seed without clearing pages. `--clear-memo-seed` removes stored seed configuration instead of writing an empty memo.
 - `launch-profiles set` also accepts `--managed-header` or `--no-managed-header` and repeatable `--managed-header-section SECTION=enabled|disabled`. Whole-header flags are mutually exclusive, `--clear-managed-header` returns the stored whole-header field to `inherit`, `--clear-managed-header-section SECTION` removes one stored section entry, and `--clear-managed-header-sections` removes all stored section entries.
@@ -477,9 +505,11 @@ When name flags are omitted, `set` uses the bundle's recorded names. Use `--clea
 | `specialist list|get|remove` | Inspect or remove persisted specialist definitions without forcing manual tree inspection; `get` reports stored launch config such as `launch.prompt_mode` and `launch.env_records`. |
 | `profile create` | Persist one specialist-backed project profile that captures reusable birth-time launch defaults over exactly one specialist. Stored in the shared launch-profile catalog family with `profile_lane=easy_profile`. |
 | `profile list|get|set|remove` | Inspect, patch, or remove persisted project profiles. `get` reports the source specialist plus the stored project-profile launch defaults. `set` patches stored defaults without dropping unspecified fields. `remove` deletes the project profile without removing the specialist it referenced. |
-| `instance launch` | Launch one managed agent from either a compiled specialist (`--specialist`) or a stored project profile (`--profile`). The two selectors are mutually exclusive and exactly one is required. |
-| `instance stop` | Stop one managed agent through the project-aware easy instance surface. |
-| `instance list|get` | View existing managed-agent runtime state as project-local specialist instances. `list` and `get` also report the originating project-profile identity when runtime-backed state makes it resolvable. |
+| `agents create` | Materialize a `stopped` (`stop_reason = "created"`) managed home, memo seed, session manifest (`has_started = false`, `native_surface = null`), and non-live gateway `desired-config.json` from `--profile` or `--specialist` without starting live processes. Rejects `--env-set` and existing owners. |
+| `agents launch` | Fresh-birth launch (`create` followed by `start`) for a new managed agent from either a compiled specialist (`--specialist`) or a stored project profile (`--profile`). The two selectors are mutually exclusive and exactly one is required. Fails cleanly if an existing `active` or `stopped` agent already owns the resolved `agent_id`. |
+| `agents rebuild` | Re-project Houmao-managed home files from `--profile` or `--specialist` onto one compatible `stopped` agent's preserved home (`--agent-id <id>`, same runtime root and tool family), keeping `agent_id`, provider-local history, memory, and session/gateway continuity while remaining `stopped` (`stop_reason = "rebuilt"`). Rejects `--env-set`, `active`/`retired` targets, and `gateway_mode` changes. |
+| `agents stop` | Stop one managed agent through the project-aware easy instance surface. |
+| `agents list|get` | View existing managed-agent runtime state as project-local specialist instances. `list` and `get` also report the originating project-profile identity when runtime-backed state makes it resolvable. |
 
 `project specialist create` notes:
 
@@ -518,7 +548,7 @@ When name flags are omitted, `set` uses the bundle's recorded names. Use `--clea
 `project profile create` notes:
 
 - `--name` and `--specialist` are required. The named profile targets exactly one existing specialist.
-- Optional birth-time defaults: `--agent-name`, `--agent-id`, `--workdir`, `--auth`, `--prompt-mode {unattended|as_is}`, `--model`, `--reasoning-level`, repeatable `--env-set NAME=value`, managed system-skill flags (`--system-skill-pack admin|agent`, `--system-skills-mode {inherit|extend|replace|none}`, `--no-system-skills`), mailbox flags (`--mail-transport {filesystem|stalwart}`, `--mail-principal-id`, `--mail-address`, `--mail-root`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url`), launch posture flags (`--mode {headless|service|tui|web}`, `--no-gateway`, `--gateway-port`), relaunch chat-session flags (`--relaunch-chat-session-mode {new|tool_last_or_new|exact}`, `--relaunch-chat-session-id`), managed-header flags (`--managed-header`, `--no-managed-header`, repeatable `--managed-header-section SECTION=enabled|disabled`), prompt-overlay flags (`--prompt-overlay-mode {append|replace}`, `--prompt-overlay-text`, `--prompt-overlay-file`), `--gateway-mail-notifier-appendix-text`, and memo-seed flags (`--memo-seed-text`, `--memo-seed-file`, `--memo-seed-dir`).
+- Optional birth-time defaults: `--agent-name`, `--agent-id`, `--workdir`, `--auth`, `--prompt-mode {unattended|as_is}`, `--model`, `--reasoning-level`, repeatable `--env-set NAME=value`, managed system-skill flags (`--system-skill-pack admin|agent`, `--system-skills-mode {inherit|extend|replace|none}`, `--no-system-skills`), mailbox flags (`--mail-transport {filesystem|stalwart}`, `--mail-principal-id`, `--mail-address`, `--mail-root`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url`), launch posture flags (`--mode {headless|service|tui|web}`, `--no-gateway`, `--gateway-port`), restart chat-session flags (`--relaunch-chat-session-mode {new|tool_last_or_new|exact}`, `--relaunch-chat-session-id`), managed-header flags (`--managed-header`, `--no-managed-header`, repeatable `--managed-header-section SECTION=enabled|disabled`), prompt-overlay flags (`--prompt-overlay-mode {append|replace}`, `--prompt-overlay-text`, `--prompt-overlay-file`), `--gateway-mail-notifier-appendix-text`, and memo-seed flags (`--memo-seed-text`, `--memo-seed-file`, `--memo-seed-dir`).
 - Across tools and run modes, `--prompt-mode unattended` requires the most permissive supported native posture with routine approvals disabled. A conflicting permission setting fails launch before the agent starts. Use `--prompt-mode as_is` for custom restrictions or native approvals. Kimi unattended launches use native `auto`. [Launch Policy](../build-phase/launch-policy.md)
 - `project profile create` rejects an existing profile name by default. Passing `--yes` confirms same-lane replacement of an existing project profile; replacement uses create semantics, so omitted optional fields are cleared instead of preserved. `--yes` does not allow replacing an explicit launch profile with an project profile.
 - `project profile set --name <profile>` patches stored defaults on an existing project profile while preserving unspecified fields. Clear flags include `--clear-agent-name`, `--clear-agent-id`, `--clear-workdir`, `--clear-auth`, `--clear-prompt-mode`, `--clear-env`, `--clear-system-skills`, `--clear-mailbox`, `--clear-mode`, `--clear-relaunch-chat-session`, `--clear-managed-header`, `--clear-managed-header-section`, `--clear-managed-header-sections`, `--clear-prompt-overlay`, `--clear-gateway-mail-notifier-appendix`, and `--clear-memo-seed`.
@@ -544,41 +574,39 @@ When name flags are omitted, `set` uses the bundle's recorded names. Use `--clea
 
 Both project profile authoring lanes validate and save the selector without contacting tmux. The matching `get` command reports it under `defaults.posture.tmux`. Omit all three options on `set` to keep the prior selector. Setting a mode replaces the whole selector, including any saved socket path.
 
-`project agents launch` notes:
+`project agents create`, `project agents launch`, and `project agents rebuild` notes:
 
-- `--tmux-server` replaces the profile’s `defaults.posture.tmux` for one birth. With both omitted, the launch uses its admitted executor socket or explicit local scope, then the enclosing tmux server, then the account’s native default. `--session-name` names a session on the selected server. Relaunch uses the socket saved at birth.
-- `project agents launch --profile review --tmux-server socket --tmux-socket-path /run/user/1000/review.sock` requires that server to be running in the execution owner’s context. A missing server or a choice that conflicts with the executor’s bound socket fails before force takeover. Use `--tmux-server houmao-default` to allow startup on the shared Houmao socket.
+- `project agents create` accepts `--profile` or `--specialist` (mutually exclusive) plus birth-time, gateway, mailbox, mode, tmux, and `--executor` options; rejects `--env-set` (one-off live-generation env cannot persist into durable startup inputs) and existing owners; writes `session_manifest.json` (`has_started = false`, `native_surface = null`), `gateway_manifest.json`, `gateway/desired-config.json`, optional mail-notifier appendix, and a `stopped` (`relaunchable = true`, `stop_reason = "created"`) registry record with zero live processes spawned and no interactive tmux attach.
+- `project agents rebuild --agent-id <id>` accepts `--profile` or `--specialist` plus birth-time and gateway overrides (including tri-state `--gateway-background / --no-gateway-background` so omitted flags preserve saved gateway execution mode, and `--no-gateway` to confirm bare mode); rejects `--env-set`, `active`/`retired` targets, runtime-root or tool-family mismatches, and `gateway_mode` changes (`managed` <-> `bare`); re-projects Houmao-managed home files onto the preserved home while keeping `agent_id`, provider-local history, memory, `session_root`, `queue.sqlite`, and gateway access continuity; merges explicitly supplied gateway overrides into `desired-config.json`; and leaves the agent `stopped` (`stop_reason = "rebuilt"`) with no interactive tmux attach.
+- `project agents launch` performs fresh birth only (`create` followed by `start`) and fails cleanly if an existing `active` or `stopped` agent already owns the resolved `agent_id`. To update a preserved home, stop the agent (if active), run `project agents rebuild --agent-id <id>`, and run `agents single --agent-id <id> start`. For a clean replacement, run `agents single --agent-id <id> remove --force --purge` before launching.
+- `--tmux-server` replaces the profile's `defaults.posture.tmux` for one birth. With both omitted, the command uses its admitted executor socket or explicit local scope, then the enclosing tmux server, then the account's native default. `--session-name` names a session on the selected server. Later `start` and `restart` operations use the socket saved at birth.
+- `project agents launch --profile review --tmux-server socket --tmux-socket-path /run/user/1000/review.sock` requires that server to be running in the execution owner's context. A missing server or a choice that conflicts with the executor's bound socket fails cleanly. Use `--tmux-server houmao-default` to allow startup on the shared Houmao socket.
 - `--mode {headless|service|tui|web}` overrides `defaults.posture.mode` for this birth. With both omitted, Claude, Codex, and Kimi select `tui`, DSH selects `web`, and Hermes selects `service`. `project profile set --clear-mode` removes a stored default. Configure `unattended` or `as_is` separately through the prompt policy.
-- Codex `tui` defaults to the structured app-server backend (`codex_app_server_tui`), which requires Codex `>=0.170.0`, owns a private `codex app-server` listener, and attaches the stock Codex TUI in tmux to the same thread. Ordinary CLI workflows do not expose legacy parser-backed Codex TUI tracking (`local_interactive`). Setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (`1`, `true`, `yes`, or `on`) enables a temporary legacy fallback that emits a deprecation and retirement warning. Pre-existing persisted legacy Codex `local_interactive` agents continue to allow read-only `state` inspection, `project agents get`, and `stop` without setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING` (while surfacing the retirement warning), whereas `relaunch` rejects them unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING` is enabled and directs operators to launch fresh on `codex_app_server_tui`.
+- Codex `tui` defaults to the structured app-server backend (`codex_app_server_tui`), which requires Codex `>=0.170.0`, owns a private `codex app-server` listener, and attaches the stock Codex TUI in tmux to the same thread. Ordinary CLI workflows do not expose legacy parser-backed Codex TUI tracking (`local_interactive`). Setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (`1`, `true`, `yes`, or `on`) enables a temporary legacy fallback that emits a deprecation and retirement warning. Pre-existing persisted legacy Codex `local_interactive` agents continue to allow read-only `state` inspection, `project agents get`, and `stop` without setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING` (while surfacing the retirement warning), whereas `start` and `restart` reject them unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING` is enabled and direct operators to launch fresh on `codex_app_server_tui`.
 - The selected execution owner checks the supported tool and mode before starting a provider. See [Session Lifecycle](../run-phase/session-lifecycle.md) for the mode matrix, handoff, and runtime schema boundary.
 - Exactly one of `--specialist` or `--profile` is required. The two selectors are mutually exclusive.
-- `--specialist` selects a compiled specialist definition to launch from directly. `--name` is required when launching from `--specialist`.
+- `--specialist` selects a compiled specialist definition directly. `--name` is required when creating or launching from `--specialist`.
 - `--profile` selects a stored project profile. The command derives the source specialist from that profile, applies project-profile-stored defaults (managed-agent identity, workdir, auth override, prompt mode, durable env records, declarative mailbox config, headless/gateway posture, prompt overlay, any gateway mail-notifier appendix default, and any stored memo seed), and uses the active project overlay as the authoritative source context. Auth is still rendered by display name even though the stored relationship is auth-profile-backed. `--name` may be omitted when the selected profile stores a default managed-agent name; otherwise it remains required.
-- Stored project-profile memo seeds apply their represented memo/pages components before prompt composition and provider startup. Direct `project agents launch --specialist ...` launches do not apply one because no reusable project profile was selected, and there is no one-shot memo-seed override flag on the launch surface.
-- Direct launch-time overrides such as `--auth`, `--workdir`, `--name`, `--mail-transport`, `--mail-root`, and `--mail-account-dir` win over project-profile defaults but never rewrite the stored project profile. The next launch from the same profile will see the original stored defaults again.
-- `--reuse-home` reuses one compatible preserved home for the resolved managed identity, rebuilds current Houmao-managed launch inputs onto that home, and still creates fresh live session authority for the new project-backed launch. The flag never becomes part of specialist metadata or project-profile storage.
-- `--reuse-home` alone does not replace a fresh live owner, and `--reuse-home --force clean` is rejected before cleanup begins because destructive clean mode would discard the preserved home contents.
-- `--force [keep-stale|clean]` applies only to the current easy-instance launch. Bare `--force` means `keep-stale`, which stops the predecessor and reuses the predecessor managed home while leaving untouched stale artifacts alone.
-- `--force clean` stops the predecessor and removes predecessor-owned replaceable launch artifacts before rebuilding. Shared mailbox message history and unrelated operator-owned paths are preserved.
-- Force mode never becomes part of specialist metadata or project-profile storage.
-- `--managed-header` and `--no-managed-header` are mutually exclusive one-shot overrides. They win over the stored project-profile managed-header policy for the current launch only and never rewrite the stored project profile.
-- When neither managed-header flag is supplied, easy-instance launch inherits policy from the selected profile when one is present; otherwise it falls back to the default enabled behavior.
-- `project agents launch` also accepts repeatable `--managed-header-section SECTION=enabled|disabled` one-shot section overrides. These win over stored project-profile section policy for the named section and never rewrite the stored project profile.
+- Stored project-profile memo seeds apply their represented memo/pages components before prompt composition and provider startup. Direct `--specialist` creates or launches do not apply one because no reusable project profile was selected, and there is no one-shot memo-seed override flag on the create or launch surface.
+- Direct launch-time overrides such as `--auth`, `--workdir`, `--name`, `--mail-transport`, `--mail-root`, and `--mail-account-dir` win over project-profile defaults but never rewrite the stored project profile. The next create or launch from the same profile will see the original stored defaults again.
+- `--managed-header` and `--no-managed-header` are mutually exclusive one-shot overrides. They win over the stored project-profile managed-header policy for the current birth only and never rewrite the stored project profile.
+- When neither managed-header flag is supplied, `create` and `launch` inherit policy from the selected profile when one is present; otherwise they fall back to the default enabled behavior.
+- `project agents create`, `launch`, and `rebuild` also accept repeatable `--managed-header-section SECTION=enabled|disabled` one-shot section overrides. These win over stored project-profile section policy for the named section and never rewrite the stored project profile.
 - `--append-system-prompt-text` and `--append-system-prompt-file` are mutually exclusive one-shot appendix inputs. They append after any resolved project-profile prompt overlay and never rewrite the stored specialist or project profile.
 - Easy-instance inspection (`project agents list` and `project agents get`) reports the originating project-profile identity in addition to the originating specialist when runtime-backed state makes both resolvable.
 - `--name` is the managed-agent instance name and also seeds the default filesystem mailbox identity when mailbox association is enabled.
-- A managed launch starts a gateway on loopback. The default foreground gateway runs in an auxiliary tmux window. Select `--gateway-background` for a separate process or `--gateway-port` for a fixed port.
-- Positive `--gateway-tui-*` timing options apply only to parser-backed terminal launches (such as Claude or Kimi TUI, or an explicitly env-forced legacy Codex `local_interactive` launch). Structured TUI backends (`codex_app_server_tui` and `hermes_tui`) use native readiness and reject parser timing overrides before brain preparation. An explicit `--no-gateway` launch records permanent bare mode.
+- A managed launch starts a gateway on loopback. The default foreground gateway runs in an auxiliary tmux window. Select `--gateway-background` for a separate process or `--gateway-port` for a fixed port. On `project agents create`, these options persist into `gateway/desired-config.json` without starting a listener until `agents single ... start`.
+- Positive `--gateway-tui-*` timing options apply only to parser-backed terminal launches (such as Claude or Kimi TUI, or an explicitly env-forced legacy Codex `local_interactive` launch). Structured TUI backends (`codex_app_server_tui` and `hermes_tui`) use native readiness and reject parser timing overrides before brain preparation. An explicit `--no-gateway` create or launch records permanent bare mode.
 - `--no-gateway` is mutually exclusive with `--gateway-port`, `--gateway-background`, and any `--gateway-tui-*` override.
-- `--workdir` overrides only the launched agent runtime cwd; the selected project overlay, specialist source, runtime root, jobs root, and default mailbox root remain pinned to the selected project.
+- `--workdir` overrides only the agent runtime cwd; the selected project overlay, specialist source, runtime root, jobs root, and default mailbox root remain pinned to the selected project.
 - the command honors the stored specialist launch posture instead of injecting a separate prompt-mode policy at launch time.
 - Kimi automation is selected through stored `launch.prompt_mode: unattended` or project/profile `--prompt-mode unattended`. Do not pass Kimi `--yolo` as a Houmao launch control, and ordinary managed Kimi TUI launch does not require raw `--auto` overrides.
-- Repeatable `--env-set NAME=value|NAME` applies one-off env to the current live generation. Bare `NAME` resolves from the launch owner's environment. Relaunch restores durable inputs.
+- Repeatable `--env-set NAME=value|NAME` applies one-off env to the current live generation on `project agents launch` only (`create` and `rebuild` reject `--env-set`). Bare `NAME` resolves from the launch owner's environment. Later `start` and `restart` operations restore durable inputs.
 - `--mail-transport filesystem` selects the filesystem mailbox. Set `--mail-root` to override the stored filesystem root, `HOUMAO_GLOBAL_MAILBOX_DIR`, or the project's mailbox directory. Use `--mail-account-dir` for a symlink-backed private mailbox directory.
 - `--mail-account-dir` must resolve outside the shared mailbox root; safe launch fails if the address slot already exists as a real directory or as a symlink to a different target.
 - `--mail-transport email` is reserved for a future real-email path and currently fails fast as not implemented.
 - A required gateway startup failure rolls back the new body and its publication. The launch exits unsuccessfully. Delegated launches apply the same startup contract.
-- Project-backed launch also accepts `--workdir`; the selected project stays authoritative for overlay-local defaults even if the runtime cwd points somewhere else.
+- Project-backed create, launch, and rebuild also accept `--workdir`; the selected project stays authoritative for overlay-local defaults even if the runtime cwd points somewhere else.
 
 #### Headless Display Options
 
@@ -601,7 +629,7 @@ houmao-mgr project agents launch --profile worker-display --name display-worker 
 houmao-mgr project profile set --name worker-display --clear-headless-display-detail
 ```
 
-Use `--clear-headless-display-style` to clear just the saved style. A `set` command rejects setting and clearing the same field together. `project profile get` shows authored values under `defaults.posture`. The runtime manifest records the effective values under `launch_plan.metadata` and supplies them when the instance resumes or relaunches.
+Use `--clear-headless-display-style` to clear just the saved style. A `set` command rejects setting and clearing the same field together. `project profile get` shows authored values under `defaults.posture`. The runtime manifest records the effective values under `launch_plan.metadata` and supplies them when the instance resumes, starts, or restarts.
 
 `plain` and `fancy` omit reasoning text at `concise` detail and show provider-supplied reasoning at `detail`. `json` prints canonical events at both detail levels, including reasoning events when available. JSON `detail` adds `provider_event_type` and `raw` fields to each event payload.
 

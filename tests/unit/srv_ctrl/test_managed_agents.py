@@ -109,10 +109,12 @@ from houmao.srv_ctrl.commands.managed_agents import (
     open_managed_agent_browser,
     prompt_managed_agent,
     register_mailbox_binding,
-    relaunch_managed_agent,
-    resolve_relaunch_managed_agent_target,
     resolve_managed_agent_mail_target,
     resolve_managed_agent_target,
+    resolve_restart_managed_agent_target,
+    resolve_start_managed_agent_target,
+    restart_managed_agent,
+    start_managed_agent,
     stop_managed_agent,
     submit_headless_turn,
     unregister_mailbox_binding,
@@ -513,11 +515,11 @@ def test_resolve_managed_agent_target_rejects_stopped_local_record(
     assert "lifecycle_state=stopped" in message
     assert "manifest_path=/tmp/stopped/manifest.json" in message
     assert "session_root=/tmp/stopped" in message
-    assert "agents single --agent-id agent-stopped relaunch" in message
-    assert "agents single --agent-id agent-stopped cleanup session" in message
+    assert "agents single --agent-id agent-stopped start" in message
+    assert "agents single --agent-id agent-stopped remove" in message
 
 
-def test_resolve_relaunch_managed_agent_target_accepts_stopped_local_record(
+def test_resolve_start_managed_agent_target_accepts_stopped_local_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stopped_record = SimpleNamespace(
@@ -545,7 +547,7 @@ def test_resolve_relaunch_managed_agent_target_accepts_stopped_local_record(
         lambda _record: identity,
     )
 
-    target = resolve_relaunch_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
+    target = resolve_start_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
 
     assert target.mode == "local"
     assert target.controller is None
@@ -553,7 +555,77 @@ def test_resolve_relaunch_managed_agent_target_accepts_stopped_local_record(
     assert target.identity is identity
 
 
-def test_resolve_relaunch_managed_agent_target_rejects_nonrelaunchable_stopped_record(
+def test_resolve_start_managed_agent_target_rejects_active_local_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_record = SimpleNamespace(
+        agent_name="gpu",
+        agent_id="agent-active",
+        lifecycle=SimpleNamespace(state="active", relaunchable=True),
+        runtime=SimpleNamespace(
+            manifest_path="/tmp/active/manifest.json",
+            session_root="/tmp/active",
+        ),
+        terminal=SimpleNamespace(session_name="gpu-active"),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.resolve_live_agent_records_by_name",
+        lambda _agent_name: (active_record,),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.resolve_relaunchable_managed_agent_records_by_name",
+        lambda _agent_name: (),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.require_supported_houmao_pair",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("server fallback should not run")),
+    )
+
+    with pytest.raises(click.ClickException) as exc_info:
+        resolve_start_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
+
+    message = str(exc_info.value)
+    assert "cannot be started" in message
+    assert "lifecycle_state=active" in message
+    assert "agents single --agent-id agent-active restart" in message
+
+
+def test_resolve_restart_managed_agent_target_rejects_stopped_local_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stopped_record = SimpleNamespace(
+        agent_name="gpu",
+        agent_id="agent-stopped",
+        lifecycle=SimpleNamespace(state="stopped", relaunchable=True),
+        runtime=SimpleNamespace(
+            manifest_path="/tmp/stopped/manifest.json",
+            session_root="/tmp/stopped",
+        ),
+        terminal=SimpleNamespace(session_name="gpu-stopped"),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.resolve_live_agent_records_by_name",
+        lambda _agent_name: (),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.resolve_managed_agent_records_by_name",
+        lambda _agent_name: (stopped_record,),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.managed_agents.require_supported_houmao_pair",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("server fallback should not run")),
+    )
+
+    with pytest.raises(click.ClickException) as exc_info:
+        resolve_restart_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
+
+    message = str(exc_info.value)
+    assert "cannot be restarted" in message
+    assert "lifecycle_state=stopped" in message
+    assert "agents single --agent-id agent-stopped start" in message
+
+
+def test_resolve_start_managed_agent_target_rejects_nonrelaunchable_stopped_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stopped_record = SimpleNamespace(
@@ -584,16 +656,16 @@ def test_resolve_relaunch_managed_agent_target_rejects_nonrelaunchable_stopped_r
     )
 
     with pytest.raises(click.ClickException) as exc_info:
-        resolve_relaunch_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
+        resolve_start_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
 
     message = str(exc_info.value)
-    assert "cannot be relaunched" in message
+    assert "cannot be started" in message
     assert "lifecycle_state=stopped" in message
     assert "relaunchable=False" in message
-    assert "does not retain supported local relaunch authority" in message
+    assert "does not retain supported local start authority" in message
 
 
-def test_resolve_relaunch_managed_agent_target_uses_stopped_manifest_fallback(
+def test_resolve_start_managed_agent_target_uses_stopped_manifest_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fallback_target = ManagedAgentTarget(
@@ -619,7 +691,7 @@ def test_resolve_relaunch_managed_agent_target_uses_stopped_manifest_fallback(
         lambda **kwargs: fallback_target,
     )
 
-    target = resolve_relaunch_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
+    target = resolve_start_managed_agent_target(agent_id=None, agent_name="gpu", port=None)
 
     assert target is fallback_target
 
@@ -1004,7 +1076,11 @@ def test_retired_join_refuses_manager_resolution_without_fallback(
     )
     agent_id = record.agent_id if selector == "agent_id" else None
     agent_name = record.agent_name if selector == "agent_name" else None
-    for resolve in (resolve_managed_agent_target, resolve_relaunch_managed_agent_target):
+    for resolve in (
+        resolve_managed_agent_target,
+        resolve_start_managed_agent_target,
+        resolve_restart_managed_agent_target,
+    ):
         with pytest.raises(click.ClickException, match="owning Houmao release"):
             resolve(agent_id=agent_id, agent_name=agent_name, port=None)
     assert managed_agents_module._list_registry_records() == []
@@ -1012,7 +1088,7 @@ def test_retired_join_refuses_manager_resolution_without_fallback(
 
 
 @pytest.mark.parametrize("selector", ["agent_id", "agent_name"])
-def test_stopped_relaunch_does_not_substitute_for_retired_join(
+def test_stopped_start_does_not_substitute_for_retired_join(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
     """A retired record without a registry entry still blocks runtime-root fallback."""
@@ -1042,7 +1118,7 @@ def test_stopped_relaunch_does_not_substitute_for_retired_join(
     agent_id = "saved-agent" if selector == "agent_id" else None
     agent_name = "saved" if selector == "agent_name" else None
     with pytest.raises(click.ClickException, match="owning Houmao release"):
-        resolve_relaunch_managed_agent_target(agent_id=agent_id, agent_name=agent_name, port=None)
+        resolve_start_managed_agent_target(agent_id=agent_id, agent_name=agent_name, port=None)
 
 
 def test_self_resolution_refuses_retired_current_manifest(
@@ -1310,13 +1386,12 @@ def test_stop_managed_agent_registry_transition_failure_includes_guidance(
     assert "Recovery guidance:" in response.detail
     assert "failed_phase: shared-registry lifecycle transition" in response.detail
     assert (
-        "houmao-mgr agents single --agent-id agent-degraded-1 cleanup session "
-        "--purge-registry --dry-run"
+        "houmao-mgr agents single --agent-id agent-degraded-1 remove --force --purge --dry-run"
     ) in response.detail
     assert "Traceback" not in response.detail
 
 
-def test_relaunch_managed_agent_revives_degraded_active_local_authority(
+def test_restart_managed_agent_revives_degraded_active_local_authority(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1348,7 +1423,7 @@ def test_relaunch_managed_agent_revives_degraded_active_local_authority(
     resumed_records: list[ManagedAgentRegistryRecordV3] = []
     controller = SimpleNamespace(
         manifest_path=Path(record.runtime.manifest_path),
-        revive_stopped_session=lambda *, chat_session=None: (
+        start_stopped_session=lambda *, chat_session=None: (
             revive_calls.append(chat_session),
             publish_live_agent_record(
                 _active_record_from_stopped_record(
@@ -1357,7 +1432,7 @@ def test_relaunch_managed_agent_revives_degraded_active_local_authority(
                     session_name="HOUMAO-degraded-revived",
                 )
             ),
-            SessionControlResult(status="ok", action="relaunch", detail="revived"),
+            SessionControlResult(status="ok", action="start", detail="revived"),
         )[2],
     )
     monkeypatch.setattr(
@@ -1371,7 +1446,7 @@ def test_relaunch_managed_agent_revives_degraded_active_local_authority(
         identity=_managed_identity(transport="headless"),
         record=record,
     )
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
 
     assert cleanup_calls == ["HOUMAO-degraded"]
     assert revive_calls == [None]
@@ -1385,7 +1460,7 @@ def test_relaunch_managed_agent_revives_degraded_active_local_authority(
     assert active.generation_id == "gen-2"
 
 
-def test_relaunch_managed_agent_revives_stale_active_local_authority(
+def test_restart_managed_agent_revives_stale_active_local_authority(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1413,7 +1488,7 @@ def test_relaunch_managed_agent_revives_stale_active_local_authority(
     resumed_records: list[ManagedAgentRegistryRecordV3] = []
     controller = SimpleNamespace(
         manifest_path=Path(record.runtime.manifest_path),
-        revive_stopped_session=lambda *, chat_session=None: (
+        start_stopped_session=lambda *, chat_session=None: (
             publish_live_agent_record(
                 _active_record_from_stopped_record(
                     resumed_records[-1],
@@ -1421,7 +1496,7 @@ def test_relaunch_managed_agent_revives_stale_active_local_authority(
                     session_name="HOUMAO-stale-revived",
                 )
             ),
-            SessionControlResult(status="ok", action="relaunch", detail="revived"),
+            SessionControlResult(status="ok", action="start", detail="revived"),
         )[1],
     )
     monkeypatch.setattr(
@@ -1435,7 +1510,7 @@ def test_relaunch_managed_agent_revives_stale_active_local_authority(
         identity=_managed_identity(transport="headless"),
         record=record,
     )
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
 
     assert cleanup_calls == []
     assert response.success is True
@@ -1446,7 +1521,7 @@ def test_relaunch_managed_agent_revives_stale_active_local_authority(
     assert active.generation_id == "gen-2"
 
 
-def test_relaunch_managed_agent_fails_cleanly_for_stale_active_without_manifest(
+def test_restart_managed_agent_fails_cleanly_for_stale_active_without_manifest(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1474,14 +1549,14 @@ def test_relaunch_managed_agent_fails_cleanly_for_stale_active_without_manifest(
         record=record,
     )
     with pytest.raises(click.ClickException) as exc_info:
-        relaunch_managed_agent(target)
+        restart_managed_agent(target)
 
     message = str(exc_info.value)
-    assert "cannot be relaunched" in message
+    assert "cannot be restarted" in message
     assert "houmao-mgr project agents launch" in message
 
 
-def test_relaunch_managed_agent_failed_revival_leaves_stopped_record(
+def test_restart_managed_agent_failed_revival_leaves_stopped_record(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1503,8 +1578,8 @@ def test_relaunch_managed_agent_failed_revival_leaves_stopped_record(
     )
     controller = SimpleNamespace(
         manifest_path=Path(record.runtime.manifest_path),
-        revive_stopped_session=lambda *, chat_session=None: SessionControlResult(
-            status="error", action="relaunch", detail="revival failed"
+        start_stopped_session=lambda *, chat_session=None: SessionControlResult(
+            status="error", action="start", detail="revival failed"
         ),
     )
     monkeypatch.setattr(
@@ -1518,7 +1593,7 @@ def test_relaunch_managed_agent_failed_revival_leaves_stopped_record(
         identity=_managed_identity(transport="headless"),
         record=record,
     )
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
 
     assert response.success is False
     assert response.detail == "revival failed"
@@ -1529,7 +1604,7 @@ def test_relaunch_managed_agent_failed_revival_leaves_stopped_record(
     assert stored.generation_id == record.generation_id
 
 
-@pytest.mark.parametrize("operation", ["stop", "stop recheck", "relaunch", "relaunch recheck"])
+@pytest.mark.parametrize("operation", ["stop", "stop recheck", "restart", "restart recheck"])
 def test_owner_terminal_probe_failure_surfaces_verification_without_recovery(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
 ) -> None:
@@ -1542,7 +1617,7 @@ def test_owner_terminal_probe_failure_surfaces_verification_without_recovery(
     publish_live_agent_record(record)
     monkeypatch.setattr(
         managed_agents_module,
-        "_resolve_local_relaunch_record_with_miss_context",
+        "_resolve_local_restart_record_with_miss_context",
         lambda **_: (record, None),
     )
 
@@ -1573,12 +1648,12 @@ def test_owner_terminal_probe_failure_surfaces_verification_without_recovery(
         detail = response.detail
     else:
         with pytest.raises(click.ClickException) as error:
-            if operation == "relaunch":
-                resolve_relaunch_managed_agent_target(
+            if operation == "restart":
+                resolve_restart_managed_agent_target(
                     agent_id=record.agent_id, agent_name=None, port=None
                 )
-            elif operation == "relaunch recheck":
-                relaunch_managed_agent(target)
+            elif operation == "restart recheck":
+                restart_managed_agent(target)
             else:
                 stop_managed_agent(target)
         detail = error.value.message
@@ -3013,29 +3088,28 @@ def test_gateway_mail_notifier_commands_use_live_managed_gateway(
     assert disabled.enabled is False
 
 
-def test_relaunch_managed_agent_uses_local_controller() -> None:
+def test_restart_managed_agent_uses_local_controller() -> None:
     calls: list[str] = []
     target = ManagedAgentTarget(
         mode="local",
         agent_ref="published-alpha",
         identity=_managed_identity(),
         controller=SimpleNamespace(
-            relaunch=lambda: (
-                calls.append("relaunch")
-                or SimpleNamespace(status="ok", detail="Runtime relaunched.")
+            restart=lambda: (
+                calls.append("restart") or SimpleNamespace(status="ok", detail="Runtime restarted.")
             )
         ),
     )
 
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
 
     assert response.success is True
     assert response.tracked_agent_id == "tracked-alpha"
-    assert response.detail == "Runtime relaunched."
-    assert calls == ["relaunch"]
+    assert response.detail == "Runtime restarted."
+    assert calls == ["restart"]
 
 
-def test_relaunch_managed_agent_revives_stopped_local_record() -> None:
+def test_start_managed_agent_starts_stopped_local_record() -> None:
     stopped_record = SimpleNamespace(
         lifecycle=SimpleNamespace(state="stopped"),
         identity=SimpleNamespace(tool="codex"),
@@ -3043,9 +3117,9 @@ def test_relaunch_managed_agent_revives_stopped_local_record() -> None:
     calls: list[object] = []
     selection = RelaunchChatSessionSelection(mode="tool_last_or_new")
     controller = SimpleNamespace(
-        revive_stopped_session=lambda *, chat_session=None: (
+        start_stopped_session=lambda *, chat_session=None: (
             calls.append(chat_session)
-            or SimpleNamespace(status="ok", detail="Stopped runtime revived.")
+            or SimpleNamespace(status="ok", detail="Stopped runtime started.")
         )
     )
     target = ManagedAgentTarget(
@@ -3061,17 +3135,17 @@ def test_relaunch_managed_agent_revives_stopped_local_record() -> None:
         controller,
     )[1]
     try:
-        response = relaunch_managed_agent(target, relaunch_chat_session=selection)
+        response = start_managed_agent(target, chat_session=selection)
     finally:
         managed_agents_module._resume_stopped_controller_from_record = original
 
     assert response.success is True
     assert response.tracked_agent_id == "tracked-alpha"
-    assert response.detail == "Stopped runtime revived."
+    assert response.detail == "Stopped runtime started."
     assert calls == [stopped_record, selection]
 
 
-def test_standalone_hermes_exact_relaunch_refuses_before_recovery(
+def test_standalone_hermes_exact_restart_refuses_before_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reject a cross-layout continuation before retiring the predecessor."""
@@ -3080,7 +3154,12 @@ def test_standalone_hermes_exact_relaunch_refuses_before_recovery(
         mode="local_stale",
         agent_ref="published-alpha",
         identity=_managed_identity(),
-        record=SimpleNamespace(identity=SimpleNamespace(tool="hermes")),
+        record=SimpleNamespace(
+            agent_id="published-alpha",
+            agent_name="published-alpha",
+            lifecycle=SimpleNamespace(state="active"),
+            identity=SimpleNamespace(tool="hermes"),
+        ),
     )
     monkeypatch.setattr(
         managed_agents_module,
@@ -3088,27 +3167,32 @@ def test_standalone_hermes_exact_relaunch_refuses_before_recovery(
         lambda _: SimpleNamespace(launch_plan=SimpleNamespace(hermes_profile=None)),
     )
     monkeypatch.setattr(
-        managed_agents_module, "_relaunch_degraded_or_stale_local_managed_agent", pytest.fail
+        managed_agents_module, "_restart_degraded_or_stale_local_managed_agent", pytest.fail
     )
-    response = relaunch_managed_agent(
-        target, relaunch_chat_session=RelaunchChatSessionSelection(mode="exact", session_id="old")
+    response = restart_managed_agent(
+        target, chat_session=RelaunchChatSessionSelection(mode="exact", session_id="old")
     )
     assert not response.success
     assert "standalone home" in response.detail
     assert "fresh project launch" in response.detail
 
 
-def test_relaunch_managed_agent_prefers_local_authority_for_passive_pair(
+def test_restart_managed_agent_prefers_local_authority_for_passive_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _FakePassivePairClient()
     identity = client.m_state.identity
-    record = SimpleNamespace(identity=SimpleNamespace(backend="houmao_server_rest", tool="codex"))
+    record = SimpleNamespace(
+        agent_id="published-alpha",
+        agent_name="published-alpha",
+        lifecycle=SimpleNamespace(state="active"),
+        identity=SimpleNamespace(backend="houmao_server_rest", tool="codex"),
+    )
     calls: list[object] = []
     controller = SimpleNamespace(
-        relaunch=lambda: (
-            calls.append("relaunch")
-            or SimpleNamespace(status="ok", detail="Pair runtime relaunched.")
+        restart=lambda: (
+            calls.append("restart")
+            or SimpleNamespace(status="ok", detail="Pair runtime restarted.")
         )
     )
     target = ManagedAgentTarget(
@@ -3124,15 +3208,15 @@ def test_relaunch_managed_agent_prefers_local_authority_for_passive_pair(
         lambda resolved_record: (calls.append(resolved_record), controller)[1],
     )
 
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
 
     assert response.success is True
     assert response.tracked_agent_id == "tracked-alpha"
-    assert response.detail == "Pair runtime relaunched."
-    assert calls == [record, "relaunch"]
+    assert response.detail == "Pair runtime restarted."
+    assert calls == [record, "restart"]
 
 
-def test_relaunch_managed_agent_requires_local_authority_for_passive_pair() -> None:
+def test_restart_managed_agent_requires_local_authority_for_passive_pair() -> None:
     client = _FakePassivePairClient()
     target = ManagedAgentTarget(
         mode="server",
@@ -3142,7 +3226,7 @@ def test_relaunch_managed_agent_requires_local_authority_for_passive_pair() -> N
     )
 
     with pytest.raises(click.ClickException, match="requires local manifest authority"):
-        relaunch_managed_agent(target)
+        restart_managed_agent(target)
 
 
 def test_local_tui_state_and_detail_payloads_use_saved_window_metadata(

@@ -25,7 +25,7 @@ Use `houmao-mgr agents self --help` for installed operations and `agents self ca
 
 1. **Answer explicit `help` first** from **Help** without probing targets or mutating gateway state.
 2. **Enforce the Actor Frame Gate**: require an explicit `--agent-id`/`--agent-name` target in `admin` posture; default to verified `agents self` in `agent` posture and require explicit coordinates/authority for peer gateways.
-3. **Route non-gateway tasks cleanly**: agent `launch`/`stop`/`relaunch`/`cleanup` -> `houmao-shared-routines->houmao-agent-instance` (`native-resources()` for native skill/MCP refresh), generic inspection/usage -> `houmao-shared-routines->houmao-agent-inspect`, ordinary `request`/`prompt`/`interrupt` -> `houmao-shared-routines->houmao-agent-messaging`, `/v1/email/*` -> `houmao-shared-routines->houmao-agent-email-comms`, access policy/keys -> `houmao-shared-routines->houmao-agent-access`, and versioned `skills`/`mcp` mounts -> `houmao-shared-routines->houmao-agent-files`.
+3. **Route non-gateway tasks cleanly**: agent `create`/`launch`/`rebuild`/`start`/`stop`/`restart`/`remove`/`cleanup` -> `houmao-shared-routines->houmao-agent-instance` (`native-resources()` for native skill/MCP refresh), generic inspection/usage -> `houmao-shared-routines->houmao-agent-inspect`, ordinary `request`/`prompt`/`interrupt` -> `houmao-shared-routines->houmao-agent-messaging`, `/v1/email/*` -> `houmao-shared-routines->houmao-agent-email-comms`, access policy/keys -> `houmao-shared-routines->houmao-agent-access`, and versioned `skills`/`mcp` mounts -> `houmao-shared-routines->houmao-agent-files`.
 4. **Resolve one `houmao-mgr` launcher** (`command -v houmao-mgr`, then `uv tool run --from houmao houmao-mgr`, or repo `pixi run houmao-mgr`, honoring an explicit user launcher), load the selected page in **Subcommands** (and [references/http-surface.md](references/http-surface.md) or [references/scope-and-routing.md](references/scope-and-routing.md) when direct `/v1/*` routes apply), and ask for any missing required input before execution.
 5. **Execute and report** without exposing private signer material, `--access-config` secrets, or single-use `web-entry` URLs in shared logs.
 
@@ -53,7 +53,7 @@ Explain gateway startup, discovery, instance selection, signed control, browser 
 
 ## Guardrails
 
-- If a managed gateway has died, inspect saved state and use managed relaunch. A bare agent needs a new managed launch for gateway services.
+- If a managed gateway has died, inspect saved state and recover with `agents single ... restart`. A bare agent needs a new managed `create` or `launch` (after removing or under a new identity) for gateway services.
 - DO NOT use retired `HOUMAO_GATEWAY_ATTACH_PATH` or `HOUMAO_GATEWAY_ROOT` env vars, guess `{gateway.base_url}`, or scrape env vars for mail when `agents self email resolve-live` applies.
 - DO NOT describe `/v1/reminders` as durable across gateway stop/restart, drop `mail-notifier` `appendix_text` unasked, or treat endpoint reachability (`GET /` or `/v1/endpoint`) as authorization for protected routes.
 - DO NOT leak single-use `web-entry` URLs, private keys, or `--access-config` / `--signer-binding` secrets into logs, mail, or shared summaries.

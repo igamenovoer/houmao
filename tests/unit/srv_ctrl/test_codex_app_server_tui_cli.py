@@ -52,7 +52,7 @@ from houmao.server.models import (
 )
 from houmao.srv_ctrl.commands.agents import core as agents_core
 from houmao.srv_ctrl.commands.agents.core import (
-    _emit_current_session_relaunch,
+    _emit_current_session_restart,
     build_local_launch_completion,
     launch_managed_agent_locally,
     render_local_launch_completion,
@@ -66,7 +66,8 @@ from houmao.srv_ctrl.commands.managed_agents import (
     managed_agent_detail_payload,
     managed_agent_state_payload,
     prompt_managed_agent,
-    relaunch_managed_agent,
+    restart_managed_agent,
+    start_managed_agent,
     stop_managed_agent,
 )
 from houmao.srv_ctrl.commands import project_easy as project_easy_module
@@ -742,12 +743,12 @@ def test_legacy_codex_stop_succeeds_without_env_and_surfaces_warning(
 
 
 @pytest.mark.parametrize("target_mode", ["local", "local_stopped", "local_degraded", "local_stale"])
-def test_legacy_codex_relaunch_rejects_without_env_before_mutation(
+def test_legacy_codex_start_and_restart_reject_without_env_before_mutation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     target_mode: Literal["local", "local_stopped", "local_degraded", "local_stale"],
 ) -> None:
-    """Relaunching a legacy Codex `local_interactive` agent fails before mutating state when env is unset."""
+    """Starting or restarting a legacy Codex `local_interactive` agent fails before mutating state when env is unset."""
 
     monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
     manifest_path = _write_codex_manifest(tmp_path=tmp_path, backend="local_interactive")
@@ -758,48 +759,51 @@ def test_legacy_codex_relaunch_rejects_without_env_before_mutation(
     monkeypatch.setattr(
         managed_agents_module,
         "_recover_broken_active_local_record",
-        lambda *_args, **_kwargs: pytest.fail("Legacy Codex relaunch must reject before recovery"),
+        lambda *_args, **_kwargs: pytest.fail("Legacy Codex restart must reject before recovery"),
     )
     monkeypatch.setattr(
         managed_agents_module,
         "_require_live_local_controller",
         lambda *_args, **_kwargs: pytest.fail(
-            "Legacy Codex relaunch must reject before opening runtime controller"
+            "Legacy Codex start/restart must reject before opening runtime controller"
         ),
     )
     monkeypatch.setattr(
         managed_agents_module,
         "_resume_stopped_controller_from_record",
         lambda *_args, **_kwargs: pytest.fail(
-            "Legacy Codex relaunch must reject before reviving stopped controller"
+            "Legacy Codex start/restart must reject before reviving stopped controller"
         ),
     )
 
     with pytest.raises(click.ClickException) as exc_info:
-        relaunch_managed_agent(target)
+        if target_mode == "local_stopped":
+            start_managed_agent(target)
+        else:
+            restart_managed_agent(target)
     message = str(exc_info.value)
     assert "codex_app_server_tui" in message
     assert CODEX_LEGACY_TUI_TRACKING_ENV_VAR in message
 
 
-def test_legacy_codex_relaunch_succeeds_with_env_and_surfaces_warning(
+def test_legacy_codex_restart_succeeds_with_env_and_surfaces_warning(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` permits legacy Codex relaunch with a warning."""
+    """Setting `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` permits legacy Codex restart with a warning."""
 
     monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     manifest_path = _write_codex_manifest(tmp_path=tmp_path, backend="local_interactive")
     base_target = _target_from_manifest(manifest_path)
-    relaunch_calls: list[str] = []
+    restart_calls: list[str] = []
     controller = SimpleNamespace(
         manifest_path=manifest_path,
         launch_plan=_sample_codex_launch_plan(tmp_path=tmp_path, backend="local_interactive"),
         consume_operation_warnings=lambda: (CODEX_LEGACY_TUI_TRACKING_WARNING,),
-        relaunch=lambda: (
-            relaunch_calls.append("relaunch")
-            or SessionControlResult(status="ok", action="relaunch", detail="Relaunched legacy.")
+        restart=lambda: (
+            restart_calls.append("restart")
+            or SessionControlResult(status="ok", action="relaunch", detail="Restarted legacy.")
         ),
     )
     target = ManagedAgentTarget(
@@ -810,30 +814,30 @@ def test_legacy_codex_relaunch_succeeds_with_env_and_surfaces_warning(
         record=base_target.record,
     )
 
-    response = relaunch_managed_agent(target)
+    response = restart_managed_agent(target)
     captured = capsys.readouterr()
     assert response.success is True
-    assert relaunch_calls == ["relaunch"]
+    assert restart_calls == ["restart"]
     assert captured.err.count(CODEX_LEGACY_TUI_TRACKING_WARNING) == 1
 
 
-def test_self_relaunch_gates_legacy_codex_and_surfaces_warning_when_forced(
+def test_self_restart_gates_legacy_codex_and_surfaces_warning_when_forced(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """`agents self relaunch` refuses legacy Codex unset and warns when env opt-in is enabled."""
+    """`agents self restart` refuses legacy Codex unset and warns when env opt-in is enabled."""
 
     manifest_path = _write_codex_manifest(tmp_path=tmp_path, backend="local_interactive")
     base_target = _target_from_manifest(manifest_path)
-    relaunch_calls: list[str] = []
+    restart_calls: list[str] = []
     controller = SimpleNamespace(
         agent_id="agent-codex-1",
         agent_identity="codex-worker",
         manifest_path=manifest_path,
         launch_plan=_sample_codex_launch_plan(tmp_path=tmp_path, backend="local_interactive"),
         consume_operation_warnings=lambda: (CODEX_LEGACY_TUI_TRACKING_WARNING,),
-        relaunch=lambda: (
-            relaunch_calls.append("relaunch")
+        restart=lambda: (
+            restart_calls.append("restart")
             or SessionControlResult(status="ok", action="relaunch", detail="Refreshed legacy.")
         ),
     )
@@ -846,9 +850,9 @@ def test_self_relaunch_gates_legacy_codex_and_surfaces_warning_when_forced(
 
     monkeypatch.delenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, raising=False)
     with pytest.raises(click.ClickException) as exc_info:
-        _emit_current_session_relaunch(None)
+        _emit_current_session_restart(None)
     assert "codex_app_server_tui" in str(exc_info.value)
-    assert relaunch_calls == []
+    assert restart_calls == []
 
     monkeypatch.setenv(CODEX_LEGACY_TUI_TRACKING_ENV_VAR, "1")
     emitted: list[Any] = []
@@ -856,13 +860,13 @@ def test_self_relaunch_gates_legacy_codex_and_surfaces_warning_when_forced(
 
     @click.command()
     def _cmd() -> None:
-        """Run current-session relaunch inside a Click invocation."""
+        """Run current-session restart inside a Click invocation."""
 
-        _emit_current_session_relaunch(None)
+        _emit_current_session_restart(None)
 
     cli_result = CliRunner().invoke(_cmd)
     assert cli_result.exit_code == 0
-    assert relaunch_calls == ["relaunch"]
+    assert restart_calls == ["restart"]
     assert cli_result.stderr.count(CODEX_LEGACY_TUI_TRACKING_WARNING) == 1
     assert len(emitted[0]["warnings"]) == 1
     assert CODEX_LEGACY_TUI_TRACKING_WARNING in emitted[0]["warnings"][0]

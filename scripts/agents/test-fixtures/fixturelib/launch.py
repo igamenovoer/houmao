@@ -866,7 +866,7 @@ def _prepare_manager_prompt(
     with command_environment(run_environment(run)):
         target, authority = _select_manager_fixture(run)
         if authority.record.lifecycle.state != "active":
-            raise FixtureError("Captured managed fixture is stopped; relaunch it before prompting")
+            raise FixtureError("Captured managed fixture is stopped; start it before prompting")
         try:
             _require_current_manager_fixture(authority)
         except (OSError, ValueError, SessionManifestError):

@@ -61,7 +61,7 @@ External records are different: they do not point to local runtime session roots
 
 Execution locators use strict `schema_version: 2` and `kind: executor_managed` with `agent_id`, `agent_name`, `tool`, `mode`, `backend`, `profile_name`, and `binding`. The packaged schema is `src/houmao/execution/schemas/executor_agent_locator.v2.schema.json`. The binding qualifies observed owner context, controller scope, and owner-side roots. Its paths and loopback addresses refer to the execution owner.
 
-Owner lifecycle records can carry top-level `execution_binding`; their manifests retain the same binding under `runtime.execution_binding`. Stopping clears live presence while preserving execution ownership. Relaunch preserves the binding and logical ID while replacing live generation and handles. An equivalent owner-local record and operator locator can coexist for a shared account/registry, but conflicting bindings for one ID are rejected in either publication order. See [agent execution contexts](../../run-phase/execution-contexts.md).
+Owner lifecycle records can carry top-level `execution_binding`; their manifests retain the same binding under `runtime.execution_binding`. Stopping clears live presence while preserving execution ownership. `rebuild`, `start`, and `restart` preserve the binding and logical ID while updating live generation and handles. An equivalent owner-local record and operator locator can coexist for a shared account/registry, but conflicting bindings for one ID are rejected in either publication order. See [agent execution contexts](../../run-phase/execution-contexts.md).
 
 ## Record Shape
 
@@ -147,13 +147,15 @@ The optional top-level `execution_binding` projects the runtime's observed execu
 
 ### Lifecycle
 
-`lifecycle` describes whether the record is actively routable, stopped but still relaunchable or cleanable, transiently relaunching, or retired after destructive cleanup.
+`lifecycle` describes whether the record is actively routable (`active`), idle and eligible for `project agents rebuild`, `agents single ... start`, or `agents single ... remove` (`stopped`), or retired after session removal (`retired`).
 
-- `state`: one of `active`, `stopped`, `relaunching`, or `retired`
-- `relaunchable`: whether the runtime can honestly relaunch the preserved session
+- `state`: one of `active`, `stopped`, or `retired`
+- `relaunchable`: whether the runtime can start the preserved session (`true` for created, stopped, and rebuilt sessions; `false` once retired)
 - `state_updated_at`: timestamp for the current lifecycle transition
 - `stopped_at`: required for `stopped` and `retired`
-- `stop_reason`: optional stop/retirement provenance for `stopped` and `retired`
+- `stop_reason`: optional stop/retirement provenance for `stopped` and `retired` (for example `"created"`, `"rebuilt"`, `"operator_stop"`, or `"removed"`)
+
+`project agents create` and `project agents rebuild` publish secret-free `stopped` records with `relaunchable = true`, `stop_reason = "created"` or `"rebuilt"`, `liveness = null`, `gateway = null`, `native_surface = null`, and planned `terminal` metadata (`current_session_name = null`).
 
 ### Runtime
 
@@ -170,7 +172,7 @@ The optional top-level `execution_binding` projects the runtime's observed execu
 Current implementation scope:
 
 - `kind` is `tmux`,
-- `terminal.current_session_name` is present only for active or relaunching records,
+- `terminal.current_session_name` is present only for `active` records (and `null` for `stopped` and `retired` records),
 - `terminal.last_session_name` is always preserved and remains the durable last-known tmux handle even after stop,
 - `terminal.socket_path` identifies the absolute owner-local tmux socket and remains available after stop,
 - the convenience view `terminal.session_name` resolves to `current_session_name` first and `last_session_name` second.
@@ -179,14 +181,14 @@ Passive discovery and stale-presence cleanup probe the socket recorded on each l
 
 ### Liveness
 
-`liveness` appears only for active or relaunching records.
+`liveness` appears only for `active` records.
 
 - `published_at` and `lease_expires_at` are active-only freshness metadata,
-- stopped and retired records clear `liveness` entirely.
+- `stopped` and `retired` records clear `liveness` entirely.
 
 ### Gateway
 
-`gateway` appears only when live gateway connect metadata exists on an active or relaunching record.
+`gateway` appears only when live gateway connect metadata exists on an `active` record.
 
 - `host`, `port`, `state_path`, and `protocol_version` describe the live binding in the owner context. `owner_connect_url` is the owner-local HTTP URL. `endpoint_descriptor.advertised_url` is the explicitly selected external URL.
 - `endpoint_descriptor` identifies the live presence and its target, current admin access, private proof requirement, and enabled public operations. The descriptor contains no key roster or credentials. Callers can refresh access requirements at `GET /v1/endpoint`.
@@ -241,7 +243,7 @@ Field semantics:
 - `pair_api_base_url`: normalized remote `houmao-passive-server` URL.
 - `remote_agent_ref`: id or name sent to the remote pair authority.
 - `gateway_expected`: whether register and verify require remote gateway status to be reachable.
-- `lifecycle_owner`: always `remote`; local commands must not stop, relaunch, or clean the remote lifecycle.
+- `lifecycle_owner`: always `remote`; local commands must not `start`, `stop`, `restart`, `remove`, or clean the remote lifecycle.
 - `cached_identity`: remote identity snapshot used for local listing without remote polling.
 
 Registration and verification contact the remote passive server, resolve `remote_agent_ref`, and refresh `cached_identity` plus `verified_at_utc`. Cleanup of stale local lifecycle records only scans `live_agents/`; valid external records are preserved until `houmao-mgr agents external remove` deletes the local import.
@@ -264,7 +266,7 @@ That boundary is the main reason the registry can stay small and safe to inspect
 
 ## Upgrade From RC2
 
-Stop existing agents with RC2 and relaunch them with the new version. Bounded scans for stopped sessions use the current manifest schema. Update stored profile defaults that still use `defaults.posture.headless` before launching.
+Stop existing agents with RC2 and start fresh agents with the new version. Bounded scans for stopped sessions use the current manifest schema. Update stored profile defaults that still use `defaults.posture.headless` before launching.
 
 ## Current Implementation Notes
 
@@ -272,8 +274,8 @@ Stop existing agents with RC2 and relaunch them with the new version. Bounded sc
 - `agent_name` must already be in canonical `HOUMAO-...` form inside the stored record.
 - `agent_id` must be a non-empty path-safe identifier and is the on-disk directory key.
 - `terminal.last_session_name` is always required for tmux-backed lifecycle records.
-- Active and relaunching records require `liveness` and `terminal.current_session_name`.
-- Stopped and retired records must clear `liveness`, `gateway`, and `terminal.current_session_name`.
+- `active` records require `liveness` and `terminal.current_session_name`.
+- `stopped` and `retired` records must clear `liveness`, `gateway`, and `terminal.current_session_name` (and `stopped` records before first start clear `native_surface`).
 - Runtime-managed publish and refresh flows validate serialized payloads against the packaged schema before atomically replacing `record.json`.
 - External publish and verify flows validate serialized payloads against `external_managed_agent_registry_record.v1.schema.json` before atomically replacing `record.json`.
 - Cross-field invariants such as canonical-name enforcement, lifecycle-state requirements, active lease ordering, and complete live gateway field grouping remain model-enforced rather than schema-only.

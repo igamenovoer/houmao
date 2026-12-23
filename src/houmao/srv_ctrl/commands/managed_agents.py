@@ -43,7 +43,7 @@ import uuid
 import click
 from pydantic import BaseModel, ValidationError
 
-from houmao.execution.context import validate_execution_owner
+from houmao.execution.context import execution_is_read_only, validate_execution_owner
 from houmao.execution.tmux import TmuxObservationError
 from houmao.execution.locators import (
     ExecutorAgentLocatorV1,
@@ -302,7 +302,7 @@ _SUPPORTED_LOCAL_TUI_PROCESSES: dict[str, tuple[str, ...]] = {
     "codex": ("codex",),
     "kimi": ("kimi-code", "kimi"),
 }
-ManagedAgentListState = Literal["active", "stopped", "relaunching", "retired", "all"]
+ManagedAgentListState = Literal["active", "stopped", "retired", "all"]
 _OWNER_LOCAL_TARGET_SCOPE: ContextVar[bool] = ContextVar("houmao_owner_local_target", default=False)
 _ExecutorModel = TypeVar("_ExecutorModel", bound=BaseModel)
 
@@ -680,7 +680,11 @@ def _require_live_local_controller(
         raise click.ClickException(
             f"Operation {operation!r} is unsupported through the finite execution transport; no local fallback was attempted."
         )
-    if target.controller is not None:
+    if target.controller is not None and not (
+        getattr(target.controller, "m_read_only", False)
+        and not execution_is_read_only()
+        and target.record is not None
+    ):
         return target.controller
     if target.self_manifest is not None:
         authority = target.self_manifest
@@ -917,8 +921,8 @@ def _format_local_authority_recovery_hint(
         )
     return (
         f"Next: run `houmao-mgr agents single {selector} stop` to recover or retire the "
-        f"broken active record, `houmao-mgr agents single {selector} relaunch` if the agent "
-        "is relaunchable, or `houmao-mgr admin cleanup registry --dry-run` to inspect stale "
+        f"broken active record, `houmao-mgr agents single {selector} restart` to recover the active agent, "
+        "or `houmao-mgr admin cleanup registry --dry-run` to inspect stale "
         "registry records."
     )
 
@@ -1433,25 +1437,25 @@ def resolve_managed_agent_target(
     )
 
 
-def resolve_relaunch_managed_agent_target(
+def resolve_start_managed_agent_target(
     *,
     agent_id: str | None,
     agent_name: str | None,
     port: int | None,
 ) -> ManagedAgentTarget:
-    """Resolve one managed-agent relaunch target, including stopped relaunchable records."""
+    """Resolve one stopped managed-agent target for `agents single ... start`."""
 
     scoped_target = _resolve_target_from_scope_context(
         agent_id=agent_id,
         agent_name=agent_name,
         port=port,
-        operation_family="agents single relaunch",
+        operation_family="agents single start",
     )
     if isinstance(scoped_target, ManagedAgentTarget):
         raise click.ClickException(
-            "`agents self relaunch` uses current-session manifest authority only. "
-            "Use `houmao-mgr agents self relaunch` for active current-session refresh or "
-            "`houmao-mgr agents single --agent-id <id> relaunch` for selected-agent recovery."
+            "`agents self` does not support `start`. Use "
+            "`houmao-mgr agents single --agent-id <id> start` to start a stopped agent, or "
+            "`houmao-mgr agents self restart` to refresh the active current session."
         )
     if scoped_target is not None:
         agent_id = scoped_target.agent_id
@@ -1479,23 +1483,110 @@ def resolve_relaunch_managed_agent_target(
     if executor_target is not None:
         return executor_target
 
-    record, miss_context = _resolve_local_relaunch_record_with_miss_context(
+    record, miss_context = _resolve_local_start_record_with_miss_context(
         agent_id=normalized_agent_id,
         agent_name=normalized_agent_name,
     )
     if record is not None:
         _require_supported_registry_origin(record)
-        if record.lifecycle.state == "stopped":
-            return ManagedAgentTarget(
-                mode="local",
-                agent_ref=normalized_ref,
-                identity=_identity_from_record(record),
-                record=record,
-            )
         if record.identity.backend == "houmao_server_rest":
             raise click.ClickException(
                 "This managed agent is registered with retired backend "
-                "`houmao_server_rest`. Relaunch it through a maintained local/headless workflow."
+                "`houmao_server_rest`. Create a fresh local/headless managed agent instead."
+            )
+        return ManagedAgentTarget(
+            mode="local",
+            agent_ref=normalized_ref,
+            identity=_identity_from_record(record),
+            record=record,
+        )
+
+    stopped_fallback_target = _resolve_stopped_relaunch_manifest_fallback_target(
+        agent_id=normalized_agent_id,
+        agent_name=normalized_agent_name,
+    )
+    if stopped_fallback_target is not None:
+        return stopped_fallback_target
+
+    external_record = _resolve_external_managed_agent_record_for_selector(
+        agent_id=normalized_agent_id,
+        agent_name=normalized_agent_name,
+    )
+    if external_record is not None:
+        return _external_target_from_record(external_record)
+
+    if miss_context is not None:
+        return _resolve_default_pair_target_with_local_miss(
+            agent_ref=normalized_ref,
+            miss_context=miss_context,
+        )
+
+    client = require_supported_houmao_pair(base_url=resolve_server_base_url())
+    identity = resolve_managed_agent_identity(client, agent_ref=normalized_ref)
+    return ManagedAgentTarget(
+        mode="server",
+        agent_ref=normalized_ref,
+        identity=identity,
+        client=client,
+    )
+
+
+def resolve_restart_managed_agent_target(
+    *,
+    agent_id: str | None,
+    agent_name: str | None,
+    port: int | None,
+) -> ManagedAgentTarget:
+    """Resolve one active (healthy, degraded, or stale) target for `agents single ... restart`."""
+
+    scoped_target = _resolve_target_from_scope_context(
+        agent_id=agent_id,
+        agent_name=agent_name,
+        port=port,
+        operation_family="agents single restart",
+    )
+    if isinstance(scoped_target, ManagedAgentTarget):
+        raise click.ClickException(
+            "`agents self restart` uses current-session manifest authority only. "
+            "Use `houmao-mgr agents self restart` for active current-session refresh or "
+            "`houmao-mgr agents single --agent-id <id> restart` for selected-agent recovery."
+        )
+    if scoped_target is not None:
+        agent_id = scoped_target.agent_id
+        agent_name = scoped_target.agent_name
+
+    normalized_agent_id, normalized_agent_name = resolve_managed_agent_selector(
+        agent_id=agent_id,
+        agent_name=agent_name,
+    )
+    normalized_ref = normalized_agent_id or normalized_agent_name
+    assert normalized_ref is not None
+    if port is not None:
+        client = require_supported_houmao_pair(base_url=resolve_server_base_url(port=port))
+        identity = resolve_managed_agent_identity(client, agent_ref=normalized_ref)
+        return ManagedAgentTarget(
+            mode="server",
+            agent_ref=normalized_ref,
+            identity=identity,
+            client=client,
+        )
+
+    executor_target = _resolve_executor_target_for_selector(
+        agent_id=normalized_agent_id, agent_name=normalized_agent_name
+    )
+    if executor_target is not None:
+        return executor_target
+
+    record, miss_context = _resolve_local_restart_record_with_miss_context(
+        agent_id=normalized_agent_id,
+        agent_name=normalized_agent_name,
+    )
+    if record is not None:
+        _require_supported_registry_origin(record)
+        if record.identity.backend == "houmao_server_rest":
+            raise click.ClickException(
+                "This managed agent is registered with retired backend "
+                "`houmao_server_rest`. Create a fresh local/headless managed agent instead."
             )
         native_tui = record.identity.backend in MANAGED_STRUCTURED_TUI_BACKENDS
         if not native_tui and _is_local_tmux_backed_active_record(record):
@@ -1523,16 +1614,9 @@ def resolve_relaunch_managed_agent_target(
             mode="local",
             agent_ref=normalized_ref,
             identity=identity,
-            controller=controller,
+            controller=None if execution_is_read_only() else controller,
             record=record,
         )
-
-    stopped_fallback_target = _resolve_stopped_relaunch_manifest_fallback_target(
-        agent_id=normalized_agent_id,
-        agent_name=normalized_agent_name,
-    )
-    if stopped_fallback_target is not None:
-        return stopped_fallback_target
 
     external_record = _resolve_external_managed_agent_record_for_selector(
         agent_id=normalized_agent_id,
@@ -1831,26 +1915,122 @@ def _resolve_local_managed_agent_alias_hint(
     return None
 
 
-def _resolve_local_relaunch_record_with_miss_context(
+def _resolve_local_start_record_with_miss_context(
     *,
     agent_id: str | None,
     agent_name: str | None,
 ) -> tuple[ManagedAgentRegistryRecordV3 | None, _LocalManagedAgentSelectorMiss | None]:
-    """Resolve one local registry record for relaunch, including stopped relaunchable state."""
+    """Resolve one stopped startable local registry record, rejecting active/retired targets."""
 
     if agent_id is not None:
         active_record = resolve_live_agent_record_by_agent_id(agent_id)
         if active_record is not None:
-            return active_record, None
-        relaunchable_record = resolve_relaunchable_managed_agent_record_by_agent_id(agent_id)
-        if relaunchable_record is not None:
-            return relaunchable_record, None
+            _require_supported_registry_origin(active_record)
+            raise click.ClickException(
+                _format_unavailable_local_start_record(
+                    selector_name="--agent-id",
+                    selector_value=agent_id,
+                    record=active_record,
+                )
+            )
+        startable_record = resolve_relaunchable_managed_agent_record_by_agent_id(agent_id)
+        if startable_record is not None:
+            return startable_record, None
         record = load_managed_agent_record_by_agent_id(agent_id)
         if record is None:
             return None, None
         _require_supported_registry_origin(record)
         raise click.ClickException(
-            _format_unavailable_local_relaunch_record(
+            _format_unavailable_local_start_record(
+                selector_name="--agent-id",
+                selector_value=agent_id,
+                record=record,
+            )
+        )
+
+    assert agent_name is not None
+    startable_matches = tuple(
+        record
+        for record in resolve_relaunchable_managed_agent_records_by_name(agent_name)
+        if _record_lifecycle_state(record) == "stopped"
+    )
+    active_matches = resolve_live_agent_records_by_name(agent_name)
+    if len(startable_matches) > 1 or (startable_matches and active_matches):
+        raise click.ClickException(
+            _format_ambiguous_local_registry_matches(
+                selector_name="--agent-name",
+                selector_value=agent_name,
+                resolution_kind="friendly name",
+                matches=[*active_matches, *startable_matches],
+            )
+        )
+    if len(startable_matches) == 1:
+        return startable_matches[0], None
+    if len(active_matches) > 1:
+        raise click.ClickException(
+            _format_ambiguous_local_registry_matches(
+                selector_name="--agent-name",
+                selector_value=agent_name,
+                resolution_kind="friendly name",
+                matches=active_matches,
+            )
+        )
+    if len(active_matches) == 1:
+        _require_supported_registry_origin(active_matches[0])
+        raise click.ClickException(
+            _format_unavailable_local_start_record(
+                selector_name="--agent-name",
+                selector_value=agent_name,
+                record=active_matches[0],
+            )
+        )
+
+    all_matches = resolve_managed_agent_records_by_name(agent_name)
+    if all_matches:
+        if len(all_matches) > 1:
+            raise click.ClickException(
+                _format_ambiguous_local_registry_matches(
+                    selector_name="--agent-name",
+                    selector_value=agent_name,
+                    resolution_kind="friendly name",
+                    matches=all_matches,
+                )
+            )
+        _require_supported_registry_origin(all_matches[0])
+        raise click.ClickException(
+            _format_unavailable_local_start_record(
+                selector_name="--agent-name",
+                selector_value=agent_name,
+                record=all_matches[0],
+            )
+        )
+
+    return (
+        None,
+        _LocalManagedAgentSelectorMiss(
+            agent_name=agent_name,
+            alias_match=_resolve_local_managed_agent_alias_hint(agent_name),
+        ),
+    )
+
+
+def _resolve_local_restart_record_with_miss_context(
+    *,
+    agent_id: str | None,
+    agent_name: str | None,
+) -> tuple[ManagedAgentRegistryRecordV3 | None, _LocalManagedAgentSelectorMiss | None]:
+    """Resolve one active local registry record for `restart`, rejecting stopped/retired targets."""
+
+    if agent_id is not None:
+        active_record = resolve_live_agent_record_by_agent_id(agent_id)
+        if active_record is not None:
+            return active_record, None
+        record = load_managed_agent_record_by_agent_id(agent_id)
+        if record is None:
+            return None, None
+        _require_supported_registry_origin(record)
+        raise click.ClickException(
+            _format_unavailable_local_restart_record(
                 selector_name="--agent-id",
                 selector_value=agent_id,
                 record=record,
@@ -1871,19 +2051,6 @@ def _resolve_local_relaunch_record_with_miss_context(
     if len(active_matches) == 1:
         return active_matches[0], None
 
-    relaunchable_matches = resolve_relaunchable_managed_agent_records_by_name(agent_name)
-    if len(relaunchable_matches) > 1:
-        raise click.ClickException(
-            _format_ambiguous_local_registry_matches(
-                selector_name="--agent-name",
-                selector_value=agent_name,
-                resolution_kind="friendly name",
-                matches=relaunchable_matches,
-            )
-        )
-    if len(relaunchable_matches) == 1:
-        return relaunchable_matches[0], None
-
     all_matches = resolve_managed_agent_records_by_name(agent_name)
     if all_matches:
         if len(all_matches) > 1:
@@ -1897,12 +2064,13 @@ def _resolve_local_relaunch_record_with_miss_context(
             )
         _require_supported_registry_origin(all_matches[0])
         raise click.ClickException(
-            _format_unavailable_local_relaunch_record(
+            _format_unavailable_local_restart_record(
                 selector_name="--agent-name",
                 selector_value=agent_name,
                 record=all_matches[0],
             )
         )
+
     return (
         None,
         _LocalManagedAgentSelectorMiss(
@@ -2128,31 +2296,70 @@ def _format_inactive_local_registry_match(
     lifecycle_state = _record_lifecycle_state(record)
     if lifecycle_state == "stopped":
         lines.append(
-            f"Use `houmao-mgr agents single --agent-id {record.agent_id} relaunch` to revive it or "
-            f"`houmao-mgr agents single --agent-id {record.agent_id} cleanup session` to remove its stopped artifacts."
+            f"Use `houmao-mgr agents single --agent-id {record.agent_id} start` to start it or "
+            f"`houmao-mgr agents single --agent-id {record.agent_id} remove` to remove its stopped artifacts."
         )
     elif lifecycle_state == "retired":
         lines.append(
             "The record is retired and no longer participates in live routing; inspect lifecycle-aware listings instead."
         )
-    elif lifecycle_state == "relaunching":
-        lines.append(
-            "The record is currently relaunching; retry after the relaunch transition completes."
-        )
     return "\n".join(lines)
 
 
-def _format_unavailable_local_relaunch_record(
+def _format_unavailable_local_start_record(
     *,
     selector_name: str,
     selector_value: str,
     record: ManagedAgentRegistryRecordV3,
 ) -> str:
-    """Format one explicit local-registry relaunch error."""
+    """Format one explicit local-registry error for `agents single ... start`."""
 
     lines = [
-        f"Managed-agent relaunch for {selector_name} `{selector_value}` matched a registry record "
-        "that cannot be relaunched.",
+        f"Managed-agent start for {selector_name} `{selector_value}` matched a registry record "
+        "that cannot be started.",
+        (
+            f"agent_id={record.agent_id} agent_name={record.agent_name} "
+            f"lifecycle_state={_record_lifecycle_state(record)} "
+            f"relaunchable={record.lifecycle.relaunchable} "
+            f"tmux_session_name={record.terminal.session_name} "
+            f"manifest_path={_record_manifest_path(record)} "
+            f"session_root={_record_session_root(record)}"
+        ),
+    ]
+    lifecycle_state = _record_lifecycle_state(record)
+    if lifecycle_state == "active":
+        lines.append(
+            f"The agent is already active. Use "
+            f"`houmao-mgr agents single --agent-id {record.agent_id} restart` to restart or recover it."
+        )
+    elif lifecycle_state == "stopped":
+        lines.append(
+            "The stopped record exists, but it does not retain supported local start "
+            "authority (`relaunchable=false`)."
+        )
+        lines.append(
+            f"Use `houmao-mgr agents single --agent-id {record.agent_id} remove --purge` to remove "
+            "the stopped runtime artifacts before launching a replacement."
+        )
+    elif lifecycle_state == "retired":
+        lines.append(
+            "The record is retired and cannot be started. Use "
+            "`houmao-mgr project agents launch ...` or `create ...` for a new agent."
+        )
+    return "\n".join(lines)
+
+
+def _format_unavailable_local_restart_record(
+    *,
+    selector_name: str,
+    selector_value: str,
+    record: ManagedAgentRegistryRecordV3,
+) -> str:
+    """Format one explicit local-registry error for `agents single ... restart`."""
+
+    lines = [
+        f"Managed-agent restart for {selector_name} `{selector_value}` matched a registry record "
+        "that cannot be restarted.",
         (
             f"agent_id={record.agent_id} agent_name={record.agent_name} "
             f"lifecycle_state={_record_lifecycle_state(record)} "
@@ -2165,23 +2372,11 @@ def _format_unavailable_local_relaunch_record(
     lifecycle_state = _record_lifecycle_state(record)
     if lifecycle_state == "stopped":
         lines.append(
-            "The stopped record exists, but it does not retain supported local relaunch "
-            "authority for stopped-session revival."
-        )
-        lines.append(
-            f"Use `houmao-mgr agents single --agent-id {record.agent_id} cleanup session` to remove "
-            "the stopped runtime artifacts, or relaunch from an explicit manifest/session-root "
-            "recovery path once the missing authority is repaired."
-        )
-    elif lifecycle_state == "active":
-        lines.append(
-            "The record still claims active lifecycle state, but no fresh live tmux authority "
-            "was available for active relaunch."
+            f"The agent is currently stopped. Use "
+            f"`houmao-mgr agents single --agent-id {record.agent_id} start` to start a stopped agent."
         )
     elif lifecycle_state == "retired":
-        lines.append("The record is retired and no longer participates in relaunch routing.")
-    elif lifecycle_state == "relaunching":
-        lines.append("The record is already in a relaunch transition; retry after it completes.")
+        lines.append("The record is retired and no longer participates in lifecycle routing.")
     return "\n".join(lines)
 
 
@@ -2194,8 +2389,6 @@ def _record_lifecycle_state(record: object) -> ManagedAgentLifecycleState | None
         return "active"
     if raw_value == "stopped":
         return "stopped"
-    if raw_value == "relaunching":
-        return "relaunching"
     if raw_value == "retired":
         return "retired"
     return None
@@ -2336,7 +2529,7 @@ def _stop_cleanup_followup_command(
     if selector is None:
         return None
     suffix = " --dry-run" if dry_run else ""
-    return f"houmao-mgr agents single {selector} cleanup session --purge-registry{suffix}"
+    return f"houmao-mgr agents single {selector} remove --force --purge{suffix}"
 
 
 def _stop_cleanup_selector(
@@ -3282,8 +3475,9 @@ def _recover_verified_broken_active_record(
             session_root=session_root,
             detail=(
                 "Retired broken active managed-agent registry record without preserved "
-                f"relaunch authority for `{current.agent_name or current.agent_id}`; "
-                "use `houmao-mgr project agents launch ...` for a project-backed fresh launch."
+                f"start authority for `{current.agent_name or current.agent_id}`; "
+                "use `houmao-mgr agents single --agent-id <id> remove --force --purge` "
+                "followed by `houmao-mgr project agents launch ...` for a project-backed fresh launch."
                 if retired
                 else (
                     "Broken active managed-agent registry record for "
@@ -3305,7 +3499,7 @@ def _recover_verified_broken_active_record(
         detail=(
             "Recovered stale or degraded active managed agent "
             f"`{published.agent_name or published.agent_id}` into stopped lifecycle "
-            "continuity; use `houmao-mgr agents single --agent-id <id> relaunch` to revive."
+            "continuity; use `houmao-mgr agents single --agent-id <id> start` to start it."
         ),
     )
 
@@ -3394,32 +3588,143 @@ def _stop_degraded_or_stale_local_managed_agent(
     )
 
 
-def relaunch_managed_agent(
+def start_managed_agent(
     target: ManagedAgentTarget,
     *,
-    relaunch_chat_session: RelaunchChatSessionSelection | None = None,
-    full: bool = False,
+    chat_session: RelaunchChatSessionSelection | None = None,
 ) -> HoumaoManagedAgentActionResponse:
-    """Relaunch one tmux-backed managed agent through the resolved runtime authority."""
+    """Start one stopped managed agent (`stopped -> active`) without rebuilding its home."""
 
-    _raise_external_unsupported(target, operation="agents single ... relaunch")
+    _raise_external_unsupported(target, operation="agents single ... start")
 
     if target.mode == "executor":
-        arguments: JsonObject = {"full": True} if full else {}
-        if relaunch_chat_session is not None:
+        arguments: JsonObject = {}
+        if chat_session is not None:
             arguments["chat_session"] = {
-                "mode": relaunch_chat_session.mode,
-                "session_id": relaunch_chat_session.session_id,
+                "mode": chat_session.mode,
+                "session_id": chat_session.session_id,
             }
-        response = _executor_model(target, "relaunch", HoumaoManagedAgentActionResponse, arguments)
+        response = _executor_model(target, "start", HoumaoManagedAgentActionResponse, arguments)
         assert target.executor_locator is not None
         return response.model_copy(update={"execution_context": target.executor_locator.binding})
 
+    if target.record is not None:
+        lifecycle_state = _record_lifecycle_state(target.record)
+        if lifecycle_state == "active":
+            raise click.ClickException(
+                f"Managed agent `{target.record.agent_name or target.record.agent_id}` is already "
+                "active. Use `houmao-mgr agents single --agent-id "
+                f"{target.record.agent_id} restart` to restart or recover it."
+            )
+        if lifecycle_state == "retired":
+            raise click.ClickException(
+                f"Managed agent `{target.record.agent_name or target.record.agent_id}` is retired "
+                "and cannot be started."
+            )
+
     target_tool, target_backend = _target_tool_and_backend(target)
-    legacy_relaunch_warning: str | None = None
+    legacy_warning: str | None = None
     if target_tool is not None and target_backend is not None:
         try:
-            legacy_relaunch_warning = ensure_legacy_codex_relaunch_allowed(
+            legacy_warning = ensure_legacy_codex_relaunch_allowed(
+                target_tool,
+                cast(BackendKind, target_backend),
+            )
+        except SessionManifestError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    if target.record is not None and target.record.identity.tool == "hermes":
+        try:
+            saved = load_registry_mode_authority(target.record)
+        except (OSError, SessionManifestError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if saved.launch_plan.hermes_profile is None:
+            return HoumaoManagedAgentActionResponse(
+                success=False,
+                tracked_agent_id=target.identity.tracked_agent_id,
+                detail=HERMES_STANDALONE_RELAUNCH_REFUSAL,
+            )
+
+    if target.mode == "server":
+        if target.record is None:
+            raise click.ClickException(
+                "Managed-agent start requires local manifest authority on the owning host. "
+                "This target is only resolvable through pair HTTP metadata."
+            )
+        controller = _resume_stopped_controller_from_record(target.record)
+        tracked_agent_id = target.identity.tracked_agent_id
+    elif target.mode == "local_stopped":
+        controller = _require_live_local_controller(
+            target,
+            operation="start managed agent",
+        )
+        tracked_agent_id = target.identity.tracked_agent_id
+    else:
+        if target.record is not None:
+            controller = _resume_stopped_controller_from_record(target.record)
+        else:
+            controller = _require_live_local_controller(
+                target,
+                operation="start managed agent",
+            )
+        tracked_agent_id = target.identity.tracked_agent_id
+
+    try:
+        result = controller.start_stopped_session(chat_session=chat_session)
+    except SessionManifestError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except OwnerAdmissionError as exc:
+        return HoumaoManagedAgentActionResponse(
+            success=False, tracked_agent_id=tracked_agent_id, detail=str(exc)
+        )
+    _surface_operator_warnings(_collect_controller_warnings(controller, extra=legacy_warning))
+    return HoumaoManagedAgentActionResponse(
+        success=result.status == "ok",
+        tracked_agent_id=tracked_agent_id,
+        detail=result.detail,
+    )
+
+
+def restart_managed_agent(
+    target: ManagedAgentTarget,
+    *,
+    chat_session: RelaunchChatSessionSelection | None = None,
+    full: bool = False,
+) -> HoumaoManagedAgentActionResponse:
+    """Restart or recover one active (healthy, degraded, or stale) managed agent in place."""
+
+    _raise_external_unsupported(target, operation="agents single ... restart")
+
+    if target.mode == "executor":
+        arguments: JsonObject = {"full": True} if full else {}
+        if chat_session is not None:
+            arguments["chat_session"] = {
+                "mode": chat_session.mode,
+                "session_id": chat_session.session_id,
+            }
+        response = _executor_model(target, "restart", HoumaoManagedAgentActionResponse, arguments)
+        assert target.executor_locator is not None
+        return response.model_copy(update={"execution_context": target.executor_locator.binding})
+
+    if target.record is not None:
+        lifecycle_state = _record_lifecycle_state(target.record)
+        if lifecycle_state == "stopped":
+            raise click.ClickException(
+                f"Managed agent `{target.record.agent_name or target.record.agent_id}` is currently "
+                "stopped. Use `houmao-mgr agents single --agent-id "
+                f"{target.record.agent_id} start` to start a stopped agent."
+            )
+        if lifecycle_state == "retired":
+            raise click.ClickException(
+                f"Managed agent `{target.record.agent_name or target.record.agent_id}` is retired "
+                "and cannot be restarted."
+            )
+
+    target_tool, target_backend = _target_tool_and_backend(target)
+    legacy_warning: str | None = None
+    if target_tool is not None and target_backend is not None:
+        try:
+            legacy_warning = ensure_legacy_codex_relaunch_allowed(
                 target_tool,
                 cast(BackendKind, target_backend),
             )
@@ -3440,54 +3745,32 @@ def relaunch_managed_agent(
 
     if target.mode in {"local_degraded", "local_stale"}:
         assert target.record is not None
-        return _relaunch_degraded_or_stale_local_managed_agent(
+        return _restart_degraded_or_stale_local_managed_agent(
             target,
-            relaunch_chat_session=relaunch_chat_session,
-            extra_warning=legacy_relaunch_warning,
+            chat_session=chat_session,
+            extra_warning=legacy_warning,
         )
 
     if target.mode == "server":
         if target.record is None:
             raise click.ClickException(
-                "Managed-agent relaunch requires local manifest authority on the owning host. "
+                "Managed-agent restart requires local manifest authority on the owning host. "
                 "This target is only resolvable through pair HTTP metadata."
             )
-        if _record_lifecycle_state(target.record) == "stopped":
-            controller = _resume_stopped_controller_from_record(target.record)
-        else:
-            controller = _resume_controller_from_record(target.record)
-        tracked_agent_id = target.identity.tracked_agent_id
-    elif target.mode == "local_stopped":
-        controller = _require_live_local_controller(
-            target,
-            operation="relaunch managed agent",
-        )
+        controller = _resume_controller_from_record(target.record)
         tracked_agent_id = target.identity.tracked_agent_id
     else:
-        if target.record is not None and _record_lifecycle_state(target.record) == "stopped":
-            controller = _resume_stopped_controller_from_record(target.record)
-        else:
-            controller = _require_live_local_controller(
-                target,
-                operation="relaunch managed agent",
-            )
+        controller = _require_live_local_controller(
+            target,
+            operation="restart managed agent",
+        )
         tracked_agent_id = target.identity.tracked_agent_id
 
     try:
         result = (
-            controller.revive_stopped_session(chat_session=relaunch_chat_session)
-            if (
-                target.mode == "local_stopped"
-                or (
-                    target.record is not None
-                    and _record_lifecycle_state(target.record) == "stopped"
-                )
-            )
-            else (
-                controller.relaunch(chat_session=relaunch_chat_session, full=full)
-                if relaunch_chat_session is not None or full
-                else controller.relaunch()
-            )
+            controller.restart(chat_session=chat_session, full=full)
+            if chat_session is not None or full
+            else controller.restart()
         )
     except SessionManifestError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -3495,9 +3778,7 @@ def relaunch_managed_agent(
         return HoumaoManagedAgentActionResponse(
             success=False, tracked_agent_id=tracked_agent_id, detail=str(exc)
         )
-    _surface_operator_warnings(
-        _collect_controller_warnings(controller, extra=legacy_relaunch_warning)
-    )
+    _surface_operator_warnings(_collect_controller_warnings(controller, extra=legacy_warning))
     return HoumaoManagedAgentActionResponse(
         success=result.status == "ok",
         tracked_agent_id=tracked_agent_id,
@@ -3505,13 +3786,13 @@ def relaunch_managed_agent(
     )
 
 
-def _relaunch_degraded_or_stale_local_managed_agent(
+def _restart_degraded_or_stale_local_managed_agent(
     target: ManagedAgentTarget,
     *,
-    relaunch_chat_session: RelaunchChatSessionSelection | None,
+    chat_session: RelaunchChatSessionSelection | None,
     extra_warning: str | None = None,
 ) -> HoumaoManagedAgentActionResponse:
-    """Relaunch a local tmux-backed managed agent whose tmux authority is degraded or stale."""
+    """Restart a local tmux-backed managed agent whose tmux authority is degraded or stale."""
 
     assert target.record is not None
     record = target.record
@@ -3521,28 +3802,29 @@ def _relaunch_degraded_or_stale_local_managed_agent(
         raise click.ClickException(str(exc)) from exc
     except (OSError, OwnerAdmissionError, SessionManifestError) as exc:
         raise click.ClickException(
-            f"Managed agent `{record.agent_name or record.agent_id}` cannot be relaunched: "
+            f"Managed agent `{record.agent_name or record.agent_id}` cannot be restarted: "
             f"failed to reconcile broken active local authority first ({exc}). "
-            "Run `houmao-mgr agents single --agent-id <id> stop` to recover or retire the active record before "
-            "retrying relaunch."
+            f"Run `houmao-mgr agents single --agent-id {record.agent_id} remove --force --purge` "
+            "and start a fresh `houmao-mgr project agents launch ...`, or run "
+            f"`houmao-mgr agents single --agent-id {record.agent_id} stop` first."
         ) from exc
     if recovery.record is None:
         raise click.ClickException(
-            f"Managed agent `{record.agent_name or record.agent_id}` cannot be relaunched: "
+            f"Managed agent `{record.agent_name or record.agent_id}` cannot be restarted: "
             f"{recovery.detail}"
         )
     try:
         controller = _resume_stopped_controller_from_record(recovery.record)
     except click.ClickException as exc:
         raise click.ClickException(
-            f"Managed agent `{record.agent_name or record.agent_id}` cannot be relaunched: "
-            f"preserved relaunch authority could not be reconstructed ({exc.message}). "
-            "Use `houmao-mgr agents single --agent-id <id> stop` to retire the registry record, then "
-            "`houmao-mgr project agents launch ...` for a project-backed fresh launch."
+            f"Managed agent `{record.agent_name or record.agent_id}` cannot be restarted: "
+            f"preserved start authority could not be reconstructed ({exc.message}). "
+            f"Use `houmao-mgr agents single --agent-id {record.agent_id} remove --force --purge`, "
+            "then `houmao-mgr project agents launch ...` for a project-backed fresh launch."
         ) from exc
 
     try:
-        result = controller.revive_stopped_session(chat_session=relaunch_chat_session)
+        result = controller.start_stopped_session(chat_session=chat_session)
     except SessionManifestError as exc:
         raise click.ClickException(str(exc)) from exc
     _surface_operator_warnings(_collect_controller_warnings(controller, extra=extra_warning))
@@ -6069,7 +6351,7 @@ def select_local_managed_agent_record(
         raise click.ClickException(
             "This managed agent is registered with retired backend "
             "`houmao_server_rest`. Use `houmao-passive-server` for maintained API-backed "
-            "management or relaunch the agent through a maintained local/headless workflow."
+            "management or create a fresh local/headless managed agent."
         )
     return ManagedAgentTarget(
         mode="local", agent_ref=agent_ref, identity=_identity_from_record(record), record=record
@@ -6195,19 +6477,19 @@ def _resume_stopped_controller_from_record(
     agent_def_dir_raw = record.runtime.agent_def_dir
     if agent_def_dir_raw is None:
         raise click.ClickException(
-            f"Managed agent `{record.agent_name}` cannot be relaunched because "
+            f"Managed agent `{record.agent_name}` cannot be started because "
             "`runtime.agent_def_dir` is missing from the stopped registry record."
         )
     manifest_path = Path(record.runtime.manifest_path).resolve()
     if not manifest_path.is_file():
         raise click.ClickException(
-            f"Managed agent `{record.agent_name}` cannot be relaunched because its manifest "
+            f"Managed agent `{record.agent_name}` cannot be started because its manifest "
             f"`{manifest_path}` is unavailable."
         )
     agent_def_dir = Path(agent_def_dir_raw).resolve()
     if not agent_def_dir.is_dir():
         raise click.ClickException(
-            f"Managed agent `{record.agent_name}` cannot be relaunched because its persisted "
+            f"Managed agent `{record.agent_name}` cannot be started because its persisted "
             f"agent-definition directory `{agent_def_dir}` is unavailable."
         )
     try:
@@ -6403,7 +6685,7 @@ def _live_gateway_client_for_controller(
         except GatewayHttpError:
             if require_available:
                 raise click.ClickException(
-                    "gateway_dead: Inspect saved artifacts or relaunch the agent."
+                    "gateway_dead: Inspect saved artifacts or restart the agent."
                 ) from None
             return None
     scope = get_managed_agent_scope_context()
@@ -6482,7 +6764,7 @@ def _gateway_inspection_unavailable(
 
     reason = str(cause) if isinstance(cause, SessionManifestError) else "Endpoint is unavailable."
     return click.ClickException(
-        f"gateway_dead: Inspect saved artifacts or relaunch. Gateway status unavailable for `{authority.agent_id}`. {reason}"
+        f"gateway_dead: Inspect saved artifacts or restart. Gateway status unavailable for `{authority.agent_id}`. {reason}"
     )
 
 
@@ -6501,7 +6783,7 @@ def _require_live_gateway_client_for_controller(
     client = _live_gateway_client_for_controller(authority, private=private, require_available=True)
     if client is None:
         raise click.ClickException(
-            "gateway_dead: Inspect saved state, usage, or turn logs, or relaunch the agent."
+            "gateway_dead: Inspect saved state, usage, or turn logs, or restart the agent."
         )
     return client
 

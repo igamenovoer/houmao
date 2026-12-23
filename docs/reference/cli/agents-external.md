@@ -2,7 +2,7 @@
 
 Local imports for remotely owned, communication-only managed agents.
 
-External records let one local `houmao-mgr` address an agent that is owned by another `houmao-passive-server`. The local registry stores only locator metadata and a cached identity snapshot; stop, relaunch, cleanup, and tmux/current-session workflows remain owned by the remote host.
+External records let one local `houmao-mgr` address an agent that is owned by another `houmao-passive-server`. The local registry stores only locator metadata and a cached identity snapshot; `start`, `stop`, `restart`, `remove`, `cleanup`, and tmux/current-session workflows remain owned by the remote host.
 
 ```
 houmao-mgr agents external [OPTIONS] COMMAND [ARGS]...
@@ -73,7 +73,7 @@ After registration, the same selector can be used with these communication-safe 
 | `agents single --agent-name <local-name> gateway status` | Calls the stored remote pair API. |
 | `agents single --agent-name <local-name> email ...` | Calls the stored remote pair API for supported mail operations. |
 
-Unsupported local-owner operations fail clearly and leave the external record untouched: `agents single --agent-name <local-name> stop`, `agents single --agent-name <local-name> relaunch`, `agents single --agent-name <local-name> cleanup ...`, `agents single --agent-name <local-name> gateway send-keys`, gateway TUI/reminder/mail-notifier mutation, and `agents self ...` flows based on the current local tmux session.
+Unsupported local-owner operations fail clearly and leave the external record untouched: `agents single --agent-name <local-name> start`, `agents single --agent-name <local-name> stop`, `agents single --agent-name <local-name> restart`, `agents single --agent-name <local-name> remove`, `agents single --agent-name <local-name> cleanup ...`, `agents single --agent-name <local-name> gateway send-keys`, gateway TUI/reminder/mail-notifier mutation, and `agents self ...` flows based on the current local tmux session.
 
 ## Secure Exposure
 

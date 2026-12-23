@@ -158,7 +158,8 @@ def _validate_gateway_backend_metadata_shape(
         | GatewayAttachBackendMetadataHoumaoServerV1
         | GatewayAttachBackendMetadataWebV1
         | GatewayAttachBackendMetadataServiceV1
-    ),
+        | None
+    ) = None,
     context: str,
 ) -> None:
     """Validate backend-specific gateway metadata against one backend kind."""
@@ -811,7 +812,8 @@ class GatewayAttachContractV1(_StrictGatewayModel):
         | GatewayAttachBackendMetadataHoumaoServerV1
         | GatewayAttachBackendMetadataWebV1
         | GatewayAttachBackendMetadataServiceV1
-    )
+        | None
+    ) = None
     manifest_path: str | None = None
     agent_def_dir: str | None = None
     runtime_session_id: str | None = None
@@ -877,7 +879,8 @@ class GatewayManifestV1(_StrictGatewayModel):
         | GatewayAttachBackendMetadataHoumaoServerV1
         | GatewayAttachBackendMetadataWebV1
         | GatewayAttachBackendMetadataServiceV1
-    )
+        | None
+    ) = None
     manifest_path: str | None = None
     agent_def_dir: str | None = None
     runtime_session_id: str | None = None
@@ -942,12 +945,22 @@ class GatewayManifestV1(_StrictGatewayModel):
 
         if self.schema_version != GATEWAY_MANIFEST_SCHEMA_VERSION:
             raise ValueError(f"schema_version must be {GATEWAY_MANIFEST_SCHEMA_VERSION}")
-        _validate_web_attach_surface(self.backend_metadata, self.native_surface)
-        _validate_gateway_backend_metadata_shape(
-            backend=self.backend,
-            backend_metadata=self.backend_metadata,
-            context="backend_metadata",
-        )
+        if self.backend_metadata is None:
+            if (
+                self.backend not in MANAGED_WEB_BACKENDS
+                or self.gateway_pid is not None
+                or self.native_surface is not None
+            ):
+                raise ValueError(
+                    "backend_metadata may only be omitted for non-live prepared Web manifests"
+                )
+        else:
+            _validate_web_attach_surface(self.backend_metadata, self.native_surface)
+            _validate_gateway_backend_metadata_shape(
+                backend=self.backend,
+                backend_metadata=self.backend_metadata,
+                context="backend_metadata",
+            )
 
         live_fields = (
             self.gateway_pid is not None,

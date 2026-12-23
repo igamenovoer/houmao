@@ -84,7 +84,7 @@ from houmao.shared_tui_tracking.models import (
 
 TerminalId = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{8}$")]
 ManagedAgentTransportKind = Literal["tui", "headless", "service", "web", "unknown"]
-ManagedAgentLifecycleState = Literal["active", "stopped", "relaunching", "retired"]
+ManagedAgentLifecycleState = Literal["active", "stopped", "retired"]
 ManagedAgentManagementKind = Literal[
     "local_lifecycle", "external_communication_only", "executor_managed"
 ]

@@ -1148,7 +1148,7 @@ class _RestBackedGatewayAdapter:
                     launch_plan.tool,
                     launch_plan.backend,
                 )
-            result = controller.relaunch()
+            result = controller.restart()
         except (GatewayError, LaunchPlanError, RuntimeError, SessionManifestError):
             return False
         return result.status == "ok"

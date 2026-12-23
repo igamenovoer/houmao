@@ -12,7 +12,7 @@ The selected registry has two authorities. Lifecycle records locate runtime-owne
 
 - Runtime-owned tmux-backed sessions publish one secret-free lifecycle record per authoritative `agent_id`, with canonical agent name kept as lookup metadata.
 - Remotely owned communication-only agents can be imported into a separate `external_agents/` collection with local locator metadata and cached remote identity.
-- Active records carry liveness metadata plus optional live gateway details; stopped and retired records preserve last-known tmux identity and runtime pointers for relaunch, cleanup, and diagnostics.
+- Active records carry liveness metadata plus optional live gateway details; `stopped` and `retired` records preserve last-known tmux identity and runtime pointers for `rebuild`, `start`, `remove`, and diagnostics.
 - Tmux-local discovery is still the first same-host lookup path when its pointers are present and valid.
 - The registry provides same-host lifecycle discovery when tmux-local discovery is missing or stale.
 - The selected offline store persists membership separately from lifecycle presence. A stopped body or expired lease does not release an address. Remote members use the narrow registry API without shared runtime paths.
@@ -29,7 +29,7 @@ For live gateway recovery, that means:
 ## Key Terms
 
 - `shared registry`: The per-user filesystem tree rooted at `<platformdirs user config>/registry` by default, or at `HOUMAO_GLOBAL_REGISTRY_DIR` when that override is set.
-- `managed-agent lifecycle record`: The strict `record.json` payload stored for one managed-agent identity, whether the lifecycle state is active, stopped, relaunching, or retired.
+- `managed-agent lifecycle record`: The strict `record.json` payload stored for one managed-agent identity, whether the lifecycle state is `active`, `stopped`, or `retired`.
 - `external communication-only record`: A strict `record.json` payload for a remotely owned agent imported through `houmao-mgr agents external`; lifecycle owner is always remote.
 - `canonical agent name`: The reserved-prefix form such as `HOUMAO-gpu`; registry-facing input also accepts unprefixed names such as `gpu`.
 - `agent_id`: The authoritative runtime-wide agent identifier used as the live-agent directory name.

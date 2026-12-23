@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -18,7 +19,11 @@ from houmao.agents.realm_controller.models import RelaunchChatSessionSelection
 from houmao.execution.models import ExecutionOperation, ExecutionRequestV1
 from houmao.execution.tmux_selection import TmuxServerSelector
 from houmao.gateway.deployment import validate_gateway_access_config_path
-from houmao.project.launch_request import ProjectLaunchRequest
+from houmao.project.launch_request import (
+    ProjectCreateRequest,
+    ProjectLaunchRequest,
+    ProjectRebuildRequest,
+)
 
 
 class OwnerAdmissionError(ValueError):
@@ -41,9 +46,27 @@ class OwnerAdmissionError(ValueError):
 
 
 class LaunchArguments(ProjectLaunchRequest):
-    """Launch options and a project directory interpreted by the owner."""
+    """Fresh launch options and a project directory interpreted by the owner."""
 
     project_dir: str | None = None
+
+
+class CreateArguments(ProjectCreateRequest):
+    """Non-starting create options and a project directory interpreted by the owner."""
+
+    project_dir: str | None = None
+
+
+class RebuildArguments(ProjectRebuildRequest):
+    """Stopped-home rebuild options and a project directory interpreted by the owner."""
+
+    project_dir: str | None = None
+
+
+ProjectBirthArguments = LaunchArguments | CreateArguments | RebuildArguments
+_ProjectBirthModel = TypeVar(
+    "_ProjectBirthModel", LaunchArguments, CreateArguments, RebuildArguments
+)
 
 
 class NoArguments(BaseModel):
@@ -85,11 +108,25 @@ class RefreshArguments(NoArguments):
     timeout_seconds: float = Field(gt=0, le=120)
 
 
-class RelaunchArguments(NoArguments):
-    """Choose a provider chat session for relaunch."""
+class StartArguments(NoArguments):
+    """Choose an optional provider chat session for `start`."""
+
+    chat_session: RelaunchChatSessionSelection | None = None
+
+
+class RestartArguments(NoArguments):
+    """Choose a provider chat session and optional full generation reset for `restart`."""
 
     chat_session: RelaunchChatSessionSelection | None = None
     full: bool = False
+
+
+class RemoveArguments(NoArguments):
+    """Control `remove` preview, active teardown, and registry purge."""
+
+    dry_run: bool = False
+    force: bool = False
+    purge: bool = False
 
 
 class GatewayAttachArguments(NoArguments):
@@ -108,11 +145,10 @@ class GatewayAttachArguments(NoArguments):
 
 
 class CleanupArguments(NoArguments):
-    """Select a cleanup operation and whether it may have effects."""
+    """Select a maintenance cleanup operation (`logs` or `mailbox`) and dry-run posture."""
 
-    kind: Literal["session", "logs", "mailbox"]
+    kind: Literal["logs", "mailbox"]
     dry_run: bool = False
-    purge_registry: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,7 +156,7 @@ class OwnerOperation:
     """A request whose finite arguments have been validated before owner setup."""
 
     request: ExecutionRequestV1
-    arguments: NoArguments | LaunchArguments
+    arguments: NoArguments | ProjectBirthArguments
     read_only: bool
 
 
@@ -144,21 +180,33 @@ _CONTROL_OPERATIONS: dict[ExecutionOperation, _ControlOperation] = {
     "refresh_check": _OBSERVE,
     "gateway_status": _OBSERVE,
     "interrupt": _ControlOperation(InterruptArguments),
+    "start": _ControlOperation(StartArguments),
     "stop": _ControlOperation(),
+    "restart": _ControlOperation(RestartArguments),
+    "remove": _ControlOperation(RemoveArguments),
     "gateway_detach": _ControlOperation(),
     "prompt": _ControlOperation(PromptArguments),
     "refresh": _ControlOperation(RefreshArguments),
-    "relaunch": _ControlOperation(RelaunchArguments),
     "gateway_attach": _ControlOperation(GatewayAttachArguments),
     "cleanup": _ControlOperation(CleanupArguments),
 }
 
 
 def validate_owner_operation(request: ExecutionRequestV1) -> OwnerOperation:
-    """Validate the unchanged v1 wire shape for a single owner operation."""
+    """Validate the v1 wire shape for a single owner operation."""
 
     if request.operation == "launch":
-        return OwnerOperation(request, _launch_arguments(request), read_only=False)
+        return OwnerOperation(
+            request, _project_birth_arguments(request, LaunchArguments), read_only=False
+        )
+    if request.operation == "create":
+        return OwnerOperation(
+            request, _project_birth_arguments(request, CreateArguments), read_only=False
+        )
+    if request.operation == "rebuild":
+        if request.agent_id is None:
+            raise OwnerAdmissionError("agent_required", "An exact managed-agent ID is required.")
+        return OwnerOperation(request, _rebuild_arguments(request), read_only=False)
     definition = _CONTROL_OPERATIONS[request.operation]
     values = dict(request.arguments)
     if set(values) - set(definition.arguments.model_fields):
@@ -168,23 +216,48 @@ def validate_owner_operation(request: ExecutionRequestV1) -> OwnerOperation:
     if request.operation == "refresh":
         values.setdefault("timeout_seconds", request.deadline_seconds)
     try:
-        # JSON mode accepts the nested relaunch selection in its wire form.
+        # JSON mode accepts nested chat-session selections in wire form.
         arguments = definition.arguments.model_validate_json(json.dumps(values))
     except ValidationError:
         raise OwnerAdmissionError(
             "invalid_arguments", "Invalid finite operation arguments."
         ) from None
     read_only = definition.read_only or (
-        isinstance(arguments, CleanupArguments) and arguments.dry_run
+        isinstance(arguments, (CleanupArguments, RemoveArguments)) and arguments.dry_run
     )
     return OwnerOperation(request, arguments, read_only)
 
 
-def _launch_arguments(request: ExecutionRequestV1) -> LaunchArguments:
-    """Validate launch options without consulting the CLI parser."""
+def _rebuild_arguments(request: ExecutionRequestV1) -> RebuildArguments:
+    """Validate rebuild options and require argument identity to match request.agent_id."""
 
-    values = request.arguments
-    if set(values) - set(LaunchArguments.model_fields):
+    assert request.agent_id is not None
+    values = dict(request.arguments)
+    provided_agent_id = values.get("agent_id")
+    if provided_agent_id is None:
+        values["agent_id"] = request.agent_id
+    elif provided_agent_id != request.agent_id:
+        raise OwnerAdmissionError(
+            "identity_mismatch",
+            "Rebuild argument agent_id differs from the requested agent identity.",
+        )
+    return _project_birth_arguments_from_values(values, RebuildArguments)
+
+
+def _project_birth_arguments(
+    request: ExecutionRequestV1, model_cls: type[_ProjectBirthModel]
+) -> _ProjectBirthModel:
+    """Validate create or launch options without consulting the CLI parser."""
+
+    return _project_birth_arguments_from_values(dict(request.arguments), model_cls)
+
+
+def _project_birth_arguments_from_values(
+    values: Mapping[str, object], model_cls: type[_ProjectBirthModel]
+) -> _ProjectBirthModel:
+    """Validate project create/launch/rebuild arguments against their typed Pydantic model."""
+
+    if set(values) - set(model_cls.model_fields):
         raise OwnerAdmissionError("invalid_arguments", "Unsupported project launch parameter.")
     sources = [
         value for field in ("profile", "specialist") if (value := values.get(field)) is not None
@@ -193,7 +266,11 @@ def _launch_arguments(request: ExecutionRequestV1) -> LaunchArguments:
         raise OwnerAdmissionError(
             "invalid_arguments", "Select exactly one nonempty project launch source."
         )
-    if "project_dir" in values and not isinstance(values["project_dir"], str):
+    if (
+        "project_dir" in values
+        and values["project_dir"] is not None
+        and not isinstance(values["project_dir"], str)
+    ):
         raise OwnerAdmissionError("invalid_arguments", "Invalid project launch path.")
     server, socket_path = values.get("tmux_server"), values.get("tmux_socket_path")
     if server is not None or socket_path is not None:
@@ -205,7 +282,7 @@ def _launch_arguments(request: ExecutionRequestV1) -> LaunchArguments:
                 "Invalid tmux selector. Use an absolute --tmux-socket-path with --tmux-server socket.",
             ) from None
     try:
-        arguments = LaunchArguments.model_validate(values)
+        arguments = model_cls.model_validate(values)
     except ValidationError:
         raise OwnerAdmissionError("invalid_arguments", "Invalid project launch value.") from None
     try:

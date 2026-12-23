@@ -127,7 +127,7 @@ Current warning-style cases include:
 - stopped-record publication after a successful `agents single ... stop` teardown,
 - pre-stop gateway shutdown when registry refresh fails during cleanup.
 
-Managed-agent stop responses carry `manifest_path` and `session_root` when those locators are known before teardown. Those fields remain the supported explicit bridge from live discovery to later stopped-session relaunch or cleanup, even though lifecycle-aware stop now preserves the same locators in the stopped registry record.
+Managed-agent stop responses carry `manifest_path` and `session_root` when those locators are known before teardown. Those fields remain the supported explicit bridge from live discovery to later `project agents rebuild`, `agents single ... start`, `agents single ... remove`, or `cleanup logs|mailbox`, even though lifecycle-aware stop now preserves the same locators in the `stopped` registry record.
 
 Representative flow:
 
@@ -154,12 +154,12 @@ On authoritative stop for a tmux-backed session:
 
 1. the runtime stops its owned gateway before stopping the body,
 2. it terminates the backend session,
-3. it persists the final manifest with the last-known tmux session name preserved for later relaunch,
+3. it persists the final manifest with the last-known tmux session name preserved for later `start`,
 4. it publishes a stopped lifecycle record that clears active liveness and gateway metadata while preserving runtime pointers, mailbox identity metadata, generation id, and last-known tmux authority.
 
 If stopped-record publication fails after the session was already stopped, the runtime keeps the successful stop result and falls back to clearing the record rather than turning the stop into a failure.
 
-`agents single ... cleanup session` is now the destructive lifecycle step for stopped local sessions: after successful session-root removal, cleanup retires the stopped record by default or deletes it entirely when `--purge-registry` is requested.
+`agents single ... remove` is the destructive lifecycle step for managed sessions: after successful session-root removal (stopping live or broken active sessions first when `--force` is passed), `remove` retires the record (`retired`, `relaunchable = false`) by default or deletes it entirely when `--purge` is requested while preserving managed memory.
 
 ## Current Implementation Notes
 

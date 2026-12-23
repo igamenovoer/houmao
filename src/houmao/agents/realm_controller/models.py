@@ -268,7 +268,9 @@ class SessionControlResult:
     """Outcome for runtime control operations."""
 
     status: Literal["ok", "error"]
-    action: Literal["interrupt", "terminate", "control_input", "relaunch", "open_browser"]
+    action: Literal[
+        "interrupt", "terminate", "control_input", "relaunch", "start", "restart", "open_browser"
+    ]
     detail: str
 
 

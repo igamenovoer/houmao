@@ -39,7 +39,7 @@ For verified self, use `agents self home`, `agents self refresh --check`, or `ag
 
 Report each resource as current, pending, or unknown according to the observed scope. Carry forward health and native settlement when reported. Automatic discovery may report a next-step, next-turn, or next-load boundary. A busy self refresh cannot finish inside the turn that requested it. Bare agents allow qualified local inspection. Managed live operations and mutating reloads require the running gateway.
 
-After an uncertain response, observe freshness and readiness again. If the runtime reports a restart requirement or the caller needs launch-derived inputs regenerated, explain the result and obtain a separate relaunch decision. Its conversation policy applies.
+After an uncertain response, observe freshness and readiness again. If the runtime reports a restart requirement, explain the result and obtain a separate `restart` decision (its conversation policy applies). If the caller needs launch-derived inputs regenerated, explain that the agent must be stopped, updated with `project agents rebuild`, and started again with `agents single ... start`.
 
 ## Guardrails
 

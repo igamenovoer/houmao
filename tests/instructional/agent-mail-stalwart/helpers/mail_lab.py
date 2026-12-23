@@ -1027,7 +1027,9 @@ def command_stop(args: argparse.Namespace) -> int:
             stopped[role] = {"agent_id": agent_id, "receipt": receipt}
         except LabError as exc:
             detail = str(exc)
-            already_stopped = "relaunch" in detail and "cleanup" in detail
+            already_stopped = "lifecycle_state=stopped" in detail or (
+                "start" in detail and "remove" in detail
+            )
             stopped[role] = {
                 "agent_id": agent_id,
                 "already_stopped": already_stopped,

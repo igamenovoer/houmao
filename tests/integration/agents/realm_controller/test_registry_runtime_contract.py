@@ -406,7 +406,7 @@ def test_rollback_excludes_in_place_relaunch_and_manifest_handoff(
     def try_handoff():
         controller = controllers[0]
         try:
-            controller.relaunch()
+            controller.restart()
         except OwnerAdmissionError as exc:
             errors.append(exc)
         payload = manifest.load_session_manifest(controller.manifest_path).payload

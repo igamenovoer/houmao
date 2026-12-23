@@ -39,6 +39,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "houmao.agents.realm_controller.launch_plan",
         "LaunchPlanRequest",
     ),
+    "PreparedRuntimeSession": (
+        "houmao.agents.realm_controller.runtime",
+        "PreparedRuntimeSession",
+    ),
     "RoleInjectionPlan": ("houmao.agents.realm_controller.models", "RoleInjectionPlan"),
     "RolePackage": ("houmao.agents.realm_controller.loaders", "RolePackage"),
     "RunMode": ("houmao.agents.realm_controller.run_modes", "RunMode"),
@@ -59,6 +63,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SessionResult": ("houmao.agents.realm_controller.models", "SessionResult"),
     "build_launch_plan": ("houmao.agents.realm_controller.launch_plan", "build_launch_plan"),
+    "build_prepared_backend_state": (
+        "houmao.agents.realm_controller.runtime",
+        "build_prepared_backend_state",
+    ),
     "load_blueprint": ("houmao.agents.realm_controller.loaders", "load_blueprint"),
     "load_brain_manifest": ("houmao.agents.realm_controller.loaders", "load_brain_manifest"),
     "load_brain_recipe_from_path": (
@@ -74,6 +82,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "plan_role_injection": (
         "houmao.agents.realm_controller.launch_plan",
         "plan_role_injection",
+    ),
+    "prepare_runtime_session": (
+        "houmao.agents.realm_controller.runtime",
+        "prepare_runtime_session",
+    ),
+    "rebuild_stopped_session": (
+        "houmao.agents.realm_controller.runtime",
+        "rebuild_stopped_session",
     ),
     "resume_runtime_session": (
         "houmao.agents.realm_controller.runtime",

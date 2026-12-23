@@ -1,4 +1,4 @@
-"""Typed inputs shared by project launch adapters."""
+"""Typed inputs shared by project home and launch adapters."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from houmao.agents.managed_launch_force import ManagedLaunchForceMode
 from houmao.agents.realm_controller.agent_identity import AgentIdMode
 from houmao.agents.realm_controller.backends.headless_output import (
     HeadlessDisplayDetail,
@@ -18,16 +17,14 @@ from houmao.agents.realm_controller.run_modes import RunMode
 from houmao.execution.tmux_selection import TmuxServerMode
 
 
-class ProjectLaunchRequest(BaseModel):
-    """One project launch with the defaults used by both entrypoints."""
+class _ProjectAgentRequestBase(BaseModel):
+    """Shared birth-time options across project `create`, `launch`, and `rebuild`."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     specialist: str | None = None
     profile: str | None = None
     name: str | None = None
-    agent_id: str | None = None
-    agent_id_mode: AgentIdMode | None = None
     auth: str | None = None
     model: str | None = None
     reasoning_level: int | None = Field(default=None, ge=0)
@@ -37,9 +34,7 @@ class ProjectLaunchRequest(BaseModel):
     mode: RunMode | None = None
     headless_display_style: HeadlessDisplayStyle | None = None
     headless_display_detail: HeadlessDisplayDetail | None = None
-    no_gateway: bool = False
     gateway_port: int | None = Field(default=None, ge=1, le=65535)
-    gateway_background: bool = False
     gateway_admin_seed_path: Path | None = None
     gateway_access_config: Path | None = None
     plugins_config: Path | None = None
@@ -58,8 +53,6 @@ class ProjectLaunchRequest(BaseModel):
     mail_account_dir: Path | None = None
     managed_header: bool | None = None
     managed_header_section: tuple[str, ...] = ()
-    reuse_home: bool = False
-    force_mode: ManagedLaunchForceMode | None = None
     tool_params: str | None = None
 
     @field_validator(
@@ -72,13 +65,6 @@ class ProjectLaunchRequest(BaseModel):
         if value is None:
             return ()
         return tuple(value) if isinstance(value, list) else value
-
-    @field_validator("no_gateway", "gateway_background", "reuse_home", mode="before")
-    @classmethod
-    def _optional_flag(cls, value: object) -> object:
-        """Keep the previous false posture for explicit null v1 flags."""
-
-        return False if value is None else value
 
     @field_validator(
         "workdir",
@@ -109,34 +95,35 @@ class ProjectLaunchRequest(BaseModel):
             ),
         )
 
-    def validate_combinations(self) -> None:
-        """Reject intrinsically conflicting launch options before project setup."""
+    def _validate_shared_combinations(
+        self,
+        *,
+        command_name: str,
+        no_gateway: bool,
+        gateway_background: bool,
+    ) -> None:
+        """Reject intrinsically conflicting options before project setup."""
 
         if self.specialist is not None and self.profile is not None:
             raise ValueError("`--specialist` and `--profile` cannot be combined.")
         if self.specialist is None and self.profile is None:
             raise ValueError("Provide exactly one of `--specialist` or `--profile`.")
-        if self.reuse_home and self.force_mode == "clean":
-            raise ValueError(
-                "`--reuse-home` is incompatible with `--force clean` because `clean` would destroy "
-                "the preserved home."
-            )
-        if self.no_gateway and self.gateway_port is not None:
+        if no_gateway and self.gateway_port is not None:
             raise ValueError("`--no-gateway` and `--gateway-port` cannot be combined.")
-        if self.no_gateway and self.gateway_background:
+        if no_gateway and gateway_background:
             raise ValueError("`--no-gateway` and `--gateway-background` cannot be combined.")
-        if self.no_gateway and (
+        if no_gateway and (
             self.plugins_config
             or self.plugin_config_overrides
             or self.gateway_access_config
             or self.gateway_admin_seed_path
         ):
             raise ValueError("--no-gateway conflicts with gateway access and plugin configuration.")
-        if self.no_gateway and self.gateway_tracking_overrides().has_values():
+        if no_gateway and self.gateway_tracking_overrides().has_values():
             raise ValueError("`--no-gateway` cannot be combined with gateway TUI timing overrides.")
         if self.mail_transport == "email":
             raise ValueError(
-                "Mailbox transport `email` is not implemented yet for `project agents launch`."
+                f"Mailbox transport `email` is not implemented yet for `{command_name}`."
             )
         if self.mail_transport is None and (
             self.mail_root is not None or self.mail_account_dir is not None
@@ -144,3 +131,70 @@ class ProjectLaunchRequest(BaseModel):
             raise ValueError(
                 "`--mail-root` and `--mail-account-dir` require `--mail-transport filesystem`."
             )
+
+
+class ProjectLaunchRequest(_ProjectAgentRequestBase):
+    """One fresh project agent launch (`create` followed by `start`)."""
+
+    agent_id: str | None = None
+    agent_id_mode: AgentIdMode | None = None
+    no_gateway: bool = False
+    gateway_background: bool = False
+
+    @field_validator("no_gateway", "gateway_background", mode="before")
+    @classmethod
+    def _optional_flag(cls, value: object) -> object:
+        """Keep the previous false posture for explicit null v1 flags."""
+
+        return False if value is None else value
+
+    def validate_combinations(self) -> None:
+        """Reject intrinsically conflicting fresh-launch options before project setup."""
+
+        self._validate_shared_combinations(
+            command_name="project agents launch",
+            no_gateway=self.no_gateway,
+            gateway_background=self.gateway_background,
+        )
+
+
+class ProjectCreateRequest(ProjectLaunchRequest):
+    """One non-starting project agent creation (`stopped`, `stop_reason='created'`)."""
+
+    def validate_combinations(self) -> None:
+        """Reject live-only and conflicting options before home materialization."""
+
+        if self.env_set:
+            raise ValueError(
+                "`--env-set` applies only to live launches (`project agents launch`) "
+                "and is not supported on `project agents create`."
+            )
+        self._validate_shared_combinations(
+            command_name="project agents create",
+            no_gateway=self.no_gateway,
+            gateway_background=self.gateway_background,
+        )
+
+
+class ProjectRebuildRequest(_ProjectAgentRequestBase):
+    """One in-place home rebuild for an existing `stopped` managed agent."""
+
+    agent_id: str
+    no_gateway: bool | None = None
+    gateway_background: bool | None = None
+
+    def validate_combinations(self) -> None:
+        """Reject live-only, missing-identity, and conflicting rebuild options."""
+
+        if not self.agent_id.strip():
+            raise ValueError("`--agent-id` must be a non-empty managed-agent ID.")
+        if self.env_set:
+            raise ValueError(
+                "`--env-set` applies only to live launches (`project agents launch`) "
+                "and is not supported on `project agents rebuild`."
+            )
+        self._validate_shared_combinations(
+            command_name="project agents rebuild",
+            no_gateway=bool(self.no_gateway),
+            gateway_background=bool(self.gateway_background),
+        )

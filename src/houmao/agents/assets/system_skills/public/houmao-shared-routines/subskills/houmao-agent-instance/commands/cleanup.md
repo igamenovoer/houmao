@@ -1,39 +1,51 @@
-# Clean Up Agent Instance Artifacts
+---
+metadata:
+  skill_invocation_notation: >
+    Top-level skill entrypoints use SKILL.md. Parent-scoped subskill entrypoints use
+    SKILL-MAIN.md and are loaded explicitly through their parent; nested SKILL.md is
+    accepted only as legacy input when SKILL-MAIN.md is absent.
+    Skill and subskill entrypoints use bare object paths: `X` invokes skill X and
+    `X->Y->Z` invokes subskill Z. Subcommands use parenthesized components:
+    `X->cmd()` invokes a direct subcommand, `X->Y->cmd()` invokes a subcommand of
+    subskill Y, and `X->parent()->child()` invokes child subcommand child exposed
+    by parent subcommand parent. Intermediate subcommands act as object generators.
+    Forms such as `X()` and `X->Y()` are invalid for skill or subskill entrypoints.
+---
 
-Use this action only when the user wants to clean stopped-session managed-agent artifacts after stop.
+# Clean Up Agent Instance Maintenance Artifacts
+
+Use this action only when the user wants to clean session-local `logs` or `mailbox` maintenance artifacts for one managed session. For deleting a session envelope or retiring/purging a registry record, route to `houmao-shared-routines->houmao-agent-instance->remove()`.
 
 ## Workflow
 
 1. Use the `houmao-mgr` launcher already chosen by the top-level skill.
-2. Determine which cleanup kind the user wants:
-   - `session` for one stopped managed-session envelope
-   - `logs` for session-local log artifacts
-3. Recover one supported cleanup selector from the current prompt first and recent chat context second when it was stated explicitly:
+2. Determine which maintenance cleanup kind the user wants:
+   - `logs` for session-local runtime log artifacts
+   - `mailbox` for session-local mailbox secret material
+3. Recover one supported selector from the current prompt first and recent chat context second when it was stated explicitly:
    - Prefer `--manifest-path` or `--session-root` from recent stop output when present.
-   - Use `--agent-id` or `--agent-name` when no durable path locator is available but the target identity was stated explicitly. These selectors prefer cleanup-capable lifecycle registry records, including stopped records preserved by `agents single ... stop`, and fall back to bounded runtime-root fallback scanning only when no matching lifecycle record exists.
-4. If the cleanup kind or selector is still missing, ask the user in Markdown before proceeding. Prefer a compact table that shows the cleanup kind choices and the selectors still needed.
+   - Use `--agent-id` or `--agent-name` when no durable path locator is available but the target identity was stated explicitly.
+4. If the cleanup kind or selector is still missing, ask the user in Markdown before proceeding. Prefer a compact table that shows the cleanup kind choices (`logs` vs `mailbox`) and the selectors still needed.
 5. Include `--dry-run` only when the user explicitly asks to preview cleanup.
-6. Build the direct `agents single ... cleanup session` or `agents single ... cleanup logs` command.
-7. Run the direct command. Session cleanup removes the stopped session envelope, retires the stopped lifecycle record by default, and does not remove the managed-agent memory root. Add `--purge-registry` only when the user explicitly wants to delete the lifecycle record entirely.
-8. Report the resulting `planned_actions`, `applied_actions`, `blocked_actions`, and `preserved_actions`.
+6. Run `agents single ... cleanup logs` or `agents single ... cleanup mailbox`.
+7. Report the resulting `planned_actions`, `applied_actions`, `blocked_actions`, and `preserved_actions`.
 
 If the request does not map cleanly to this workflow, use the native planning tool to build a step-by-step plan from the owning skill, this procedure, its constraints, available references, and the user request, then execute the plan.
 
 ## Command Shape
 
-Run one of the direct cleanup commands:
+Run one of the direct maintenance cleanup commands:
 
 ```bash
-<chosen houmao-mgr launcher> agents single --agent-id <agent-id> cleanup session [--manifest-path <path> | --session-root <path>] [--dry-run]
-<chosen houmao-mgr launcher> agents single --agent-name <agent-name> cleanup logs [--manifest-path <path> | --session-root <path>] [--dry-run]
+<chosen houmao-mgr launcher> agents single --agent-id <agent-id> cleanup logs [--manifest-path <path> | --session-root <path>] [--dry-run]
+<chosen houmao-mgr launcher> agents single --agent-name <agent-name> cleanup mailbox [--manifest-path <path> | --session-root <path>] [--dry-run]
 ```
 
 ## Guardrails
 
-- DO NOT route cleanup work to an `agents self cleanup` path; destructive cleanup belongs under `agents single ... cleanup`.
+- DO NOT call retired `agents single ... cleanup session` or `--purge-registry`; use `houmao-shared-routines->houmao-agent-instance->remove()` (`agents single ... remove [--dry-run] [--force] [--purge]`) for session deletion and registry retirement or purge.
+- DO NOT route cleanup work to `agents self`; destructive cleanup belongs under `agents single ... cleanup`.
 - DO NOT route instance cleanup to `admin cleanup runtime ...`; that broader maintenance surface is out of scope.
 - DO NOT guess the cleanup kind or cleanup selector.
-- DO NOT widen a vague cleanup request into session or logs cleanup without user confirmation.
-- DO NOT assume cleanup is safe for a live session; this skill is for stopped-session cleanup only.
-- DO NOT add `--purge-registry` unless the user explicitly asks to delete the lifecycle record.
-- DO NOT create or search stopped-session tombstones, stopped-agent indexes, or unsupported registry state.
+- DO NOT widen a vague cleanup request into `logs` or `mailbox` cleanup without user confirmation.
+- DO NOT assume cleanup is safe for a live session; stop the session or confirm non-live state first.

@@ -28,7 +28,7 @@ Use this reference to keep ownership explicit between `houmao-project-mgr`, neig
 - **`houmao-shared-routines->houmao-agent-definition`** (canonical replacement for obsolete `houmao-specialist-mgr`): `roles`, `recipes`, `launch-dossiers`, `specialists`, `profiles`, `recipe-profiles`, `definition-authoring`, `definition-deployment`, `definition-batch`, `create-agent-fast-forward`, `launch-agent` (`project agents launch`), and `stop-agent`.
 - **`houmao-shared-routines->houmao-credential-mgr`**: `project [--project-dir <dir>] credentials <tool> {list|get|add|set|login|rename|remove}` and `internals native-agent credentials <tool> ... --native-agent-root <path>` (`claude`, `codex`, `dsh`, `kimi`; `login` for `claude|codex`). Profile `--auth` overrides stay in `houmao-agent-definition`.
 - **`houmao-shared-routines->houmao-mailbox-mgr`**: `mailbox ...`, `project mailbox ...`, and `agents single|self ... mailbox {offline|online} ...`.
-- **`houmao-shared-routines->houmao-agent-instance`**: general live-agent lifecycle (`relaunch`, `cleanup`, `agents external`, `admin executors`, `native-resources`, `runtime-variables`, `mindsets`, `private-workspace`).
+- **`houmao-shared-routines->houmao-agent-instance`**: general managed-agent home and process lifecycle (`create`, `launch`, `rebuild`, `start`, `stop`, `restart`, `remove`, `cleanup`, `agents external`, `admin executors`, `native-resources`, `runtime-variables`, `mindsets`, `private-workspace`).
 - **Direct operator CLIs**: `houmao-mgr manual` for packaged operating manuals and `houmao-mgr system-skills {list|install|status|doctor|upgrade|uninstall}` for static `admin`/`agent` system-skill packs.
 
 Never route to obsolete `houmao-manage-*` or standalone `houmao-specialist-mgr` identifiers.

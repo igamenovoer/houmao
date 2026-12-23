@@ -11,10 +11,6 @@ from typing import Any, Literal, ParamSpec, Sequence, TypeVar, cast
 
 import click
 
-from houmao.agents.managed_launch_force import (
-    MANAGED_LAUNCH_FORCE_MODE_KEEP_STALE,
-    MANAGED_LAUNCH_FORCE_MODE_VALUES,
-)
 from houmao.agents.realm_controller.agent_identity import normalize_user_managed_agent_name
 from houmao.agents.realm_controller.errors import (
     GATEWAY_AVAILABILITY_GUIDANCE,
@@ -290,24 +286,6 @@ def overwrite_confirm_option(function: _FC) -> _FC:
         "--yes",
         is_flag=True,
         help="Confirm destructive overwrite non-interactively when required.",
-    )(function)
-
-
-def managed_launch_force_option(function: _FC) -> _FC:
-    """Attach the shared managed-launch force takeover option."""
-
-    return click.option(
-        "--force",
-        "force_mode",
-        cls=OptionalValueOption,
-        optional_flag_value=MANAGED_LAUNCH_FORCE_MODE_KEEP_STALE,
-        default=None,
-        type=click.Choice(MANAGED_LAUNCH_FORCE_MODE_VALUES),
-        metavar="[keep-stale|clean]",
-        help=(
-            "Replace an existing fresh live owner of the resolved managed identity for "
-            "this launch. Bare `--force` defaults to `keep-stale`."
-        ),
     )(function)
 
 

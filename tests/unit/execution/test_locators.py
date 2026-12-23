@@ -44,7 +44,7 @@ def locator(
         controller=ControllerScopeV1(
             controller_id="operator",
             authority="sudo_policy",
-            operations=("state", "stop", "relaunch"),
+            operations=("state", "start", "stop", "restart", "remove"),
         ),
         route_fingerprint="f" * 64,
         tmux_socket="/foreign/tmux.sock",

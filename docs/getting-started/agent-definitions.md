@@ -330,10 +330,10 @@ The compatibility `.houmao/agents/` tree can still be inspected directly, but pr
 - `internals native-agent recipes ...` is the canonical low-level authoring path for named recipes; `project agents presets ...` remains the compatibility alias for the same resources.
 - `internals native-agent launch-dossiers ...` is the low-level authoring path for reusable recipe-backed birth-time launch profiles.
 - for maintained easy launch paths, `project specialist create ...` persists unattended launch posture by default; pass `--no-unattended` to persist `launch.prompt_mode: as_is` instead.
-- persistent non-credential launch env belongs to specialist config via repeatable `project specialist create --env-set NAME=value`, which projects into `launch.env_records` and survives relaunch.
+- persistent non-credential launch env belongs to specialist config via repeatable `project specialist create --env-set NAME=value`, which projects into `launch.env_records` and survives `start` and `restart`.
 - specialist-owned managed system-skill policy belongs to the recipe launch payload via repeatable `project specialist create|set --system-skill-pack admin|agent`, which projects into `launch.system_skills`.
-- `project agents launch|stop ...` is the higher-level runtime lifecycle path when you want to materialize or stop managed-agent instances from those compiled specialists.
-- one-off runtime env belongs to `project agents launch --env-set NAME=value|NAME`; it applies to the current live session only and is dropped by relaunch.
+- `project agents create|launch|rebuild|stop ...` is the higher-level runtime lifecycle path when you want to materialize, launch, rebuild, or stop managed-agent instances from those compiled specialists.
+- one-off runtime env belongs to `project agents launch --env-set NAME=value|NAME`; it applies to the current live generation only, is rejected on `create` and `rebuild`, and is dropped by `start` and `restart`.
 - `project agents ...` is the low-level maintenance surface when you want to inspect or mutate the compatibility projection directly.
 
 ## Test-Agent Credentials

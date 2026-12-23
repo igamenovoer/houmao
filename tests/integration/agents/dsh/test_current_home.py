@@ -199,7 +199,7 @@ def test_service_refresh_requires_native_relaunch_for_skills_and_mcp(
         managed("gateway", "detach")
         managed("stop")
         managed(
-            "relaunch",
+            "start",
             "--chat-session-mode",
             "exact",
             "--chat-session-id",

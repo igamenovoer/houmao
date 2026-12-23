@@ -265,10 +265,11 @@ def test_selected_cleanup_refuses_retired_adoption_before_any_effect(
         "session_root": manifest.parent,
     }
     with pytest.raises(RetiredJoinedSessionError, match="owning Houmao release"):
-        runtime_cleanup.cleanup_managed_session(
+        runtime_cleanup.remove_managed_agent_session(
             **{name: value if name == selector else None for name, value in values.items()},
             dry_run=dry_run,
-            purge_registry=True,
+            force=True,
+            purge=True,
         )
     assert manifest.read_bytes() == saved
 
@@ -550,17 +551,23 @@ def test_admin_cleanup_registry_plain_output_lists_action_lines(
     assert "{...}" not in result.output
 
 
-def test_agents_cleanup_help_mentions_session_logs_and_mailbox() -> None:
+def test_agents_cleanup_help_retires_session_and_keeps_logs_and_mailbox() -> None:
     result = CliRunner().invoke(
         cli,
         ["agents", "single", "--agent-id", "agent-joined", "cleanup", "--help"],
     )
 
     assert result.exit_code == 0
-    assert "session" in result.output
+    assert "\n  session" not in result.output
     assert "logs" in result.output
     assert "mailbox" in result.output
-    assert "local managed-session cleanup" in result.output.lower()
+
+    retired = CliRunner().invoke(
+        cli,
+        ["agents", "single", "--agent-id", "agent-joined", "cleanup", "session"],
+    )
+    assert retired.exit_code != 0
+    assert "remove" in retired.output
 
 
 def test_top_level_mailbox_help_mentions_cleanup_command() -> None:
@@ -750,7 +757,7 @@ def test_managed_session_cleanup_recovers_stopped_session_by_agent_id(
         runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
@@ -785,7 +792,7 @@ def test_managed_session_cleanup_recovers_stopped_session_by_agent_name(
         runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name="joined-agent",
         manifest_path=None,
@@ -818,7 +825,7 @@ def test_managed_session_cleanup_unlinks_session_root_symlink_without_touching_t
         runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=None,
@@ -967,7 +974,7 @@ def test_managed_session_cleanup_dry_run_supports_explicit_manifest_path_without
     tmp_path: Path,
 ) -> None:
     manifest_path = _write_runtime_manifest(tmp_path)
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=manifest_path,
@@ -989,7 +996,7 @@ def test_managed_session_cleanup_preserves_agent_memory_dir(
     page_path = memory_root / "pages" / "notes.md"
     page_path.write_text("durable\n", encoding="utf-8")
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=manifest_path,
@@ -1019,7 +1026,7 @@ def test_managed_session_cleanup_missing_manifest_removes_session_root_and_ignor
     job_dir = (tmp_path / ".houmao" / "jobs" / "session-1").resolve()
     manifest_path.unlink()
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=None,
@@ -1040,7 +1047,7 @@ def test_managed_session_cleanup_malformed_manifest_removes_session_root_and_ign
     session_root = manifest_path.parent.resolve()
     manifest_path.write_text("{not-json\n", encoding="utf-8")
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=None,
@@ -1063,7 +1070,7 @@ def test_managed_session_cleanup_blocks_live_session_removal(
         lambda *, session_name, allow_missing_server: session_name == "join-sess",
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=manifest_path,
@@ -1106,7 +1113,7 @@ def test_managed_session_cleanup_retires_stopped_registry_record_by_default(
         lambda updated_record, **kwargs: captured.setdefault("record", updated_record),
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
@@ -1156,13 +1163,13 @@ def test_managed_session_cleanup_purges_registry_record_when_requested(
         ),
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
         session_root=None,
         dry_run=False,
-        purge_registry=True,
+        purge=True,
     )
 
     assert not session_root.exists()
@@ -1210,7 +1217,7 @@ def test_managed_session_cleanup_dry_run_reports_registry_lifecycle_action(
         ),
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
@@ -1254,7 +1261,7 @@ def test_managed_session_cleanup_blocks_active_registry_record_even_without_live
         lambda updated_record: (_ for _ in ()).throw(AssertionError("unexpected retire")),
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
@@ -1276,7 +1283,7 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
     dry_run: bool,
     generation_changes: bool,
 ) -> None:
-    """Explicit purge requires verified absence and an unchanged owner generation."""
+    """Explicit force purge requires verified absence and an unchanged owner generation."""
 
     from houmao.agents.realm_controller.backends.tmux_runtime import (
         TmuxBackedAuthorityHealth,
@@ -1328,13 +1335,14 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
         )[1],
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
         session_root=None,
         dry_run=dry_run,
-        purge_registry=True,
+        force=True,
+        purge=True,
     )
 
     assert cleanup_calls == []
@@ -1366,7 +1374,7 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
     kill_succeeds: bool,
     owned: bool,
 ) -> None:
-    """Purge a surviving degraded session only after checked teardown succeeds."""
+    """Force purge a surviving degraded session only after checked teardown succeeds."""
 
     from houmao.agents.realm_controller.backends.tmux_runtime import (
         TmuxBackedAuthorityHealth,
@@ -1433,19 +1441,21 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         lambda agent_id, *, generation_id=None: purged.append(agent_id) or True,
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
         session_root=None,
         dry_run=dry_run,
-        purge_registry=True,
+        force=True,
+        purge=True,
     )
 
     if dry_run:
         assert manifest_path.exists()
         assert cleanup_calls == [] and purged == []
         assert {action["artifact_kind"] for action in payload["planned_actions"]} == {
+            "managed_agent_process",
             "session_root",
             "managed_agent_registry_record",
         }
@@ -1463,7 +1473,11 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         assert not session_root.exists()
         assert purged == [record.agent_id]
         applied_kinds = {action["artifact_kind"] for action in payload["applied_actions"]}
-        assert applied_kinds == {"session_root", "managed_agent_registry_record"}
+        assert applied_kinds == {
+            "managed_agent_process",
+            "session_root",
+            "managed_agent_registry_record",
+        }
     else:
         assert session_root.exists()
         assert purged == []
@@ -1514,13 +1528,14 @@ def test_managed_session_cleanup_preserves_artifacts_when_owner_probe_fails(
     monkeypatch.setattr(runtime_cleanup, "publish_managed_agent_record", _unexpected_mutation)
 
     with tmux_server_scope(Path(owner_socket).with_name("enclosing.sock")):
-        payload = runtime_cleanup.cleanup_managed_session(
+        payload = runtime_cleanup.remove_managed_agent_session(
             agent_id=record.agent_id,
             agent_name=None,
             manifest_path=None,
             session_root=None,
             dry_run=False,
-            purge_registry=True,
+            force=True,
+            purge=True,
         )
 
     assert manifest_path.is_file()
@@ -1535,11 +1550,11 @@ def test_managed_session_cleanup_preserves_artifacts_when_owner_probe_fails(
     assert "could not be verified" in payload["blocked_actions"][0]["reason"]
 
 
-def test_managed_session_cleanup_without_purge_still_blocks_broken_active(
+def test_managed_session_cleanup_without_force_blocks_broken_active_even_with_purge(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Without --purge-registry, broken active records still block cleanup."""
+    """Without `--force`, active records (even with `--purge`) block removal."""
 
     manifest_path = _write_runtime_manifest(tmp_path)
     session_root = manifest_path.parent.resolve()
@@ -1566,13 +1581,14 @@ def test_managed_session_cleanup_without_purge_still_blocks_broken_active(
         lambda *, session_name: probe_calls.append(session_name),
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id="agent-joined",
         agent_name=None,
         manifest_path=None,
         session_root=None,
         dry_run=False,
-        purge_registry=False,
+        force=False,
+        purge=True,
     )
 
     assert probe_calls == []
@@ -1603,7 +1619,7 @@ def test_managed_session_cleanup_explicit_session_root_blocks_live_removal_via_r
         lambda *, session_name, allow_missing_server: session_name == "join-sess",
     )
 
-    payload = runtime_cleanup.cleanup_managed_session(
+    payload = runtime_cleanup.remove_managed_agent_session(
         agent_id=None,
         agent_name=None,
         manifest_path=None,
@@ -1616,13 +1632,13 @@ def test_managed_session_cleanup_explicit_session_root_blocks_live_removal_via_r
     assert {action["artifact_kind"] for action in payload["blocked_actions"]} == {"session_root"}
 
 
-def test_agents_cleanup_session_command_forwards_purge_registry(
+def test_agents_remove_command_forwards_flags_and_fails_when_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.cleanup.cleanup_managed_session",
+        "houmao.srv_ctrl.commands.agents.cleanup.remove_managed_agent_session",
         lambda **kwargs: (
             captured.update(kwargs)
             or {
@@ -1646,17 +1662,115 @@ def test_agents_cleanup_session_command_forwards_purge_registry(
             "single",
             "--agent-id",
             "agent-joined",
-            "cleanup",
-            "session",
+            "remove",
             "--dry-run",
-            "--purge-registry",
+            "--force",
+            "--purge",
         ],
     )
 
     assert result.exit_code == 0, result.output
     assert captured["agent_id"] == "agent-joined"
     assert captured["dry_run"] is True
-    assert captured["purge_registry"] is True
+    assert captured["force"] is True
+    assert captured["purge"] is True
+
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.cleanup.remove_managed_agent_session",
+        lambda **kwargs: {
+            "dry_run": False,
+            "scope": {},
+            "resolution": {},
+            "planned_actions": [],
+            "applied_actions": [],
+            "blocked_actions": [
+                {"artifact_kind": "session_root", "reason": "stop the agent first or pass --force"}
+            ],
+            "preserved_actions": [],
+            "summary": {},
+        },
+    )
+    blocked_result = CliRunner().invoke(
+        cli,
+        ["agents", "single", "--agent-id", "agent-joined", "remove"],
+    )
+    assert blocked_result.exit_code == 1
+    assert "--force" in blocked_result.output
+
+
+def test_remove_with_force_stops_healthy_active_agent_before_retiring(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`remove --force` stops a healthy active agent first, removes its session, and sets stop_reason='removed'."""
+
+    from houmao.agents.realm_controller.backends.tmux_runtime import TmuxBackedAuthorityHealth
+    from houmao.srv_ctrl.commands import managed_agents
+
+    manifest_path = _write_runtime_manifest(tmp_path)
+    session_root = manifest_path.parent.resolve()
+    active_record = _registry_record(
+        manifest_path=manifest_path,
+        session_root=session_root,
+        lifecycle_state="active",
+    )
+    stopped_record = _registry_record(
+        manifest_path=manifest_path,
+        session_root=session_root,
+        lifecycle_state="stopped",
+    )
+    records = [active_record, stopped_record]
+    monkeypatch.setattr(
+        runtime_cleanup,
+        "load_managed_agent_record_by_agent_id",
+        lambda _: records.pop(0) if len(records) > 1 else records[0],
+    )
+    monkeypatch.setattr(
+        runtime_cleanup,
+        "_resolve_local_cleanup_registry_record",
+        lambda **_: active_record,
+    )
+    monkeypatch.setattr(
+        runtime_cleanup,
+        "probe_tmux_backed_authority",
+        lambda **_: TmuxBackedAuthorityHealth(
+            state="healthy",
+            session_exists=True,
+            primary_window_exists=True,
+            primary_pane_exists=True,
+            session_id="$1",
+        ),
+    )
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        managed_agents,
+        "stop_managed_agent",
+        lambda target: (
+            stop_calls.append(target.agent_ref) or SimpleNamespace(success=True, detail="stopped")
+        ),
+    )
+    published: list[ManagedAgentRegistryRecordV3] = []
+    monkeypatch.setattr(
+        runtime_cleanup,
+        "publish_managed_agent_record",
+        lambda updated, **_: published.append(updated) or updated,
+    )
+
+    payload = runtime_cleanup.remove_managed_agent_session(
+        agent_id="agent-joined",
+        agent_name=None,
+        dry_run=False,
+        force=True,
+        purge=False,
+    )
+
+    assert stop_calls == ["agent-joined"]
+    assert not session_root.exists()
+    assert payload["blocked_actions"] == []
+    assert len(published) == 1
+    assert published[0].lifecycle.state == "retired"
+    assert published[0].lifecycle.stop_reason == "removed"
+    assert published[0].lifecycle.relaunchable is False
 
 
 def test_managed_session_logs_missing_manifest_still_cleans_remaining_artifacts(

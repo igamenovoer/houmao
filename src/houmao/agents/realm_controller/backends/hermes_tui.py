@@ -15,7 +15,7 @@ import time
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from houmao.agents.hermes_configuration import hermes_unattended_launch
 from houmao.agents.realm_controller.backends.dispatch_control import _dispatch_origin_birth_token
@@ -101,21 +101,51 @@ class HermesTuiSessionState(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     session_name: str
-    pane_id: str
-    window_id: str
-    tmux_session_id: str
+    pane_id: str = ""
+    window_id: str = ""
+    tmux_session_id: str = ""
     tmux_socket_path: str
     pane_pid: int | None = None
     pane_birth_token: str | None = None
-    hint_directory: str
-    native_session_id: str
+    hint_directory: str = ""
+    native_session_id: str = ""
     home: str
     working_directory: str
+    prepared: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _validate_live_binding(self) -> HermesTuiSessionState:
+        """Require complete terminal and native conversation handles unless prepared."""
+
+        if self.prepared:
+            return self
+        required = (
+            self.pane_id,
+            self.window_id,
+            self.tmux_session_id,
+            self.hint_directory,
+            self.native_session_id,
+        )
+        if any(not value for value in required):
+            raise ValueError("Live Hermes TUI state requires active terminal and native IDs")
+        return self
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> HermesTuiSessionState:
         """Restore the recorded terminal and native binding."""
 
+        if payload.get("prepared") is True:
+            normalized = dict(payload)
+            for key in (
+                "pane_id",
+                "window_id",
+                "tmux_session_id",
+                "hint_directory",
+                "native_session_id",
+            ):
+                if normalized.get(key) is None:
+                    normalized[key] = ""
+            return cls.model_validate(normalized)
         return cls.model_validate(payload)
 
     def to_payload(self) -> dict[str, Any]:
@@ -1003,6 +1033,12 @@ class HermesTuiSession:
 
         try:
             state = self.state
+            if state.prepared is True:
+                return SessionControlResult(
+                    "ok",
+                    "terminate",
+                    "Stopped prepared managed Hermes terminal session.",
+                )
             with tmux_server_scope(state.tmux_socket_path, allow_start=False):
                 if tmux_session_exists(session_name=state.session_name, allow_missing_server=True):
                     panes = list_tmux_panes(session_name=state.session_name)
@@ -1033,7 +1069,9 @@ class HermesTuiSession:
                 "error", "relaunch", "Standalone Hermes requires a fresh managed launch."
             )
         if selected.mode != "new" and (
-            selected.mode != "exact" or selected.session_id != previous.native_session_id
+            selected.mode != "exact"
+            or not selected.session_id
+            or (not previous.prepared and selected.session_id != previous.native_session_id)
         ):
             return SessionControlResult(
                 "error", "relaunch", "Hermes relaunch requires new or the exact saved ID."
@@ -1041,10 +1079,14 @@ class HermesTuiSession:
         try:
             if selected.session_id is not None and self.daemon.discover() is not None:
                 self.daemon.verify_shared_session(selected.session_id)
-            stopped = self.terminate()
-            if stopped.status != "ok":
-                return SessionControlResult("error", "relaunch", stopped.detail)
-            self._start_view(previous.session_name, native_session_id=selected.session_id)
+            if previous.prepared is not True:
+                stopped = self.terminate()
+                if stopped.status != "ok":
+                    return SessionControlResult("error", "relaunch", stopped.detail)
+            self._start_view(
+                previous.session_name,
+                native_session_id=selected.session_id if selected.mode == "exact" else None,
+            )
         except (OSError, ValueError, BackendExecutionError, TmuxCommandError) as exc:
             return SessionControlResult("error", "relaunch", str(exc))
         return SessionControlResult("ok", "relaunch", "Relaunched the managed Hermes terminal.")

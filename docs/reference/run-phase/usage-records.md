@@ -52,7 +52,7 @@ TUI support depends on structured turn identity and terminal evidence, not the b
 
 The private ledger lives at `<session-root>/usage/records.sqlite3`, separately from gateway queue storage. It stores source bindings/checkpoints, provisional observations, pending turns, and immutable final records. Each first insertion receives a finalization sequence. Equivalent replay is a no-op; conflicting repeated accounting fails explicitly rather than silently changing consumed history.
 
-Headless execution persists `usage-start.json` and `usage-final.json` alongside the unique turn's artifacts. Start evidence snapshots the original agent/runtime identities, registry generation, and source boundary. Final evidence retains the original outcome, timing, and source cutoff. Recovery uses those facts even if the agent has since relaunched under a new generation.
+Headless execution persists `usage-start.json` and `usage-final.json` alongside the unique turn's artifacts. Start evidence snapshots the original agent/runtime identities, registry generation, and source boundary. Final evidence retains the original outcome, timing, and source cutoff. Recovery uses those facts even if the agent has since started or restarted under a new generation.
 
 Native-observed turns retain equivalent durable pending/terminal state. Evidence beyond a finalized cutoff cannot silently enrich its immutable record. A controller timeout while the provider still runs leaves accounting pending. A terminal headless attempt without usage still produces its lifecycle record with unavailable token metrics.
 
@@ -85,7 +85,7 @@ A controller's polling loop follows this order:
 3. Persist the returned `next_cursor` after accepting that page.
 4. Fetch immediately again if `has_more` is true; otherwise wait for the next polling interval while retaining the cursor.
 
-A late-finalizing older turn appears after the saved sequence. Provider-chat reset preserves the runtime stream but creates a new source binding or counter epoch. Relaunch preserves older history and its original generation. A new runtime or replacement ledger has a distinct stream incarnation, so a cursor from another stream is rejected with validation error rather than silently resetting the reader.
+A late-finalizing older turn appears after the saved sequence. Provider-chat reset preserves the runtime stream but creates a new source binding or counter epoch. `start` and `restart` preserve older history and its original generation. A new runtime or replacement ledger has a distinct stream incarnation, so a cursor from another stream is rejected with validation error rather than silently resetting the reader.
 
 ## Qualified Provider Evidence
 

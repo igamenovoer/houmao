@@ -37,7 +37,7 @@ REGISTRY_SCHEMA_VERSION = 5
 EXTERNAL_REGISTRY_SCHEMA_VERSION = 1
 LEGACY_REGISTRY_SCHEMA_VERSION = 2
 TERMINAL_KIND_TMUX: Literal["tmux"] = "tmux"
-LifecycleState = Literal["active", "stopped", "relaunching", "retired"]
+LifecycleState = Literal["active", "stopped", "retired"]
 EXTERNAL_AGENT_KIND: Literal["external_communication_only"] = "external_communication_only"
 EXTERNAL_LIFECYCLE_OWNER_REMOTE: Literal["remote"] = "remote"
 
@@ -178,9 +178,9 @@ class RegistryLifecycleV1(_StrictRegistryModel):
         )
         if self.state in {"stopped", "retired"} and stopped_at is None:
             raise ValueError("stopped_at is required when lifecycle.state is stopped or retired")
-        if self.state in {"active", "relaunching"} and stopped_at is not None:
+        if self.state == "active" and stopped_at is not None:
             raise ValueError("stopped_at is only valid for stopped or retired lifecycle states")
-        if self.state in {"active", "relaunching"} and self.stop_reason is not None:
+        if self.state == "active" and self.stop_reason is not None:
             raise ValueError("stop_reason is only valid for stopped or retired lifecycle states")
         if self.state == "retired" and self.relaunchable:
             raise ValueError("retired lifecycle records must not remain relaunchable")
@@ -436,7 +436,12 @@ class ManagedAgentRegistryRecordV3(_StrictRegistryModel):
             self.mode
         ):
             raise ValueError("registry native surface differs from the selected mode")
-        _validate_native_surface(self.identity, self.native_surface, self.terminal.session_name)
+        _validate_native_surface(
+            self.identity,
+            self.native_surface,
+            self.terminal.session_name,
+            allow_prepared_web=self.lifecycle.state != "active",
+        )
         if self.canonical_mail_identity != self.mailboxes.canonical_mail_identity:
             raise ValueError("canonical mail identity differs from configured mailbox projection")
         for channel, slot in (
@@ -464,13 +469,11 @@ class ManagedAgentRegistryRecordV3(_StrictRegistryModel):
             if self.terminal.socket_path != self.execution_binding.tmux_socket:
                 raise ValueError("terminal.socket_path must match execution binding tmux_socket")
 
-        if self.lifecycle.state in {"active", "relaunching"}:
+        if self.lifecycle.state == "active":
             if self.liveness is None:
-                raise ValueError("active or relaunching lifecycle records require liveness")
+                raise ValueError("active lifecycle records require liveness")
             if self.terminal.current_session_name is None:
-                raise ValueError(
-                    "active or relaunching lifecycle records require terminal.current_session_name"
-                )
+                raise ValueError("active lifecycle records require terminal.current_session_name")
         else:
             if self.liveness is not None:
                 raise ValueError("stopped or retired lifecycle records must not carry liveness")
@@ -632,12 +635,16 @@ def _validate_native_surface(
     identity: RegistryIdentityV1,
     surface: NativeSurfaceV1 | None,
     tmux_session_name: str,
+    *,
+    allow_prepared_web: bool = False,
 ) -> None:
     """Keep a Web human surface distinct from supervisory terminal metadata."""
 
     if mode_for_backend(identity.backend) == "web":
         validate_mode_binding(identity.tool, "web", identity.backend)
         if not isinstance(surface, WebNativeSurfaceV1):
+            if allow_prepared_web and surface is None:
+                return
             raise ValueError("Registry records for Web mode require a typed native Web surface")
     elif isinstance(surface, WebNativeSurfaceV1):
         raise ValueError("a Web native surface requires Web mode")

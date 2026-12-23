@@ -88,6 +88,27 @@ def test_manifest_v5_declares_exact_static_collection() -> None:
     assert not (
         PUBLIC_ROOT / "houmao-shared-routines/subskills/houmao-agent-instance/commands/join.md"
     ).exists()
+    assert "relaunch" not in manifest.shared_routines["houmao-agent-instance"].commands
+    assert not (
+        PUBLIC_ROOT / "houmao-shared-routines/subskills/houmao-agent-instance/commands/relaunch.md"
+    ).exists()
+    for expected_command in (
+        "create",
+        "launch",
+        "rebuild",
+        "list",
+        "start",
+        "stop",
+        "restart",
+        "remove",
+        "cleanup",
+    ):
+        assert expected_command in manifest.shared_routines["houmao-agent-instance"].commands
+        assert (
+            PUBLIC_ROOT
+            / "houmao-shared-routines/subskills/houmao-agent-instance/commands"
+            / f"{expected_command}.md"
+        ).is_file()
     assert not hasattr(manifest, "auto_skill_name")
     assert tuple(
         record.name

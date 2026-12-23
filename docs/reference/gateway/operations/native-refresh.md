@@ -1,6 +1,6 @@
 # Native Home and Common-Plugin Refresh
 
-The gateway exposes the native configuration home of its bound agent and observes whether that agent's skills and MCP resources are current. Installation and file updates remain external operations. Refresh asks the running agent body to pick up current native materials; restarting the agent remains a separate explicit relaunch operation.
+The gateway exposes the native configuration home of its bound agent and observes whether that agent's skills and MCP resources are current. Installation and file updates remain external operations. Refresh asks the running agent body to pick up current native materials; restarting the agent remains a separate explicit `restart` operation.
 
 ## Read Home and Common State
 
@@ -54,7 +54,7 @@ Managed prompts, ordinary plugin notifications, reminders, and notifier commits 
 
 Lost confirmation can leave native work active after the caller stops waiting. In that case, the gateway retains the admission guard until native settlement and valid readiness can be established. It does not replay refresh or start a replacement process. Unknown freshness alone does not keep an otherwise settled valid runtime blocked indefinitely.
 
-Native replacement can stop a plugin before its replacement fails. Results preserve that partial effect; restoring a file is not proof of runtime rollback. A common resource requiring restart remains pending until the operator explicitly chooses relaunch. Refresh itself never invokes relaunch, process respawn, native host exit, or a replacement conversation.
+Native replacement can stop a plugin before its replacement fails. Results preserve that partial effect; restoring a file is not proof of runtime rollback. A common resource requiring restart remains pending until the operator explicitly chooses `agents single ... restart` or `agents self restart`. Refresh itself never invokes `restart`, process respawn, native host exit, or a replacement conversation.
 
 ## HTTP Outcomes
 

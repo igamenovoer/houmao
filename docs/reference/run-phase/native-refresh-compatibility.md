@@ -2,7 +2,7 @@
 
 Houmao provides active native-home inspection and common-plugin observations for skills and MCP. DSH is the primary refresh implementation. Kimi Code, Codex, and Claude Code receive best-effort support according to the native behavior and owned control paths qualified below. Pi integration remains postponed.
 
-The gateway [refresh contract](../gateway/operations/native-refresh.md) permits native automatic updates and broader native reload effects. It provides no common inventory or freshness guarantee for native-special-plugin packages. Refresh never starts a replacement agent process or conversation; restarting the agent uses explicit relaunch.
+The gateway [refresh contract](../gateway/operations/native-refresh.md) permits native automatic updates and broader native reload effects. It provides no common inventory or freshness guarantee for native-special-plugin packages. Refresh never starts a replacement agent process or conversation; restarting the agent uses explicit `agents single ... restart` or `agents self restart`.
 
 ## Managed Secondary-Tool Support
 

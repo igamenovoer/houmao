@@ -54,7 +54,7 @@ Credential paths are private locators. Missing or expired online credentials deg
 
 Reusable contracts, scoped references, and adapters live under `src/houmao/mailbox/`. Manager, gateway, and registry HTTP handlers call those services. Offline access selects a local filesystem backend or authenticated registry client; online access selects its provider backend.
 
-`agents self email` verifies the caller's manifest and active generation before reaching the current gateway or an authorized local mailbox adapter. The manifest supplies the agent and mailbox bindings. The gateway and adapter read current mailbox contents from the owning store. The definition directory is used when planning a launch or relaunch.
+`agents self email` verifies the caller's manifest and active generation before reaching the current gateway or an authorized local mailbox adapter. The manifest supplies the agent and mailbox bindings. The gateway and adapter read current mailbox contents from the owning store. The definition directory is used when planning `create`, `launch`, `rebuild`, `start`, or `restart`.
 
 Lifecycle operations require an explicit channel and expected binding ID before backend I/O. A message reference also carries owner/channel/binding scope. The gateway uses `/v1/email/{channel}/...`; summary status uses `GET /v1/email/status`. The manager resolves authority once and does not retry an action on a replacement binding after conflict.
 

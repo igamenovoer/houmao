@@ -477,7 +477,7 @@ def test_start_resume_send_prompt_and_stop_refresh_registry(
     with pytest.raises(OwnerAdmissionError, match="unresolved maintenance"):
         controller.send_prompt("cannot enter during publication")
     with pytest.raises(OwnerAdmissionError, match="unresolved maintenance"):
-        controller.relaunch()
+        controller.restart()
     with pytest.raises(OwnerAdmissionError, match="unresolved maintenance"):
         controller.stop(force_cleanup=True)
     claim.release_before_handoff(evidence="native_busy")
@@ -522,7 +522,7 @@ def test_start_resume_send_prompt_and_stop_refresh_registry(
         provider_settings.read_bytes(),
         controller.backend_session.state.tmux_session_name,
     )
-    rejected = controller.relaunch()
+    rejected = controller.restart()
     assert rejected.status == "error"
     assert "permission_mode=bypassPermissions" in rejected.detail
     assert "direct" in rejected.detail and "as_is" in rejected.detail
@@ -540,7 +540,7 @@ def test_start_resume_send_prompt_and_stop_refresh_registry(
         assert observed.launch_plan.args == controller.launch_plan.args
     brain_manifest_path.write_bytes(authored_snapshot)
 
-    assert controller.relaunch().status == "ok"
+    assert controller.restart().status == "ok"
     assert controller.registry_generation_id != before_relaunch
     assert "Updated role for next launch" in controller.launch_plan.role_injection.prompt
     assert "CURRENT_GEN_FEATURE" not in controller.launch_plan.env
@@ -893,7 +893,7 @@ def test_shared_registry_record_builder_skips_non_tmux_backed_controller() -> No
     assert runtime_module._build_shared_registry_record_for_controller(controller) is None
 
 
-def test_start_runtime_session_persists_managed_force_mode_in_launch_metadata(
+def test_start_runtime_session_rejects_existing_active_or_stopped_agent_id(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -936,11 +936,36 @@ def test_start_runtime_session_persists_managed_force_mode_in_launch_metadata(
         backend="claude_headless",
         working_directory=tmp_path,
         agent_name="gpu",
-        managed_force_mode="keep-stale",
+        agent_id="gpu-fixed-id",
     )
+    assert controller.agent_id == "gpu-fixed-id"
 
-    persisted = json.loads(controller.manifest_path.read_text(encoding="utf-8"))
-    assert persisted["launch_plan"]["metadata"]["managed_force_mode"] == "keep-stale"
+    with pytest.raises(SessionManifestError, match="already exists in state `active`"):
+        start_runtime_session(
+            gateway_auto_attach=False,
+            agent_def_dir=agent_def_dir,
+            brain_manifest_path=brain_manifest_path,
+            role_name="r",
+            runtime_root=runtime_root,
+            backend="claude_headless",
+            working_directory=tmp_path,
+            agent_name="gpu",
+            agent_id="gpu-fixed-id",
+        )
+
+    assert controller.stop().status == "ok"
+    with pytest.raises(SessionManifestError, match="already exists in state `stopped`"):
+        start_runtime_session(
+            gateway_auto_attach=False,
+            agent_def_dir=agent_def_dir,
+            brain_manifest_path=brain_manifest_path,
+            role_name="r",
+            runtime_root=runtime_root,
+            backend="claude_headless",
+            working_directory=tmp_path,
+            agent_name="gpu",
+            agent_id="gpu-fixed-id",
+        )
 
 
 def test_start_runtime_session_seeds_gateway_defaults_from_manifest_extra(

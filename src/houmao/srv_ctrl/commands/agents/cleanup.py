@@ -1,4 +1,4 @@
-"""Local managed-session cleanup commands for `houmao-mgr agents`."""
+"""Local managed-session cleanup and removal commands for `houmao-mgr agents`."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from ..cleanup_support import emit_cleanup_payload
 from ..common import managed_agent_selector_options
 from ..runtime_cleanup import (
     CleanupResolutionError,
-    cleanup_managed_session,
     cleanup_managed_session_logs,
     cleanup_managed_session_mailbox,
+    remove_managed_agent_session,
 )
 
 
@@ -39,46 +39,85 @@ def _cleanup_target_options(function: Callable[..., Any]) -> Callable[..., Any]:
 
 @click.group(name="cleanup")
 def cleanup_group() -> None:
-    """Local managed-session cleanup without `houmao-server`."""
+    """Local managed-session maintenance cleanup (`logs` and `mailbox`)."""
 
 
-@cleanup_group.command(name="session")
+def _retired_cleanup_session() -> None:
+    """Reject retired `cleanup session` before resolving any target."""
+
+    raise click.ClickException(
+        "Retired command. Use `houmao-mgr agents single --agent-id <id> remove "
+        "[--dry-run] [--force] [--purge]`."
+    )
+
+
+cleanup_group.add_command(
+    click.Command(
+        "session",
+        callback=_retired_cleanup_session,
+        hidden=True,
+        context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+    )
+)
+
+
+@click.command(name="remove")
 @click.option(
     "--dry-run",
     is_flag=True,
-    help="Preview removable artifacts without deleting them.",
+    help="Preview removal actions without deleting artifacts or updating the registry.",
 )
 @click.option(
-    "--purge-registry",
+    "--force",
     is_flag=True,
-    help="Delete the lifecycle registry record instead of retiring it after session cleanup.",
+    help="Stop a healthy, degraded, or stale active managed agent before removing its session.",
 )
-@_cleanup_target_options
-def cleanup_session_command(
+@click.option(
+    "--purge",
+    is_flag=True,
+    help="Delete the registry record completely instead of retiring it.",
+)
+@managed_agent_selector_options
+def remove_agent_command(
     dry_run: bool,
-    purge_registry: bool,
+    force: bool,
+    purge: bool,
     agent_id: str | None,
     agent_name: str | None,
-    manifest_path: Path | None,
-    session_root: Path | None,
 ) -> None:
-    """Clean one stopped managed-session envelope."""
+    """Remove a managed agent's session envelope while preserving managed memory."""
 
-    if _route_executor_cleanup(
-        "session", agent_id, agent_name, manifest_path, session_root, dry_run, purge_registry
+    if _route_executor_remove(
+        agent_id=agent_id,
+        agent_name=agent_name,
+        dry_run=dry_run,
+        force=force,
+        purge=purge,
     ):
         return
 
-    _run_and_emit_cleanup(
-        lambda: cleanup_managed_session(
+    try:
+        payload = remove_managed_agent_session(
             agent_id=agent_id,
             agent_name=agent_name,
-            manifest_path=manifest_path,
-            session_root=session_root,
             dry_run=dry_run,
-            purge_registry=purge_registry,
+            force=force,
+            purge=purge,
         )
-    )
+    except (CleanupResolutionError, SessionManifestError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    blocked = payload.get("blocked_actions")
+    if not dry_run and isinstance(blocked, list) and blocked:
+        first = blocked[0]
+        reason = (
+            str(first.get("reason"))
+            if isinstance(first, dict) and first.get("reason")
+            else "Managed agent removal was blocked."
+        )
+        raise click.ClickException(reason)
+
+    emit_cleanup_payload(payload)
 
 
 @cleanup_group.command(name="logs")
@@ -152,6 +191,44 @@ def _run_and_emit_cleanup(build_payload: Callable[[], dict[str, object]]) -> Non
         raise click.ClickException(str(exc)) from exc
 
 
+def _route_executor_remove(
+    *,
+    agent_id: str | None,
+    agent_name: str | None,
+    dry_run: bool,
+    force: bool,
+    purge: bool,
+) -> bool:
+    """Delegate selected-agent removal to its bound execution owner."""
+
+    from houmao.execution.locators import forget_executor_locator
+    from houmao.execution.router import execute_bound_operation, require_execution_result
+    from houmao.srv_ctrl.commands.managed_agents import _resolve_executor_target_for_selector
+    from houmao.srv_ctrl.commands.output import emit
+
+    if agent_id is None and agent_name is None:
+        return False
+    target = _resolve_executor_target_for_selector(agent_id=agent_id, agent_name=agent_name)
+    if target is None:
+        return False
+    assert target.executor_locator is not None
+    response = execute_bound_operation(
+        target.executor_locator,
+        "remove",
+        {
+            "dry_run": dry_run,
+            "force": force,
+            "purge": purge,
+        },
+    )
+    result = require_execution_result(response)
+    blocked = result.get("blocked_actions")
+    if purge and not dry_run and not blocked:
+        forget_executor_locator(target.executor_locator.agent_id)
+    emit({**result, "execution_context": target.executor_locator.binding.model_dump(mode="json")})
+    return True
+
+
 def _route_executor_cleanup(
     kind: str,
     agent_id: str | None,
@@ -159,9 +236,8 @@ def _route_executor_cleanup(
     manifest_path: Path | None,
     session_root: Path | None,
     dry_run: bool,
-    purge_registry: bool = False,
 ) -> bool:
-    """Delegate selected-agent cleanup before interpreting any owner-local paths."""
+    """Delegate selected-agent maintenance cleanup before interpreting any owner-local paths."""
 
     from houmao.execution.router import execute_bound_operation, require_execution_result
     from houmao.srv_ctrl.commands.managed_agents import _resolve_executor_target_for_selector
@@ -183,7 +259,6 @@ def _route_executor_cleanup(
         {
             "kind": kind,
             "dry_run": dry_run,
-            "purge_registry": purge_registry,
         },
     )
     result = require_execution_result(response)

@@ -177,7 +177,7 @@ For a scoped caller in keyed mode, enroll its key and grant the action through t
 
 Validated access settings enable plugin activation and ordinary background event delivery on broader listeners. Invalid required policy prevents startup before imports or worker activation. Workers use their configured service authority and preserve the existing readiness, current-body, and confirmed handoff checks.
 
-For package upgrades or changed selection, detach the live gateway, install the package or update the configuration, and attach again. This restarts the sidecar without relaunching the managed agent. SDK 2 requires explicit actions on all custom routes. Update and reinstall SDK 1 plugins during the authorization cutover, and provision the target's current policy before serving protected traffic.
+For package upgrades or changed selection, update the installed plugin package or gateway configuration and apply via `agents single ... restart` (or `stop` + `project agents rebuild` + `start` when changing persisted `--plugins-config` overrides). SDK 2 requires explicit actions on all custom routes. Update and reinstall SDK 1 plugins during the authorization cutover, and provision the target's current policy before serving protected traffic.
 
 ## Qualification
 

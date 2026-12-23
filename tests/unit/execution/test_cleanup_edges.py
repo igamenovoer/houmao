@@ -37,7 +37,7 @@ def _forbid_caller_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail if the public delegated command reaches a local artifact-cleanup producer."""
 
     for name in (
-        "cleanup_managed_session",
+        "remove_managed_agent_session",
         "cleanup_managed_session_logs",
         "cleanup_managed_session_mailbox",
     ):
@@ -46,7 +46,7 @@ def _forbid_caller_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-@pytest.mark.parametrize("kind", ["session", "logs", "mailbox"])
+@pytest.mark.parametrize("kind", ["logs", "mailbox"])
 def test_selected_cleanup_delegates_only_identity_and_safe_options(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -74,8 +74,53 @@ def test_selected_cleanup_delegates_only_identity_and_safe_options(
     assert resolver.call_args.kwargs == {"agent_id": "agent-1", "agent_name": None}
     assert execute.call_args.args[1:] == (
         "cleanup",
-        {"kind": kind, "dry_run": True, "purge_registry": False},
+        {"kind": kind, "dry_run": True},
     )
+    payload = json.loads(result.output)
+    assert payload["owner_only"] and payload["execution_context"]["context_id"] == "owner-context"
+
+
+def test_selected_remove_delegates_only_identity_and_safe_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`agents single ... remove` routes directly through the bound owner."""
+
+    _forbid_caller_cleanup(monkeypatch)
+    target = _target()
+    resolver = Mock(return_value=target)
+    monkeypatch.setattr(managed, "_resolve_executor_target_for_selector", resolver)
+    execute = Mock(
+        return_value=ExecutionResponseV1(
+            request_id="remove-request",
+            outcome="completed",
+            admitted=True,
+            binding=target.executor_locator.binding,
+            result={"dry_run": False, "blocked_actions": [], "owner_only": True},
+        )
+    )
+    forget = Mock(return_value=True)
+    monkeypatch.setattr(router, "execute_bound_operation", execute)
+    monkeypatch.setattr("houmao.execution.locators.forget_executor_locator", forget)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--print-json",
+            "agents",
+            "single",
+            "--agent-id",
+            "agent-1",
+            "remove",
+            "--force",
+            "--purge",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert resolver.call_args.kwargs == {"agent_id": "agent-1", "agent_name": None}
+    assert execute.call_args.args[1:] == (
+        "remove",
+        {"dry_run": False, "force": True, "purge": True},
+    )
+    forget.assert_called_once_with("agent-1")
     payload = json.loads(result.output)
     assert payload["owner_only"] and payload["execution_context"]["context_id"] == "owner-context"
 
@@ -103,7 +148,7 @@ def test_selected_executor_cleanup_rejects_caller_path_overrides(
             "--agent-id",
             "agent-1",
             "cleanup",
-            "session",
+            "logs",
             option,
             str(marker if option == "--session-root" else marker / "keep"),
         ],
@@ -124,16 +169,15 @@ def test_unavailable_executor_cleanup_has_no_local_fallback(
         "_resolve_executor_target_for_selector",
         Mock(side_effect=click.ClickException("recorded owner unavailable")),
     )
-    result = CliRunner().invoke(
-        cli, ["agents", "single", "--agent-id", "agent-1", "cleanup", "session"]
-    )
+    result = CliRunner().invoke(cli, ["agents", "single", "--agent-id", "agent-1", "remove"])
     assert result.exit_code != 0 and "recorded owner unavailable" in result.output
 
 
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["agents", "single", "cleanup", "session"],
+        ["agents", "single", "remove"],
+        ["agents", "single", "cleanup", "logs"],
         ["admin", "executors", "reconcile", "--agent-id", "agent-1"],
         ["admin", "executors", "reconcile", "--executor", "worker"],
         ["admin", "executors", "forget"],
@@ -160,7 +204,7 @@ def test_missing_public_selectors_never_enter_cleanup_or_execution(
     assert not isinstance(result.exception, AssertionError)
 
 
-@pytest.mark.parametrize("kind", ["session", "logs", "mailbox"])
+@pytest.mark.parametrize("kind", ["logs", "mailbox"])
 def test_owner_cleanup_uses_owner_roots_and_never_accepts_operator_paths(
     boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -186,7 +230,6 @@ def test_owner_cleanup_uses_owner_roots_and_never_accepts_operator_paths(
         return {"dry_run": True}
 
     selected = {
-        "session": "cleanup_managed_session",
         "logs": "cleanup_managed_session_logs",
         "mailbox": "cleanup_managed_session_mailbox",
     }[kind]
@@ -195,7 +238,7 @@ def test_owner_cleanup_uses_owner_roots_and_never_accepts_operator_paths(
         operation="cleanup",
         agent_id="agent-1",
         generation_id="generation-1",
-        arguments={"kind": kind, "dry_run": True, "purge_registry": False},
+        arguments={"kind": kind, "dry_run": True},
     )
     with owner_environment(boundary.policy):
         assert application.dispatch_operation(request, boundary.binding, boundary.policy) == {
@@ -204,11 +247,51 @@ def test_owner_cleanup_uses_owner_roots_and_never_accepts_operator_paths(
     assert len(seen) == 1
 
 
+def test_owner_remove_uses_owner_roots_and_passes_flags(
+    boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admitted owner invokes `remove_managed_agent_session` using only exact identity."""
+
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.registry_storage.load_managed_agent_record_by_agent_id",
+        lambda agent_id: boundary.record,
+    )
+    seen = []
+
+    def remove(**kwargs: object) -> dict[str, object]:
+        """Observe owner scope at the remove service handoff."""
+
+        assert managed._OWNER_LOCAL_TARGET_SCOPE.get()
+        assert execution_is_read_only()
+        assert kwargs["agent_id"] == "agent-1" and kwargs["agent_name"] is None
+        assert kwargs["manifest_path"] is None and kwargs["session_root"] is None
+        assert kwargs["expected_record"] is boundary.record
+        assert kwargs["dry_run"] is True and kwargs["force"] is True and kwargs["purge"] is True
+        seen.append(kwargs)
+        return {"dry_run": True, "blocked_actions": [], "applied_actions": []}
+
+    monkeypatch.setattr(runtime_cleanup, "remove_managed_agent_session", remove)
+    request = ExecutionRequestV1(
+        operation="remove",
+        agent_id="agent-1",
+        generation_id="generation-1",
+        arguments={"dry_run": True, "force": True, "purge": True},
+    )
+    with owner_environment(boundary.policy):
+        assert application.dispatch_operation(request, boundary.binding, boundary.policy) == {
+            "dry_run": True,
+            "blocked_actions": [],
+            "applied_actions": [],
+        }
+    assert len(seen) == 1
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
         {},
-        {"kind": "session", "manifest_path": "/operator/override"},
+        {"kind": "session", "dry_run": True},
+        {"kind": "logs", "manifest_path": "/operator/override"},
         {"kind": "logs", "dry_run": "yes"},
     ],
 )
@@ -222,7 +305,7 @@ def test_owner_cleanup_rejects_missing_or_override_parameters_before_filesystem_
         lambda agent_id: boundary.record,
     )
     for name in (
-        "cleanup_managed_session",
+        "remove_managed_agent_session",
         "cleanup_managed_session_logs",
         "cleanup_managed_session_mailbox",
     ):

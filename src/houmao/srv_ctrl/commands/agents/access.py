@@ -921,7 +921,7 @@ def _local_verified_endpoint(access: GatewayRuntimeAccess) -> tuple[_VerifiedEnd
         )
     paths = gateway_paths_from_manifest_path(access.manifest_path)
     if paths is None or not paths.current_instance_path.is_file():
-        raise click.ClickException("gateway_dead: Inspect saved artifacts or relaunch the agent.")
+        raise click.ClickException("gateway_dead: Inspect saved artifacts or restart the agent.")
     instance = load_gateway_current_instance(paths.current_instance_path)
     retained = instance.endpoint_descriptor
     if retained is None or retained.target != access.target:
@@ -933,7 +933,7 @@ def _local_verified_endpoint(access: GatewayRuntimeAccess) -> tuple[_VerifiedEnd
     except GatewayHttpError as exc:
         if exc.status_code is None:
             raise click.ClickException(
-                "gateway_dead: Inspect saved artifacts or relaunch the agent."
+                "gateway_dead: Inspect saved artifacts or restart the agent."
             ) from None
         raise
     return _VerifiedEndpoint(base_url, None, descriptor), instance.port

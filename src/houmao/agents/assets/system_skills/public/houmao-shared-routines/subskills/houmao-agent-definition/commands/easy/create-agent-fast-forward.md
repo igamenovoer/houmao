@@ -57,7 +57,7 @@ If the request does not map cleanly to this workflow, use the native planning to
 - auth override: `--auth`
 - system-skill and project-skill overrides: `--system-skill-pack`, `--system-skills-mode`, `--no-system-skills`, `--add-registered-skill`, `--add-private-skill`, `--add-private-skill-symlink`
 - explicit mailbox overrides when supplied: `--mail-principal-id`, `--mail-address`, `--mail-root`, `--mail-base-url`, `--mail-jmap-url`, `--mail-management-url`
-- gateway and relaunch posture: `--no-gateway`, `--gateway-port`, `--relaunch-chat-session-mode`, `--relaunch-chat-session-id`
+- gateway and restart chat-session policy: `--no-gateway`, `--gateway-port`, `--relaunch-chat-session-mode`, `--relaunch-chat-session-id` (applies to later `start`/`restart` cycles, not first launch or the initial `start` of a `create`d agent)
 - managed prompt header (`MANAGED_PROMPT_HEADER_VERSION = 2`): `--managed-header`, `--no-managed-header`, repeatable `--managed-header-section SECTION=enabled|disabled`
 - prompt overlay: `--prompt-overlay-mode`, `--prompt-overlay-text`, `--prompt-overlay-file`
 - notifier appendix: `--gateway-mail-notifier-appendix-text`

@@ -45,6 +45,6 @@ Protocol-required arguments are owned by the backend and **cannot** be overridde
 - `kimi -p --output-format stream-json --skills-dir <home>/skills` (headless prompt mode)
 - `--resume` / `--continue` (session continuation)
 
-Supplying a reserved setting causes a validation error before provider startup or force takeover. Presence alone is enough, including an identical value, explicit null, or an argument in a shadowed layer. Remove the reserved setting and use the corresponding Houmao control when available, such as the managed relaunch selector for native session identity.
+Supplying a reserved setting causes a validation error before provider startup. Presence alone is enough, including an identical value, explicit null, or an argument in a shadowed layer. Remove the reserved setting and use the corresponding Houmao control when available, such as `--chat-session-mode` on `start` or `restart` for native session identity.
 
 Kimi TUI accepts a supported `permission_mode` or native `--auto` or `--yolo` alias. Houmao derives the session selector and reserves `--agent` and `--agent-file` to protect the native role prompt. See [Launch Policy](launch-policy.md) for supported values, continuation limits, and omitted-field defaults.

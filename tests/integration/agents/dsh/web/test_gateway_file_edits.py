@@ -349,7 +349,7 @@ def test_cross_account_versioned_files_use_the_target_gateway(
                 controller = runtime.m_adapter._resume_controller()
                 assert isinstance(controller.backend_session, DshWebSession)
                 selected = controller.backend_session
-                result = controller.relaunch(
+                result = controller.restart(
                     chat_session=RelaunchChatSessionSelection(
                         mode="exact", session_id=identity["native_session_id"]
                     )

@@ -68,7 +68,7 @@ The project memory root is derived from the selected active overlay, not from th
   pages/
 ```
 
-When the runtime starts, joins, resumes, or relaunches a managed session, it publishes `HOUMAO_AGENT_MEMORY_DIR`, `HOUMAO_AGENT_MEMO_FILE`, and `HOUMAO_AGENT_PAGES_DIR`.
+When the runtime creates, launches, resumes, starts, or restarts a managed session, it publishes `HOUMAO_AGENT_MEMORY_DIR`, `HOUMAO_AGENT_MEMO_FILE`, and `HOUMAO_AGENT_PAGES_DIR`.
 
 If no overlay exists yet and a maintained local-state command needs one, the command fails with guidance to run `houmao-mgr project init` or select an existing project overlay.
 

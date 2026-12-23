@@ -102,7 +102,7 @@ def observe_selected_agent(
     if manifest is not None and manifest.gateway_mode == "managed" and gateway_client is None:
         live_candidate = False
         authority_error = (
-            "gateway_dead: Only persisted evidence is available. Relaunch for live operations."
+            "gateway_dead: Only persisted evidence is available. Restart for live operations."
         )
     detail: HoumaoManagedAgentDetailResponse | None = None
     if manifest is not None:

@@ -47,8 +47,10 @@ def _locator() -> ExecutorAgentLocatorV1:
                     "refresh",
                     "prompt",
                     "interrupt",
+                    "start",
                     "stop",
-                    "relaunch",
+                    "restart",
+                    "remove",
                 ),
             ),
             route_fingerprint="f" * 64,
@@ -111,19 +113,24 @@ def _forbid_local(monkeypatch: pytest.MonkeyPatch) -> None:
         "_resume_controller_from_record",
         "_resolve_local_managed_agent_record_with_miss_context",
         "require_supported_houmao_pair",
-        "_resolve_local_relaunch_record_with_miss_context",
+        "_resolve_local_start_record_with_miss_context",
+        "_resolve_local_restart_record_with_miss_context",
     ):
         monkeypatch.setattr(helpers, name, forbidden)
 
 
 @pytest.mark.parametrize(
     "resolver",
-    [helpers.resolve_managed_agent_target, helpers.resolve_relaunch_managed_agent_target],
+    [
+        helpers.resolve_managed_agent_target,
+        helpers.resolve_start_managed_agent_target,
+        helpers.resolve_restart_managed_agent_target,
+    ],
 )
 def test_exact_executor_target_resolves_before_local_control(
     monkeypatch: pytest.MonkeyPatch, resolver: object
 ) -> None:
-    """Both active controls and stopped relaunch retain the configured owner route."""
+    """Active controls, stopped start, and active restart retain the configured owner route."""
 
     _forbid_local(monkeypatch)
     monkeypatch.setattr(helpers, "resolve_executor_locator", lambda **kwargs: _locator())
@@ -318,7 +325,7 @@ def test_home_and_refresh_are_owner_qualified_without_local_materialization(
     assert seen == ["home", "refresh_check", "refresh"]
 
 
-def test_stop_and_relaunch_return_owner_qualified_cleanup_authority(
+def test_stop_start_and_restart_return_owner_qualified_cleanup_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preserved manifest paths remain associated with the owning context."""
@@ -336,7 +343,11 @@ def test_stop_and_relaunch_return_owner_qualified_cleanup_authority(
             }
         ),
     )
-    for operation in (helpers.stop_managed_agent, helpers.relaunch_managed_agent):
+    for operation in (
+        helpers.stop_managed_agent,
+        helpers.start_managed_agent,
+        helpers.restart_managed_agent,
+    ):
         result = operation(_target())
         assert result.execution_context == _locator().binding
         assert result.manifest_path == "/owner-only/manifest.json"

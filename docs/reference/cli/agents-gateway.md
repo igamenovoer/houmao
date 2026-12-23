@@ -25,11 +25,11 @@ Use [Gateway Reminders](../gateway/operations/reminders.md) for the reminder beh
 
 ### Launch and Recovery
 
-The runtime starts the gateway before a managed launch succeeds. Select deployment settings and plugins on the launch command. A `--no-gateway` launch creates a permanent bare session. Live attach and detach return migration guidance. Use scoped `relaunch` after a gateway failure. [Gateway Lifecycle](../gateway/operations/lifecycle.md)
+The runtime starts the gateway before a managed launch succeeds. Select deployment settings and plugins on the `create`, `launch`, or `rebuild` command. A `--no-gateway` create or launch creates a permanent bare session. Live attach and detach return migration guidance. Use scoped `restart` after a gateway failure. [Gateway Lifecycle](../gateway/operations/lifecycle.md)
 
 ### `status`
 
-Use the verified live gateway to inspect runtime status. A healthy foreground gateway reports its tmux window index. Recover an unreachable managed target through relaunch.
+Use the verified live gateway to inspect runtime status. A healthy foreground gateway reports its tmux window index. Recover an unreachable managed target through `agents single ... restart`.
 
 ```
 houmao-mgr agents single --agent-id <id> gateway status [OPTIONS]
@@ -61,7 +61,7 @@ houmao-mgr --print-json agents single --agent-name "$agent_name" gateway termina
 
 The default `view` mode uses unsigned owner-local access and opens a read-only terminal regardless of admin roster status. `--interact` uses unsigned open admin authority when the gateway verifies an empty roster and you omit `--signer`. On a keyed gateway, use the deployment's `admin_signer_path` or pass `--signer <absolute-path>` for a currently enrolled administrator. If you supply a signer on an open gateway, the gateway verifies that proof. A refusal ends the attempt, and an unavailable admin policy prevents interactive entry.
 
-The command prints `url`, `mode`, and `expires_at_utc`. Keep the URL private as a single-use bearer secret and open it in a browser that can reach the same owner-local gateway. If a managed gateway dies, relaunch the agent.
+The command prints `url`, `mode`, and `expires_at_utc`. Keep the URL private as a single-use bearer secret and open it in a browser that can reach the same owner-local gateway. If a managed gateway dies, recover the agent with `agents single ... restart`.
 
 ### Control Prompt and Interrupt
 

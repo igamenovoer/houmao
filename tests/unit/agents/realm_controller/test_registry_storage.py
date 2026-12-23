@@ -76,12 +76,12 @@ def _sample_lifecycle_record(
     generation_id: str = "generation-1",
     now: datetime | None = None,
     lease_ttl: timedelta = DEFAULT_REGISTRY_LEASE_TTL,
-    lifecycle_state: Literal["active", "stopped", "relaunching", "retired"] = "active",
+    lifecycle_state: Literal["active", "stopped", "retired"] = "active",
     relaunchable: bool = True,
     stop_reason: str | None = "operator_stop",
 ) -> ManagedAgentRegistryRecordV3:
     published_at = now or datetime.now(UTC)
-    current_session_name = agent_name if lifecycle_state in {"active", "relaunching"} else None
+    current_session_name = agent_name if lifecycle_state == "active" else None
     return ManagedAgentRegistryRecordV3(
         agent_name=agent_name,
         agent_id=derive_agent_id_from_name(agent_name),
@@ -113,7 +113,7 @@ def _sample_lifecycle_record(
                 published_at=published_at.isoformat(timespec="seconds"),
                 lease_expires_at=(published_at + lease_ttl).isoformat(timespec="seconds"),
             )
-            if lifecycle_state in {"active", "relaunching"}
+            if lifecycle_state == "active"
             else None
         ),
         gateway=None,
@@ -1067,14 +1067,13 @@ def test_cleanup_does_not_infer_absence_from_failed_owner_probe(
     assert current_tmux_socket_path() is None
 
 
-@pytest.mark.parametrize("state", ["active", "relaunching"])
 def test_registry_cleanup_preserves_fresh_record_without_owner_liveness_authority(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A foreign owner or an in-progress relaunch cannot justify liveness removal."""
+    """A foreign owner cannot justify liveness removal."""
 
     monkeypatch.setenv(HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR, str(tmp_path / "registry"))
-    record = _sample_lifecycle_record(lifecycle_state=state)
+    record = _sample_lifecycle_record(lifecycle_state="active")
     record.terminal.socket_path = str(tmp_path / "peer.sock")
     published = publish_live_agent_record(record)
 
@@ -1096,7 +1095,6 @@ def test_registry_cleanup_preserves_fresh_record_without_owner_liveness_authorit
 
     assert result.removed_agent_ids == ()
     assert result.preserved_agent_ids == (published.agent_id,)
-    expected = "unavailable" if state == "active" else "relaunching"
-    assert expected in result.actions[0].reason
+    assert "unavailable" in result.actions[0].reason
     assert published.agent_id == result.actions[0].agent_id
     assert (result.actions[0].path / "record.json").is_file()

@@ -575,7 +575,7 @@ def test_gateway_death_leaves_only_persisted_evidence(socket_root: Path) -> None
     state = _invoke(*scope, "state")
     assert state["identity"]["agent_id"] == saved["agent_id"]
     assert manifest.is_file()
-    relaunched = _invoke(*scope, "relaunch")
+    relaunched = _invoke(*scope, "restart")
     assert relaunched["success"], relaunched["detail"]
     assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
     assert _invoke(*scope, "stop")["success"]
@@ -604,14 +604,14 @@ def test_full_relaunch_retires_listener_when_successor_start_fails(
     try:
         with monkeypatch.context() as patch:
             patch.setattr(RuntimeSessionController, "_start_gateway", refuse_successor)
-            result = _invoke(*scope, "relaunch", "--full")
+            result = _invoke(*scope, "restart", "--full")
         assert not result["success"] and "Successor listener" in result["detail"]
         successor = json.loads(manifest.read_text())
         assert successor["registry_generation_id"] != original["registry_generation_id"]
         assert successor["gateway_mode"] == "managed"
         blocked = CliRunner().invoke(cli, [*scope, "memory", "memo", "show"])
         assert blocked.exit_code != 0 and "gateway_dead" in blocked.output
-        assert _invoke(*scope, "relaunch")["success"]
+        assert _invoke(*scope, "restart")["success"]
         assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
     finally:
         _invoke(*scope, "stop")
@@ -717,7 +717,7 @@ def test_relaunch_recovers_only_the_original_registration(
                     f"{saved['tmux']['session_name']}:{first['gateway_tmux_window_index']}",
                 ]
             ).require_success()
-            assert _invoke(*scope, "relaunch")["success"]
+            assert _invoke(*scope, "restart")["success"]
             assert gateway_access_for_manifest(manifest).require_self_registration() == original
             assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
             assert "binding" in calls
@@ -731,9 +731,9 @@ def test_relaunch_recovers_only_the_original_registration(
                         f"{saved['tmux']['session_name']}:{status['gateway_tmux_window_index']}",
                     ]
                 ).require_success()
-                assert _invoke(*scope, "relaunch")["success"]
+                assert _invoke(*scope, "restart")["success"]
             else:
-                assert _invoke(*scope, "relaunch", "--full")["success"]
+                assert _invoke(*scope, "restart", "--full")["success"]
             replacement = gateway_access_for_manifest(manifest).require_self_registration()
             assert (
                 replacement.generation_id != original.generation_id
@@ -858,10 +858,8 @@ def test_stopped_relaunch_reuses_new_socket_after_profile_edit(socket_root: Path
         assert binding["server_allow_start"] is True
         selector = ("agents", "single", "--agent-id", launch["agent_id"])
         result = _launch(
-            "--agent-id",
-            launch["agent_id"],
-            "--force",
-            "clean",
+            "--name",
+            "missing-socket-check",
             "--tmux-server",
             "socket",
             "--tmux-socket-path",
@@ -885,7 +883,7 @@ def test_stopped_relaunch_reuses_new_socket_after_profile_edit(socket_root: Path
             "--tmux-socket-path",
             sibling.socket_path,
         )
-        assert _invoke(*selector, "relaunch")["success"]
+        assert _invoke(*selector, "start")["success"]
         relaunched_binding = json.loads(manifest.read_text())["tmux"]
         assert relaunched_binding["socket_path"] == str(socket_path)
         assert TmuxServer(socket_path).list_sessions() == {relaunched_binding["session_name"]}
@@ -920,21 +918,19 @@ def test_existing_only_wins_one_birth_and_cannot_restart_server(socket_root: Pat
     result = _launch(
         "--agent-id",
         launch["agent_id"],
-        "--force",
-        "clean",
         "--tmux-server",
         "socket",
         "--tmux-socket-path",
         str(socket),
     )
     assert result.exit_code != 0
-    assert "would stop the existing-only tmux server" in result.output
+    assert "already exists" in result.output or "remove --force --purge" in result.output
     assert server.list_sessions() == {"owned"}
 
     selector = ("agents", "single", "--agent-id", launch["agent_id"])
     assert _invoke(*selector, "stop")["success"]
     _wait_for_server_exit(socket)
-    revived = CliRunner().invoke(cli, ["--print-json", *selector, "relaunch"])
+    revived = CliRunner().invoke(cli, ["--print-json", *selector, "start"])
     assert "startup" in revived.output or "unavailable" in revived.output
     _wait_for_server_exit(socket)
     persisted = json.loads(manifest.read_text())["tmux"]

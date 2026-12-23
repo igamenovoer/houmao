@@ -12,15 +12,15 @@ houmao-mgr agents single --agent-id "$agent_id" state
 
 The manager, authenticated gateway, and AG-UI use the same prompt reservation. The service reports the bound native session, its current incarnation, readiness, and an active request when it can verify one. Gateway request state distinguishes accepted work, native transport handoff, and a settled turn. The stdio endpoint stays private.
 
-Houmao sends ordinary text over ACP. Choose the model and permission posture before starting or relaunching. Unattended launch requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native mode. On fresh and exact resumed startup, the owner verifies the selected ACP mode. Kimi calls `manual` permission `default` in ACP. If Kimi asks for a human approval, a plan decision, or a question answer, the owner declines it. The owner advertises an empty client capability set, which keeps filesystem and terminal work with the native process.
+Houmao sends ordinary text over ACP. Choose the model and permission posture before creating, launching, rebuilding, starting, or restarting. Unattended launch requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native mode. On fresh and exact resumed startup, the owner verifies the selected ACP mode. Kimi calls `manual` permission `default` in ACP. If Kimi asks for a human approval, a plan decision, or a question answer, the owner declines it. The owner advertises an empty client capability set, which keeps filesystem and terminal work with the native process.
 
 ## Exact Continuation
 
-A failed gateway limits the managed agent to saved observations until relaunch. Interrupt targets the current request through the exact owner. Stop closes the owned process. Relaunch creates a new service incarnation and checks the saved Kimi session in the current private home and workspace before resuming it.
+A failed gateway limits the managed agent to saved observations until `agents single ... restart`. Interrupt targets the current request through the exact owner. `stop` closes the owned process. `start` (from `stopped`) or `restart` (from `active`) creates a new service incarnation and checks the saved Kimi session in the current private home and workspace before resuming it.
 
 ```bash
 houmao-mgr agents single --agent-id "$agent_id" stop
-houmao-mgr agents single --agent-id "$agent_id" relaunch \
+houmao-mgr agents single --agent-id "$agent_id" start \
   --chat-session-mode exact --chat-session-id "$native_session_id"
 ```
 

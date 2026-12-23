@@ -130,7 +130,7 @@ permissions:
 
 Use `as_is` with an explicit `ask` to select native approvals. Headless fails closed when a native request needs an interactive answerer. DSH Web can present approval requests in the browser. [DSH Web](dsh-web.md)
 
-Remove any authored `hmr` entry, including `hmr: false`. Houmao reserves HMR to control when native settings take effect. Run a supported home refresh or relaunch to activate changes.
+Remove any authored `hmr` entry, including `hmr: false`. Houmao reserves HMR to control when native settings take effect. Run a supported home refresh or `agents single ... restart` to activate changes.
 
 Prompt provenance records the SHA-256 digest of the complete effective launch prompt. The private role file retains the literal bytes, while public metadata contains no prompt or key values. Rebuilding with an empty prompt replaces the old managed role file, and the companion registers no stale section. The companion and starter setup ship as package resources; provider launch requires no JavaScript build or package installation. DSH's built-in system sections, working-directory project instructions, and tool schemas remain native inputs alongside the additive Houmao section.
 

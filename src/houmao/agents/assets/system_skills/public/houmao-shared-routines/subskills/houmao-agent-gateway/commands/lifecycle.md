@@ -18,9 +18,9 @@ Start with `houmao-mgr agents self state` and `houmao-mgr agents self capabiliti
 
 ```bash
 houmao-mgr agents single --agent-id "$AGENT_ID" gateway status
-houmao-mgr agents single --agent-id "$AGENT_ID" relaunch
+houmao-mgr agents single --agent-id "$AGENT_ID" restart
 ```
 
-A dead managed gateway leaves the agent's recorded state available. Ordinary control, email, memory, files, and services must wait for recovery. Relaunch verifies the native body and original CCCC registration before recovering the original signing generation. Use `relaunch --full` for a fresh generation. Live attach and detach return corrective help.
+A dead managed gateway leaves the agent's recorded state available. Ordinary control, email, memory, files, and services must wait for recovery. `restart` verifies the native body and original CCCC registration before recovering the original signing generation. Use `restart --full` for a fresh generation. Live attach and detach return corrective help.
 
-Supply `--plugins-config`, `--gateway-access-config`, and `--gateway-admin-seed` on `project agents launch` as required by the deployment.
+Supply `--plugins-config`, `--gateway-access-config`, and `--gateway-admin-seed` on `project agents create`, `project agents launch`, or `project agents rebuild` as required by the deployment.

@@ -11,7 +11,7 @@ The `OperatorPromptMode` determines how the agent interacts with the operator du
 | `as_is` | Applies supported authored values and uses the native baseline for omitted settings. |
 | `unattended` | Requires the most permissive supported native permission posture and disables routine approval prompts. |
 
-Houmao accepts an explicit permission setting in `unattended` when it resolves to the required value. A conflict fails before launch or before replacing an existing agent on relaunch. Select `as_is` for custom permission settings or native approvals. Native administrative rules, hard denials, and the selected execution owner still bound the agent's authority.
+Houmao accepts an explicit permission setting in `unattended` when it resolves to the required value. A conflict fails before `create`, `launch`, `rebuild`, `start`, or `restart`. Select `as_is` for custom permission settings or native approvals. Native administrative rules, hard denials, and the selected execution owner still bound the agent's authority.
 
 | Tool | Native Permission Fields | Required Unattended Values |
 |---|---|---|
@@ -148,7 +148,7 @@ Policy and role setup happen outside the conversation. Kimi `as_is` uses native 
 
 Kimi auto permission mode is the provider-native no-question posture: normal tool approvals are automatic and `AskUserQuestion` requests are denied so the agent must decide and continue. It does not bypass explicit Kimi hard-deny policies or user-configured deny rules.
 
-Unattended Kimi launches also pre-seed the provider workspace-trust record before provider start. Kimi Code 2.1.1 or later gates project-level MCP config behind per-workspace trust and otherwise opens a blocking "Trust this folder?" modal at TUI startup, which unattended mode cannot answer. The trust check is presence-only state in the provider home, so provider-start planning writes `$KIMI_CODE_HOME/workspace-trust/<workdir-key>` for the actual launch working directory on fresh headless starts, fresh TUI starts, and relaunches, repairs a missing or drifted record, and records the workspace key in launch provenance. `as_is` launches receive no pre-seed and keep Kimi's native trust interaction.
+Unattended Kimi launches also pre-seed the provider workspace-trust record before provider start. Kimi Code 2.1.1 or later gates project-level MCP config behind per-workspace trust and otherwise opens a blocking "Trust this folder?" modal at TUI startup, which unattended mode cannot answer. The trust check is presence-only state in the provider home, so provider-start planning writes `$KIMI_CODE_HOME/workspace-trust/<workdir-key>` for the actual launch working directory on fresh headless starts, fresh TUI starts, `start`, and `restart`, repairs a missing or drifted record, and records the workspace key in launch provenance. `as_is` launches receive no pre-seed and keep Kimi's native trust interaction.
 
 Kimi managed role delivery uses the `native_home_system_prompt` contract. Brain construction writes the complete composed prompt to `$KIMI_CODE_HOME/SYSTEM.md` as `${base_prompt}`, a blank line, and the effective Houmao prompt. Provider-start planning locks the home, checks and repairs those canonical bytes, records effective and rendered SHA-256 digests, and forces `KIMI_CODE_LEGACY_FLAG=0` after other environment layers.
 

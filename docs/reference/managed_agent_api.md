@@ -160,7 +160,7 @@ The gateway status route reads the selected listener. A managed launch starts it
 
 ```bash
 houmao-mgr agents single --agent-id "$AGENT_ID" state
-houmao-mgr agents single --agent-id "$AGENT_ID" relaunch
+houmao-mgr agents single --agent-id "$AGENT_ID" restart
 ```
 
 `GET /houmao/agents/{agent_ref}/gateway/tui/state` proxies the raw `HoumaoTerminalStateResponse` exposed by the live gateway tracker for a parser-backed TUI agent.

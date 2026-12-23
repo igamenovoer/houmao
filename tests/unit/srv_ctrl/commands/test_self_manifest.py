@@ -524,6 +524,7 @@ def test_detached_hermes_tool_resolves_from_real_daemon_child(
     """Resolve a real child of the saved process, including stock-started adoption."""
 
     path = _publish_manifest(tmp_path, backend)
+    monkeypatch.setenv(HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR, str(tmp_path / "registry"))
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path / "runtime" / "home")
     if inherited_locator:

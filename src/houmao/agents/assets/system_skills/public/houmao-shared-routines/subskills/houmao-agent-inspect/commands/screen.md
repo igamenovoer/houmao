@@ -41,5 +41,5 @@ If the recorded socket or exact target cannot be verified or reached, report tha
 
 - DO NOT use the caller's ambient tmux server for a selected agent.
 - DO NOT infer a live target from a stopped record's last session name or a similarly named session.
-- DO NOT start a server or relaunch the agent to inspect the pane.
+- DO NOT start a server or restart the agent to inspect the pane.
 - DO NOT use a headless supervisor pane as the primary source for managed turn state.

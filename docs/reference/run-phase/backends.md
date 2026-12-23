@@ -66,11 +66,11 @@ flowchart LR
 
 **Source:** `backends/local_interactive.py`
 
-The primary interactive backend for Claude Code and Kimi Code. The agent runs as a real interactive CLI process inside a tmux pane, preserving the tool's native user experience (colors, interactive prompts, streaming output). Codex `tui` defaults to `codex_app_server_tui`; legacy Codex `local_interactive` tracking is deprecated and planned for retirement, requiring `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` for new launches or relaunches while continuing to allow read-only inspection and `stop` on pre-existing instances with a retirement warning.
+The primary interactive backend for Claude Code and Kimi Code. The agent runs as a real interactive CLI process inside a tmux pane, preserving the tool's native user experience (colors, interactive prompts, streaming output). Codex `tui` defaults to `codex_app_server_tui`; legacy Codex `local_interactive` tracking is deprecated and planned for retirement, requiring `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` for new launches, `start`, or `restart` while continuing to allow read-only inspection and `stop` on pre-existing instances with a retirement warning.
 
 - **Session class:** `LocalInteractiveSession`
 - **Prompt delivery:** via tmux paste-buffer with bracketed paste and a separate final submit key.
-- **Relaunch continuation:** provider-native startup arguments are applied before respawning the TUI in tmux window `0`.
+- **`start` and `restart` continuation:** provider-native startup arguments are applied before spawning the TUI in tmux window `0`.
 - **Interrupt:** Escape is the primary interrupt/cancel key for maintained TUI providers, including Kimi Code.
 - **Role injection:** tool-dependent; see [Role Injection](role-injection.md).
 - **Use case:** development, debugging, and any workflow where direct interactive access to the agent is valuable.
@@ -87,7 +87,7 @@ Kimi local interactive support starts the interactive `kimi` TUI under backend `
 - **Update suppression:** managed Kimi TUI launches set `KIMI_CODE_NO_AUTO_UPDATE=1` so startup does not stop on the interactive update preflight.
 - **Managed skills:** Houmao does not add managed `--skills-dir` arguments to Kimi TUI launches. The maintained `--skills-dir <KIMI_CODE_HOME>/skills` projection remains Kimi headless prompt-mode behavior.
 - **Permission mode**. Unattended startup requires Kimi's native `auto` and pre-seeds the workspace-trust record. With `as_is`, set `tool_params.permission_mode` to `auto`, `yolo`, or `manual` where the selected run mode supports it, or omit the field to use the native setting. The private `config.toml` records the resolved mode. Houmao passes native `--auto` or `--yolo` flags where applicable.
-- **Relaunch continuation:** `tool_last_or_new` maps to `kimi --continue`; `exact` maps to `kimi --session <session_id>`. The runtime never uses bare `kimi --session` for managed relaunch because that opens Kimi's interactive picker.
+- **`start` and `restart` continuation:** `tool_last_or_new` maps to `kimi --continue`; `exact` maps to `kimi --session <session_id>`. The runtime never uses bare `kimi --session` for managed `start` or `restart` because that opens Kimi's interactive picker.
 - **Resume behavior:** Kimi Code 2.1.1 or later accepts `--auto` or `--yolo` with `--continue` or `--session <session_id>`. Houmao verifies `SYSTEM.md` before startup and preserves the exact session and configured model. An explicit `manual` mode requires a fresh TUI chat because Kimi restores saved permission on continuation and exposes no manual CLI switch.
 
 ### claude_headless
@@ -178,7 +178,7 @@ Default backend for Codex `tui` mode on Codex CLI `0.170.0` or later. A detached
 - **Session class:** `CodexAppServerTuiSession` (persisted state: `CodexAppServerTuiSessionState`)
 - **Control and observation:** prompt delivery, interruption, live turn activity, and usage attribution (`codex-native-turn.json`) run exclusively over the owned app-server RPC connection (`source="tui_native"`). `terminal_attachment` (`attached`, `detached`, or `unverified`) is tracked independently of `connection_ready`. Parser-only operations (`send_keys`, `/v1/tui/*` parser routes, and parser timing overrides) are unsupported.
 - **Human coexistence and approvals:** persistent thread subscription tracks external human turns started in tmux and refuses managed `turn/start` while busy. `as_is` mode keeps supported approval and user-input requests pending for the human in tmux (`approval_pending=true`, `activity_phase="awaiting_permission"`, cleared on `serverRequest/resolved`); `unattended` mode enforces `approvalPolicy="never"` and `sandbox="danger-full-access"`.
-- **Relaunch and stop:** exact continuation verifies the saved thread, rollout, private home, and workspace before resuming in a fresh owner incarnation and tmux pane; explicit `stop` terminates both the app-server owner (with adopted descendants) and the managed tmux session. [Codex App-Server Service and Structured TUI](codex-app-server-service.md)
+- **`start`, `restart`, and `stop`:** exact continuation verifies the saved thread, rollout, private home, and workspace before resuming in a fresh owner incarnation and tmux pane; explicit `stop` terminates both the app-server owner (with adopted descendants) and the managed tmux session. [Codex App-Server Service and Structured TUI](codex-app-server-service.md)
 
 ### cao_rest (legacy/internal)
 
@@ -212,9 +212,9 @@ This base class manages:
 
 This shared infrastructure ensures consistent behavior across headless backends for concerns like process lifecycle, output buffering, and session persistence.
 
-## Relaunch Chat-Session Mapping
+## `start` and `restart` Chat-Session Mapping
 
-Tmux-backed relaunch accepts a relaunch-only chat-session selector. It does not affect first launch and is distinct from gateway prompt-control chat-session selectors.
+`agents single ... start`, `agents single ... restart`, and `agents self restart` accept a `--chat-session-mode` selector. Stored profile restart chat-session policy does not apply to first launch or to the initial `start` of a freshly `create`d agent (`has_started = false`) unless passed explicitly, and it is distinct from gateway prompt-control chat-session selectors.
 
 | Tool | Local interactive latest | Local interactive exact | Native headless latest | Native headless exact |
 | --- | --- | --- | --- | --- |
@@ -223,7 +223,7 @@ Tmux-backed relaunch accepts a relaunch-only chat-session selector. It does not 
 | Kimi Code | `kimi --continue` | `kimi --session <session_id>` | `kimi --continue -p <prompt>` | `kimi --session <session_id> -p <prompt>` |
 | DSH | Unsupported | Unsupported | Unsupported | Unsupported |
 
-When the relaunch selector is omitted, the runtime uses `new` and starts a fresh provider chat. For `codex_app_server_tui`, relaunch supports `new` and `exact` (verified thread resume on a fresh owner incarnation and tmux pane) rather than `tool_last_or_new`; legacy Codex `local_interactive` relaunch requires `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1`. When a local interactive relaunch resumes an existing provider chat, bootstrap-message role injection is not replayed into that chat.
+When the chat-session selector is omitted (and no stored profile policy applies, or on initial `start` with `has_started = false`), the runtime uses `new` and starts a fresh provider chat. For `codex_app_server_tui`, `start` and `restart` support `new` and `exact` (verified thread resume on a fresh owner incarnation and tmux pane) rather than `tool_last_or_new`; legacy Codex `local_interactive` `start` and `restart` require `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1`. When a local interactive `start` or `restart` resumes an existing provider chat, bootstrap-message role injection is not replayed into that chat.
 
 ## InteractiveSession protocol
 

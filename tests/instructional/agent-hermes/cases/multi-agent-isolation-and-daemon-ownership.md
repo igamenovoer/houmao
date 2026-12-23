@@ -68,7 +68,7 @@ jq -e -s '.[0].native_state == .[1].native_state' \
   "$CASE_EVIDENCE/b-native.json" "$CASE_EVIDENCE/b-after-a-stop.json" >/dev/null
 
 pixi run python "$LAB" manager --run-dir "$RUN_ISO_A" -- \
-  relaunch --chat-session-mode exact --chat-session-id "$SID_A" > "$CASE_EVIDENCE/a-relaunch.json"
+  start --chat-session-mode exact --chat-session-id "$SID_A" > "$CASE_EVIDENCE/a-relaunch.json"
 pixi run python "$FIXTURE" check --run-dir "$RUN_ISO_A" --live > "$CASE_EVIDENCE/a-native-resumed.json"
 jq -e -s '
   .[0].native_state as $a | .[1].native_state as $b |
@@ -88,7 +88,7 @@ OWNER_REGISTRY="$HOUMAO_TEST_HERMES_OWNER_ROOT/fixture-owner/registry"
 for slot in a b; do
   run_dir="$(jq -er '.run_dir' "$CASE_EVIDENCE/$slot-prepare.json")"
   pixi run python "$FIXTURE" stop --run-dir "$run_dir" > "$CASE_EVIDENCE/$slot-final-stop.json"
-  pixi run python "$LAB" manager --run-dir "$run_dir" -- cleanup session \
+  pixi run python "$LAB" manager --run-dir "$run_dir" -- remove \
     > "$CASE_EVIDENCE/$slot-session-cleanup.json"
   HOUMAO_GLOBAL_REGISTRY_DIR="$OWNER_REGISTRY" HOUMAO_HERMES_INSTALLATION_ROOT="$HOUMAO_TEST_HERMES_OWNER_ROOT" \
     "$HOUMAO_MGR" --print-json admin cleanup runtime builds --runtime-root "$OWNER_RUNTIME" --dry-run \

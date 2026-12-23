@@ -76,7 +76,7 @@ profile:
 controller:
   controller_id: houmao-operator
   authority: sudo_policy
-  operations: [describe, launch, state, inspect, capture, resume, prompt, interrupt, stop, relaunch, home, status, refresh_check, refresh]
+  operations: [describe, create, launch, rebuild, state, inspect, capture, resume, prompt, interrupt, start, stop, restart, remove, home, status, refresh_check, refresh]
   project_roots: [/srv/alice/project]
 uid: 1001
 gid: 1001
@@ -107,14 +107,14 @@ houmao-mgr agents single --agent-id <id> state
 houmao-mgr agents single --agent-id <id> home
 houmao-mgr agents single --agent-id <id> refresh --check
 houmao-mgr agents single --agent-id <id> refresh
-houmao-mgr agents single --agent-id <id> relaunch
+houmao-mgr agents single --agent-id <id> restart
 ```
 
 The owner resolves the project, selected source, working directory, credentials, home, and runtime artifacts before birth. The profile's project root supplies the target project when no explicit project directory is given. Explicit project/workdir selectors are target-context paths; caller-side existence is not required. Missing target assets fail without using caller-local substitutes.
 
 Later commands resolve the operator's saved execution locator and re-enter the captured owner route. They do not open foreign manifests locally or reinterpret an owner-loopback gateway port on the operator host. Owner inspection reports current lifecycle and generation before mutation admission; a changed generation causes a conflict. An unavailable, revoked, or incompatible route reports an error without local or default-server fallback.
 
-Home/status inspection stays read-only and returns context-qualified paths. Native refresh retains its existing contract: it never restarts an agent or regenerates launch-profile-derived prompt/configuration materials. Restarts use relaunch. See [native agent home refresh](native-refresh.md) for native-tool behavior.
+Home/status inspection stays read-only and returns context-qualified paths. Native refresh retains its existing contract: it never restarts an agent or regenerates launch-profile-derived prompt/configuration materials. Restarts use `agents single ... restart`. See [native agent home refresh](native-refresh.md) for native-tool behavior.
 
 ## Locators and Recovery
 
@@ -145,9 +145,9 @@ Each transport sends one versioned JSON request over stdin and receives one corr
 | `rejected`, `admitted: false` | The request did not enter runtime mutation | Correct the reported prerequisite or admission error |
 | `indeterminate`, `admitted: null` or `true` | The result was lost or incomplete after mutation may have begun | Inspect the owner before a deliberate follow-up |
 
-Timeout, disconnection, oversized output, and uncorrelated responses do not establish that an owner operation stopped or rolled back. Houmao never automatically replays a mutation, relaunches a second agent to repair publication, or retries against a local namesake. Correlation and target information support explicit reconciliation.
+Timeout, disconnection, oversized output, and uncorrelated responses do not establish that an owner operation stopped or rolled back. Houmao never automatically replays a mutation, starts a second agent to repair publication, or retries against a local namesake. Correlation and target information support explicit reconciliation.
 
-Initial transport operations are finite launch, describe/state, inspect/capture, resume, prompt, interrupt, stop, relaunch, home/status, refresh check/refresh, and supported finite gateway/cleanup operations. Backend capability still applies. Interactive terminal attach, unbounded watch/event streaming, unsupported container runtimes, nested multi-hop execution, automatic asset deployment, and cross-context migration return explicit unsupported outcomes.
+Initial transport operations are finite `create`, `launch`, `rebuild`, `describe`/`state`, `inspect`/`capture`, `resume`, `prompt`, `interrupt`, `start`, `stop`, `restart`, `remove`, `home`/`status`, `refresh check`/`refresh`, and supported finite gateway/cleanup (`logs`/`mailbox`) operations. On delegated `create`, the operator publishes an `ExecutorAgentLocatorV1` cleanly even when `native_surface` is `null`. Backend capability still applies. Interactive terminal attach, unbounded watch/event streaming, unsupported container runtimes, nested multi-hop execution, automatic asset deployment, and cross-context migration return explicit unsupported outcomes.
 
 ## Tmux Authority
 
@@ -155,7 +155,7 @@ Owner-side launch, reconstruction, gateway access, discovery, and teardown use a
 
 A launch that selects `houmao-default` uses a dedicated tmux server shared by the execution owner's projects. The first eligible launch publishes a versioned `tmux-default-<owner-key>/record.json` in the owner's effective shared registry. The owner key identifies the host or container socket domain and effective UID. The record contains the absolute socket under the owner's private `/tmp/houmao-tmux-<uid>` namespace. Separate empty registries for the same owner derive the same address.
 
-The first session starts the server lazily. Later launches reuse that address, including after tmux exits when its last session closes. Profile authoring, inspection, and agent cleanup leave the default record untouched. If the existing record or socket is unsafe, the launch reports the selected address or record path for diagnosis. An admitted executor's fixed socket still constrains the selection. Relaunch uses the concrete address and startup permission saved with the agent.
+The first session starts the server lazily. Later launches reuse that address, including after tmux exits when its last session closes. Profile authoring, inspection, and agent removal leave the default record untouched. If the existing record or socket is unsafe, the launch reports the selected address or record path for diagnosis. An admitted executor's fixed socket still constrains the selection. `start` and `restart` use the concrete address and startup permission saved with the agent.
 
 Delegated launches pass gateway settings to the execution owner. The owner opens the selected access configuration in its own context. Signed gateway permission grants access to its selected operation. [Gateway Access and Remote Deployment](../gateway/operations/access.md)
 
@@ -179,7 +179,7 @@ The tests create temporary accounts, a validated temporary sudoers rule, isolate
 
 The native owner suite also passed both DSH execution cases on 2026-11-17: ACP through restricted sudo and Web through the fixture-owned SSH daemon, using DSH `0.2.2-rc.3`. Each case prepares the maintained agent fixture as the target owner with explicit `cloud-api`, model `controlled`, context window `8192`, maximum output tokens `128`, reasoning disabled, and an external synthetic credential file targeting a controlled local Messages endpoint. It does not contact a production model provider.
 
-Both native cases launch two agents under the same owner/profile with separate homes and distinct generated Ed25519 private-key references. The existing adapter auth-file projection selects each agent's key. Digest checks confirm that refreshing, stopping, and relaunching the first agent preserve both key selections, the sibling's generation, and the sibling's session. The tests verify actual owner UID/GID and manifest ownership, target-only project access, model prompting, home/state, refresh, interrupt, stop, relaunch, and state reconstruction. A same-name session on the operator's separate server remains available.
+Both native cases launch two agents under the same owner/profile with separate homes and distinct generated Ed25519 private-key references. The existing adapter auth-file projection selects each agent's key. Digest checks confirm that refreshing, stopping, and starting or restarting the first agent preserve both key selections, the sibling's generation, and the sibling's session. The tests verify actual owner UID/GID and manifest ownership, target-only project access, model prompting, home/state, refresh, interrupt, stop, start, restart, and state reconstruction. A same-name session on the operator's separate server remains available.
 
 Reproduce native qualification with explicit installed executables:
 

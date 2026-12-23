@@ -44,11 +44,11 @@ To observe when an addressed CCCC message reaches the model through a command re
 
 ## Exact Resume and Teardown
 
-A failed gateway limits the managed agent to saved observations until relaunch. `interrupt` targets the current managed turn on the recorded thread. Explicit `stop` terminates the owned app-server process and its adopted descendants, and in `codex_app_server_tui` mode removes the managed tmux session while retaining the saved thread metadata. Exact relaunch establishes a new owner incarnation (and a fresh tmux Codex TUI pane in `codex_app_server_tui` mode) after verifying the saved native thread, private home, rollout, and workspace; if verification fails, relaunch fails without creating a replacement thread.
+A failed gateway limits the managed agent to saved observations until `agents single ... restart`. `interrupt` targets the current managed turn on the recorded thread. Explicit `stop` terminates the owned app-server process and its adopted descendants, and in `codex_app_server_tui` mode removes the managed tmux session while retaining the saved thread metadata. Exact continuation via `start` (from `stopped`) or `restart` (from `active`) establishes a new owner incarnation (and a fresh tmux Codex TUI pane in `codex_app_server_tui` mode) after verifying the saved native thread, private home, rollout, and workspace; if verification fails, the command fails without creating a replacement thread.
 
 ```bash
 houmao-mgr agents single --agent-id "$agent_id" stop
-houmao-mgr agents single --agent-id "$agent_id" relaunch \
+houmao-mgr agents single --agent-id "$agent_id" start \
   --chat-session-mode exact --chat-session-id "$native_thread_id"
 ```
 

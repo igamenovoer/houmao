@@ -75,11 +75,11 @@ cp "$RUN_SVC/workdir/summary.txt" "$CASE_EVIDENCE/summary-after-turn2.txt"
 export NATIVE_SID="$(jq -er '.acp_bindings[-1].native_session_id' "$CASE_EVIDENCE/home-snapshot-turn2.json")"
 
 pixi run python "$LAB" manager --run-dir "$RUN_SVC" --allow-error -- \
-  relaunch --chat-session-mode exact --chat-session-id "nonexistent-session-id-999" \
+  restart --chat-session-mode exact --chat-session-id "nonexistent-session-id-999" \
   > "$CASE_EVIDENCE/negative-stale-relaunch.json"
 
 pixi run python "$LAB" manager --run-dir "$RUN_SVC" -- \
-  relaunch --chat-session-mode exact --chat-session-id "$NATIVE_SID" \
+  restart --chat-session-mode exact --chat-session-id "$NATIVE_SID" \
   > "$CASE_EVIDENCE/relaunch-exact.json"
 pixi run python "$LAB" inspect-home --run-dir "$RUN_SVC" > "$CASE_EVIDENCE/home-snapshot-relaunch.json"
 

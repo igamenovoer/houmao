@@ -63,7 +63,7 @@ Project profiles may store:
 - headless live pane display: `--headless-display-style plain|json|fancy`, `--headless-display-detail concise|detail`
 - tmux server: `--tmux-server` and, for `socket`, `--tmux-socket-path`
 - gateway posture: `--no-gateway`, `--gateway-port`
-- relaunch chat-session policy: `--relaunch-chat-session-mode new|tool_last_or_new|exact` and `--relaunch-chat-session-id <id>` (when `exact`)
+- restart chat-session policy: `--relaunch-chat-session-mode new|tool_last_or_new|exact` and `--relaunch-chat-session-id <id>` (when `exact`); applies to subsequent `start`/`restart` calls, not first launch or the initial `start` of a `create`d agent
 - managed prompt header (`MANAGED_PROMPT_HEADER_VERSION = 2`, including `<memo_cue>`): `--managed-header`, `--no-managed-header`, repeatable `--managed-header-section SECTION=enabled|disabled`
 - prompt overlay: `--prompt-overlay-mode append|replace`, `--prompt-overlay-text`, `--prompt-overlay-file`
 - gateway mail-notifier default: `--gateway-mail-notifier-appendix-text`

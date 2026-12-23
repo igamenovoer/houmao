@@ -125,13 +125,13 @@ Runtime-managed sessions are centered on one runtime-owned session root:
 <runtime-root>/sessions/<backend>/<session-id>/
 ```
 
-The session manifest records the agent's identity, effective launch metadata, and bindings to its runtime resources. `agents self identity` verifies ownership and reads the identity from this record. Queries for current state, turns, and mailbox contents use the live or persisted runtime sources named by the manifest. Launch and relaunch resolve inputs from the agent definition directory.
+The session manifest records the agent's identity, effective launch metadata, and bindings to its runtime resources. `agents self identity` verifies ownership and reads the identity from this record. Queries for current state, turns, and mailbox contents use the live or persisted runtime sources named by the manifest. `create`, `launch`, `rebuild`, `start`, and `restart` resolve inputs from the agent definition directory.
 
 | Path pattern | Created by | Later written by | Purpose | Contract level | Cleanup notes |
 | --- | --- | --- | --- | --- | --- |
-| `<runtime-root>/sessions/<backend>/<session-id>/` | start/resume runtime flow | runtime and gateway helpers | Durable directory envelope for one runtime-managed session | Stable path family | Do not delete while the session is live; `houmao-mgr agents single --agent-id <id> cleanup session` and `houmao-mgr admin cleanup runtime sessions` remove only stopped or otherwise malformed envelopes |
-| `<session-root>/manifest.json` | `persist_manifest()` | runtime manifest persistence | Active identity, effective metadata, and runtime authority for queries and control | Stable operator-facing artifact | Treat as durable state |
-| `<session-root>/launch-environment-<id>.json` | launch or relaunch | runtime launch publication | Private effective environment for the committed runtime generation | Internal artifact with owner-only access | Preserve while the session manifest references it |
+| `<runtime-root>/sessions/<backend>/<session-id>/` | create/launch/resume runtime flow | runtime and gateway helpers | Durable directory envelope for one runtime-managed session | Stable path family | Do not delete while the session is live; `houmao-mgr agents single --agent-id <id> remove` (with `--force` for live or broken active sessions) and `houmao-mgr admin cleanup runtime sessions` remove session envelopes |
+| `<session-root>/manifest.json` | `persist_manifest()` | runtime manifest persistence | Active or prepared (`has_started = false`) identity, effective metadata, and runtime authority for queries and control | Stable operator-facing artifact | Treat as durable state |
+| `<session-root>/launch-environment-<id>.json` | launch, `start`, or `restart` | runtime launch publication | Private effective environment for the committed runtime generation | Internal artifact with owner-only access | Preserve while the session manifest references it |
 | `<session-root>/manifest.turn-artifacts/<turn-id>/.dispatch-permission.json` | immediate native headless dispatch | request cancellation/expiry and native execution validation | Private payload-free request fence carrying expiry and execution/origin identity, checked immediately before provider launch | Internal execution artifact, not a message inbox or delivery receipt | A revoked, expired, superseded, or orphaned grant cannot authorize replay |
 | `<session-root>/usage/records.sqlite3` | shared usage service | bound native collectors, shared headless finalization, and recovery | Independent usage ledger, staged observations, collection boundaries/checkpoints, provider-turn associations, and immutable finalized history | Stable path family, implementation-owned current schema | Preserve while accounting history or resumable cursors are required; independent of gateway queue storage and gateway process lifetime |
 | `<session-root>/mailbox-secrets/` | Stalwart mailbox bootstrap or resume for Stalwart-backed sessions | runtime mailbox helpers | Session-local secret-material directory keyed by `credential_ref` | Stable path family, secret-bearing contents remain opaque | Remove only after the session is stopped and no direct or gateway-backed mailbox work depends on it; `houmao-mgr agents single --agent-id <id> cleanup mailbox` exists for that exact scope |
@@ -210,14 +210,14 @@ The live tmux session publishes `HOUMAO_AGENT_MEMORY_DIR`, `HOUMAO_AGENT_MEMO_FI
 ## Contract Boundaries
 
 - `manifest.json` is the durable runtime record for resume and control.
-- `manifest.json` is also the supported durable authority for attach and relaunch on tmux-backed sessions.
+- `manifest.json` is also the supported durable authority for `rebuild`, `start`, and `restart` on tmux-backed sessions.
 - `manifest.json` stays secret-free for Stalwart-backed sessions and persists `credential_ref` instead of inline mailbox secrets.
 - `manifest.json` may persist `launch_policy_provenance` when the session was built for unattended mode, and the nested redacted `launch_plan` may carry the same typed provenance for diagnostics.
 - `<runtime-root>/loop-runs/pairwise-v2/<run-id>/record.json` is the durable runtime-owned recovery record for one accepted logical legacy pairwise-v2 run.
 - `<runtime-root>/loop-runs/pairwise-v2/<run-id>/events.jsonl` is append-only legacy recovery history, not the authoritative latest record.
 - Runtime-owned Stalwart credential material lives under the runtime root, while one session-local materialized copy lives under the session root when needed.
 - `gateway/attach.json` is internal bootstrap state, used by managed startup.
-- `gateway/gateway_manifest.json` is derived outward-facing bookkeeping, not the authoritative input for attach or relaunch behavior.
+- `gateway/gateway_manifest.json` is derived outward-facing bookkeeping, not the authoritative input for `start` or `restart` behavior.
 - The gateway subtree belongs to the same logical runtime-managed session, but not every file under it has the same stability promise.
 Important boundary: Houmao owns path selection, fixed memo creation, page-directory creation, manifest/env publication, inspection visibility, and page-scoped memory operations. Houmao does not generate, refresh, inspect, or remove page links inside `houmao-memo.md`, and does not define arbitrary file taxonomies or metadata sidecars inside `pages/`.
 

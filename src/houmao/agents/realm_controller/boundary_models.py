@@ -443,6 +443,7 @@ class SessionManifestRuntimeSectionV1(_StrictBoundaryModel):
     agent_pid: int | None = None
     registry_generation_id: str | None = None
     registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime"
+    has_started: bool = True
 
     @field_validator(
         "session_id",
@@ -740,6 +741,12 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
         provenance = self.launch_policy_provenance or self.launch_plan.launch_policy_provenance
         return provenance.detected_tool_version.strip() if provenance is not None else None
 
+    @property
+    def is_prepared_backend_state(self) -> bool:
+        """Return whether this manifest holds non-live prepared backend state."""
+
+        return self.backend_state.get("prepared") is True
+
     @field_validator("gateway_admin_seed", mode="before")
     @classmethod
     def _parse_gateway_admin_seed(cls, value: object) -> object:
@@ -780,6 +787,10 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
             raise ValueError("launch_plan.tool must match manifest tool")
         if self.launch_plan.mode != self.mode:
             raise ValueError("launch_plan.mode must match manifest mode")
+        if not self.runtime.has_started and self.native_surface is not None:
+            raise ValueError(
+                "prepared manifests with runtime.has_started=False must omit native_surface"
+            )
         if self.native_surface is not None and self.native_surface.kind != human_surface_for_mode(
             self.mode
         ):
@@ -787,35 +798,44 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
         if self.mode == "web":
             surface = self.native_surface
             identity = self.backend_state.get("web_identity")
-            if not isinstance(surface, WebNativeSurfaceV1) or not isinstance(identity, dict):
-                raise ValueError(
-                    "Web mode requires a verified native Web surface and execution identity"
+            if not self.runtime.has_started or self.is_prepared_backend_state:
+                if surface is not None or identity is not None:
+                    raise ValueError(
+                        "prepared Web manifests must omit native_surface and web_identity"
+                    )
+            else:
+                if not isinstance(surface, WebNativeSurfaceV1) or not isinstance(identity, dict):
+                    raise ValueError(
+                        "Web mode requires a verified native Web surface and execution identity"
+                    )
+                required = (
+                    "agent_id",
+                    "runtime_session_id",
+                    "generation",
+                    "host_incarnation",
+                    "native_session_id",
+                    "agent_incarnation",
                 )
-            required = (
-                "agent_id",
-                "runtime_session_id",
-                "generation",
-                "host_incarnation",
-                "native_session_id",
-                "agent_incarnation",
-            )
-            if (
-                type(identity.get("protocol_version")) is not int
-                or identity.get("protocol_version") != 1
-                or any(
-                    not isinstance(identity.get(key), str) or not identity[key] for key in required
-                )
-            ):
-                raise ValueError("Web mode requires a complete versioned execution identity")
-            if (
-                self.backend_state.get("origin") != surface.origin
-                or self.backend_state.get("browser_url") != surface.origin
-                or identity["native_session_id"] != surface.native_session_id
-                or identity["agent_id"] != self.agent_id
-                or identity["runtime_session_id"] != self.runtime.session_id
-                or identity["generation"] != self.registry_generation_id
-            ):
-                raise ValueError("native Web identity differs from manifest execution authority")
+                if (
+                    type(identity.get("protocol_version")) is not int
+                    or identity.get("protocol_version") != 1
+                    or any(
+                        not isinstance(identity.get(key), str) or not identity[key]
+                        for key in required
+                    )
+                ):
+                    raise ValueError("Web mode requires a complete versioned execution identity")
+                if (
+                    self.backend_state.get("origin") != surface.origin
+                    or self.backend_state.get("browser_url") != surface.origin
+                    or identity["native_session_id"] != surface.native_session_id
+                    or identity["agent_id"] != self.agent_id
+                    or identity["runtime_session_id"] != self.runtime.session_id
+                    or identity["generation"] != self.registry_generation_id
+                ):
+                    raise ValueError(
+                        "native Web identity differs from manifest execution authority"
+                    )
             if self.interactive is not None and (
                 self.interactive.terminal_id is not None
                 or self.interactive.parsing_mode is not None
@@ -916,7 +936,10 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
                     "Web and service manifests omit terminal/headless backend sections"
                 )
             if self.backend == "codex_app_server":
-                self._validate_codex_service_state()
+                if not self.runtime.has_started or self.is_prepared_backend_state:
+                    self._validate_prepared_codex_service_state()
+                else:
+                    self._validate_codex_service_state()
         elif self.backend == "codex_app_server_tui":
             if any(
                 section is not None
@@ -980,6 +1003,24 @@ class SessionManifestPayloadV4(_StrictBoundaryModel):
                     "headless/local_interactive/cao must be omitted for backend=houmao_server_rest"
                 )
         return self
+
+    def _validate_prepared_codex_service_state(self) -> None:
+        """Validate non-live prepared Codex app-server state before first start."""
+
+        if (
+            self.tmux is None
+            or self.tmux.primary_window_role != "supervisor_logs"
+            or self.backend_state.get("tmux_session_name") != self.tmux.session_name
+            or self.backend_state.get("working_directory") != self.working_directory
+            or self.backend_state.get("working_directory") != self.launch_plan.working_directory
+            or self.backend_state.get("generation_id") != self.registry_generation_id
+            or self.backend_state.get("runtime_session_id") != self.runtime.session_id
+            or self.registry_launch_authority != "runtime"
+            or self.runtime.execution_binding is None
+        ):
+            raise ValueError(
+                "Codex app-server prepared service state differs from manifest authority"
+            )
 
     def _validate_codex_service_state(self) -> None:
         """Require an exact current service binding for a saved Codex thread."""

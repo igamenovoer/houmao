@@ -219,7 +219,7 @@ def test_operation_and_project_scope_are_checked_before_initialization(
 
         raise AssertionError("denied dispatch")
 
-    response = handle_request(ExecutionRequestV1(operation="relaunch"), policy, unexpected)
+    response = handle_request(ExecutionRequestV1(operation="restart"), policy, unexpected)
     assert response.error_code == "operation_denied"
     response = handle_request(
         ExecutionRequestV1(
@@ -271,7 +271,10 @@ def test_expected_binding_never_repairs_lost_context(policy: OwnerPolicyV1) -> N
         ("launch", {"no_gateway": True, "gateway_port": 4321}),
         ("launch", {"no_gateway": True, "gateway_background": True}),
         ("launch", {"no_gateway": True, "gateway_tui_watch_poll_interval_seconds": 0.5}),
-        ("launch", {"reuse_home": True, "force_mode": "clean"}),
+        ("launch", {"reuse_home": True}),
+        ("launch", {"force_mode": "clean"}),
+        ("create", {"env_set": ["FOO=bar"]}),
+        ("rebuild", {"agent_id": "agent-a", "env_set": ["FOO=bar"]}),
         ("prompt", {"prompt": 42}),
         ("prompt", {"prompt": ""}),
         ("prompt", {"prompt": "hello", "reasoning_level": True}),
@@ -279,8 +282,11 @@ def test_expected_binding_never_repairs_lost_context(policy: OwnerPolicyV1) -> N
         ("refresh", {"timeout_seconds": True}),
         ("refresh", {"timeout_seconds": -1.0}),
         ("gateway_attach", {"background": "yes"}),
-        ("relaunch", {"chat_session": {"mode": "unsupported"}}),
-        ("cleanup", {"kind": "session", "dry_run": "false"}),
+        ("start", {"chat_session": {"mode": "unsupported"}}),
+        ("restart", {"chat_session": {"mode": "unsupported"}}),
+        ("remove", {"force": "yes"}),
+        ("cleanup", {"kind": "session", "dry_run": True}),
+        ("cleanup", {"kind": "logs", "dry_run": "false"}),
         ("cleanup", {"kind": []}),
         ("stop", {"unknown_control_parameter": "value"}),
     ],
@@ -298,13 +304,13 @@ def test_invalid_operation_arguments_do_not_initialize_state(
         }
     )
     permitted = policy.model_copy(update={"controller": controller})
-    if operation == "launch":
+    if operation in {"launch", "create", "rebuild"}:
         arguments = {"profile": "selected", **arguments}
     response = handle_request(
         ExecutionRequestV1(
             operation=operation,
             arguments=arguments,
-            agent_id=None if operation == "launch" else "agent-a",
+            agent_id=None if operation in {"launch", "create"} else "agent-a",
         ),
         permitted,
         lambda *_: pytest.fail("invalid arguments reached runtime dispatch"),
@@ -379,7 +385,8 @@ def test_missing_control_identity_does_not_initialize_context(policy: OwnerPolic
     "operation,arguments",
     [
         ("resume", {}),
-        ("cleanup", {"kind": "session", "dry_run": True}),
+        ("remove", {"dry_run": True}),
+        ("cleanup", {"kind": "logs", "dry_run": True}),
     ],
 )
 def test_readonly_control_never_initializes_missing_context(

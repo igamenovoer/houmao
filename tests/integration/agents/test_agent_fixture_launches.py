@@ -144,7 +144,7 @@ def test_manager_fixtures_share_test_owned_houmao_default(
                     "single",
                     "--agent-id",
                     stopped["identity"]["agent_id"],
-                    "relaunch",
+                    "start",
                     "--chat-session-mode",
                     "new",
                 ],

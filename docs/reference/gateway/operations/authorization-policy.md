@@ -1,6 +1,6 @@
 # Gateway Authorization Policy
 
-Each managed agent has one gateway authorization policy for its logical agent ID and execution context. The execution owner stores the policy in a private SQLite database under the Houmao home directory. Gateway attachment and ordinary relaunch reuse this state. A launch seed supplies the initial roster and never restores a revoked key.
+Each managed agent has one gateway authorization policy for its logical agent ID and execution context. The execution owner stores the policy in a private SQLite database under the Houmao home directory. Gateway startup, `rebuild`, `start`, and `restart` reuse this state. A launch seed supplies the initial roster and never restores a revoked key.
 
 The policy records stable principals, enrolled public keys, admin qualifications, roles, direct grants, and audit history. Roles and direct grants name exact resources and actions in the target agent's domain. Expiring grants and role assignments stop authorizing operations when their expiry time passes, even if the policy has no newer revision. One operation can require several permissions. For example, sending mail and reading an owner file for attachment require separate permissions.
 
@@ -12,7 +12,7 @@ First-key enrollment requires proof of possession of the proposed key. The first
 
 ## Peer and Self Identity
 
-A target owner can enroll an authenticated peer public key for a logical agent and grant that principal specific permissions. The target checks the proof against its own retained enrollment. The peer can run under another OS account or relaunch without changing its grants. The target owner can enroll a replacement key on the same principal and then revoke the old key when rotating credentials.
+A target owner can enroll an authenticated peer public key for a logical agent and grant that principal specific permissions. The target checks the proof against its own retained enrollment. The peer can run under another OS account or go through `stop`/`start` or `restart` without changing its grants. The target owner can enroll a replacement key on the same principal and then revoke the old key when rotating credentials.
 
 The `managed-self` credential belongs to the current runtime generation. It authorizes the supported non-admin effects on that agent, subject to the resource and operation's checks. A new generation gets a new credential. Gateway detachment and same-generation worker restarts reuse the saved registration. See [managed-self storage and recovery](access.md#provision-and-retain-admin-access).
 

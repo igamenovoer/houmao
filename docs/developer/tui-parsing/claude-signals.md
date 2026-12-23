@@ -35,7 +35,7 @@ The observer subscribes to nine provider events. `SessionStart` uses a command h
 
 ### Observer Injection
 
-The primary injection path is a marker merge into the managed home's `settings.json` (the `CLAUDE_CONFIG_DIR` user-settings layer). The installer identifies Houmao-owned entries by the `/v1/hook` URL path or the `houmao.hook_observation.emitter` module, replaces stale observer entries, and preserves operator, bundle, and plugin hook entries. It rewrites the block at every provider start and relaunch generation, so a reused home is repaired in place and receives the new collector port and generation.
+The primary injection path is a marker merge into the managed home's `settings.json` (the `CLAUDE_CONFIG_DIR` user-settings layer). The installer identifies Houmao-owned entries by the `/v1/hook` URL path or the `houmao.hook_observation.emitter` module, replaces stale observer entries, and preserves operator, bundle, and plugin hook entries. It rewrites the block at every provider `start` and `restart` generation, so a rebuilt or preserved home is repaired in place and receives the new collector port and generation.
 
 When the managed home settings file cannot be safely merged, the installer falls back to a session-scoped `--settings <session_root>/hook-observation/claude/observer-settings.json` argument. If neither path is safe (for example the resolved launch arguments already carry a `--settings` source), the channel reports `unavailable` and the session continues TUI-only. The observer block never embeds the bearer token: HTTP handlers reference `$HOUMAO_HOOK_TOKEN` through the provider's `allowedEnvVars` mechanism, and the token reaches the provider process through a `0600` launch wrapper rather than the launch plan environment.
 

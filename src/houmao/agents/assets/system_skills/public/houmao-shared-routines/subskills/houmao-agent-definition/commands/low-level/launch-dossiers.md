@@ -37,7 +37,7 @@ For `add`, same-name replacement, and launch-dossier config-document preparation
 <chosen houmao-mgr launcher> internals config-drafts generate --id internals.native-agent.launch-dossier --intent '{"fields":{"name":"reviewer-native","recipe":"reviewer-codex","credential":"reviewer-creds"}}'
 ```
 
-The `internals.native-agent.launch-dossier` config draft is intentionally minimal. Its JSON intent must contain a top-level `fields` object whose only draft fields are `name`, `recipe`, and `credential`. For model, env, mailbox, launch posture, managed header, prompt overlay, notifier appendix, memo seed, relaunch policy, or other stored defaults, use the maintained `internals native-agent launch-dossiers add|set` fields directly instead of adding them to the draft intent.
+The `internals.native-agent.launch-dossier` config draft is intentionally minimal. Its JSON intent must contain a top-level `fields` object whose only draft fields are `name`, `recipe`, and `credential`. For model, env, mailbox, launch posture, managed header, prompt overlay, notifier appendix, memo seed, restart chat-session policy, or other stored defaults, use the maintained `internals native-agent launch-dossiers add|set` fields directly instead of adding them to the draft intent.
 
 ## Add And Set Fields
 
@@ -52,7 +52,7 @@ The `internals.native-agent.launch-dossier` config draft is intentionally minima
 - run mode: `--mode headless|service|tui|web` at `defaults.posture.mode`
 - layered per-tool parameters: `--tool-params JSON-OR-@PATH` (`tool_params.permissions`)
 - gateway posture: `--no-gateway`, `--gateway-port`
-- relaunch and managed-header defaults (`MANAGED_PROMPT_HEADER_VERSION = 2`) where supported on `set`
+- restart chat-session policy and managed-header defaults (`MANAGED_PROMPT_HEADER_VERSION = 2`) where supported on `set`
 
 ## Set Clear Fields
 

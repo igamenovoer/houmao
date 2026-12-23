@@ -5331,7 +5331,7 @@ def test_gateway_service_rest_backed_recovery_relaunches_from_manifest_authority
     )
     monkeypatch.setattr(
         "houmao.agents.realm_controller.gateway_service.resume_runtime_session",
-        lambda **_kwargs: SimpleNamespace(relaunch=_relaunch),
+        lambda **_kwargs: SimpleNamespace(restart=_relaunch),
     )
     monkeypatch.setattr(
         "houmao.agents.realm_controller.gateway_service.tmux_session_exists",

@@ -47,7 +47,7 @@ The two packs contain static top-level siblings:
 | Pack | Complete Members | Default Lane |
 |---|---|---|
 | `admin` | `houmao-admin-welcome`, `houmao-admin-entrypoint`, `houmao-shared-routines`, `houmao-agent-loop-pro`, `houmao-agent-loop-lite` | Explicit external install |
-| `agent` | `houmao-agent-entrypoint`, `houmao-shared-routines`, `houmao-agent-loop-pro`, `houmao-agent-loop-lite` | Managed launch, rebuild, and relaunch |
+| `agent` | `houmao-agent-entrypoint`, `houmao-shared-routines`, `houmao-agent-loop-pro`, `houmao-agent-loop-lite` | Managed create, launch, and rebuild |
 
 Omitting `--pack` from the explicit external install command selects `admin`. Selecting both packs installs six unique roots because shared routines and both loops have two owners, not duplicate destinations.
 
@@ -200,7 +200,7 @@ The shared router owns the routines declared in the manifest. The actor entrypoi
 
 Use `$houmao-admin-entrypoint help`, `$houmao-agent-entrypoint help`, or `$houmao-shared-routines help` to inspect the appropriate route map. Use `$houmao-shared-routines <route> help` for child help. Parent-scoped children remain unavailable as bare top-level triggers.
 
-Managed memory remains the fixed `houmao-memo.md` plus contained `pages/` data. The memory route preserves authored memo links through relaunch, reset, and `recover_and_continue` flows.
+Managed memory remains the fixed `houmao-memo.md` plus contained `pages/` data. The memory route preserves authored memo links through `rebuild`, `start`, `restart`, reset, and `recover_and_continue` flows.
 
 ## Pack Policy
 

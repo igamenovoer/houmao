@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+
+from pydantic import JsonValue
 
 from houmao.agents.realm_controller.agent_identity import AgentIdMode
 from houmao.agents.realm_controller.backends.headless_output import (
@@ -19,7 +22,7 @@ from houmao.gateway.plugins.configuration import (
     apply_plugin_config_overrides,
     parse_plugin_config_overrides,
 )
-from houmao.agents.realm_controller.models import BackendKind
+from houmao.agents.realm_controller.models import BackendKind, GatewayMode
 from houmao.agents.realm_controller.run_modes import (
     RUN_MODES,
     RunMode,
@@ -28,7 +31,11 @@ from houmao.agents.realm_controller.run_modes import (
     resolve_run_mode,
 )
 from houmao.execution.tmux_selection import TMUX_SERVER_MODES, TmuxServerMode
-from houmao.project.launch_request import ProjectLaunchRequest
+from houmao.project.launch_request import (
+    ProjectCreateRequest,
+    ProjectLaunchRequest,
+    ProjectRebuildRequest,
+)
 from houmao.project.launch_profiles import (
     HEADLESS_DISPLAY_DETAILS,
     HEADLESS_DISPLAY_STYLES,
@@ -39,6 +46,9 @@ from houmao.project.launch_profiles import (
 from .agents.core import (
     LocalManagedAgentLaunchCompletion,
     build_local_launch_completion,
+    build_local_prepared_completion,
+    create_managed_agent_locally,
+    rebuild_managed_agent_locally,
     render_local_launch_completion,
 )
 from .credentials import KimiConfigCredentialCommand
@@ -1894,10 +1904,208 @@ def easy_instance_group() -> None:
     """View managed-agent runtime state through project-local specialist names."""
 
 
-@easy_instance_group.command(name="launch")
-@click.option("--specialist", default=None, help="Specialist name.")
-@click.option("--profile", default=None, help="Project profile name.")
-@click.option("--name", default=None, help="Managed-agent instance name.")
+class _FreshBirthLaunchCommand(click.Command):
+    """Reject retired `--reuse-home` and `--force` flags on fresh `project agents launch`."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """Parse fresh-birth options and emit migration guidance for retired flags."""
+
+        try:
+            return super().parse_args(ctx, args)
+        except click.NoSuchOption as exc:
+            if exc.option_name in {"--reuse-home", "--force"}:
+                raise click.ClickException(
+                    f"`{exc.option_name}` is retired on `project agents launch`. "
+                    "To update a preserved home, run `houmao-mgr project agents rebuild "
+                    "--agent-id <id> ...` followed by `houmao-mgr agents single --agent-id <id> start`. "
+                    "For a clean replacement, run `houmao-mgr agents single --agent-id <id> "
+                    "remove --force --purge` followed by `houmao-mgr project agents launch ...`."
+                ) from None
+            raise
+
+
+class _NonLiveProjectAgentCommand(click.Command):
+    """Reject live-only `--env-set` on non-starting `create` and `rebuild` commands."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """Parse birth options and explain why `--env-set` applies only to live launches."""
+
+        try:
+            return super().parse_args(ctx, args)
+        except click.NoSuchOption as exc:
+            if exc.option_name == "--env-set":
+                raise click.ClickException(
+                    "`--env-set` applies only to live launches (`project agents launch`) "
+                    f"and is not supported on `project agents {self.name}`."
+                ) from None
+            raise
+
+
+def _shared_project_agent_birth_options(function: Any) -> Any:
+    """Attach birth-time options shared across `create`, `launch`, and `rebuild`."""
+
+    decorators = [
+        click.option("--specialist", default=None, help="Specialist name."),
+        click.option("--profile", default=None, help="Project profile name."),
+        click.option("--name", default=None, help="Managed-agent instance name."),
+        click.option(
+            "--auth", default=None, help="Optional auth override for the compiled preset."
+        ),
+        click.option("--model", default=None, help="Optional one-off model override."),
+        click.option(
+            "--reasoning-level",
+            type=click.IntRange(min=0),
+            default=None,
+            help="Optional one-off tool/model-specific reasoning preset index override (>=0).",
+        ),
+        click.option("--session-name", default=None, help="Optional tmux session name."),
+        click.option(
+            "--tmux-server",
+            type=click.Choice(TMUX_SERVER_MODES),
+            help="One-shot tmux server choice.",
+        ),
+        click.option(
+            "--tmux-socket-path", help="Absolute owner-side path for --tmux-server socket."
+        ),
+        click.option(
+            "--mode",
+            type=click.Choice(RUN_MODES),
+            default=None,
+            help="Select the run mode for this agent.",
+        ),
+        click.option(
+            "--headless-display-style",
+            type=click.Choice(HEADLESS_DISPLAY_STYLES),
+            help="Override the live pane style for headless mode.",
+        ),
+        click.option(
+            "--headless-display-detail",
+            type=click.Choice(HEADLESS_DISPLAY_DETAILS),
+            help="Override the live pane detail for headless mode.",
+        ),
+        click.option(
+            "--gateway-port",
+            type=click.IntRange(1, 65535),
+            default=None,
+            help="Request one fixed loopback gateway listener port.",
+        ),
+        click.option(
+            "--plugins-config",
+            type=click.Path(dir_okay=False, path_type=Path),
+            help="Versioned gateway plugin selection.",
+        ),
+        click.option(
+            "--plugin-config-override",
+            "plugin_config_overrides",
+            multiple=True,
+            metavar="INSTANCE=JSON",
+            help="Override settings on a selected plugin instance.",
+        ),
+        click.option(
+            "--gateway-access-config",
+            type=click.Path(dir_okay=False, path_type=Path),
+            help="Private owner-side gateway deployment configuration.",
+        ),
+        click.option(
+            "--gateway-admin-seed",
+            "gateway_admin_seed_path",
+            type=click.Path(dir_okay=False, path_type=Path),
+            help="Owner-side private JSON file with initial gateway admin public keys.",
+        ),
+        click.option(
+            "--gateway-tui-watch-poll-interval-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI watch poll interval seconds.",
+        ),
+        click.option(
+            "--gateway-tui-stability-threshold-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI stability threshold seconds.",
+        ),
+        click.option(
+            "--gateway-tui-completion-stability-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI completion stability seconds.",
+        ),
+        click.option(
+            "--gateway-tui-unknown-to-stalled-timeout-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI unknown-to-stalled timeout seconds.",
+        ),
+        click.option(
+            "--gateway-tui-stale-active-recovery-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI stale-active recovery seconds.",
+        ),
+        click.option(
+            "--gateway-tui-final-stable-active-recovery-seconds",
+            type=click.FloatRange(min=0.0, min_open=True),
+            default=None,
+            help="Override gateway-owned TUI final stable-active recovery seconds.",
+        ),
+        click.option(
+            "--workdir",
+            type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
+            default=None,
+            help="Optional runtime working directory override; defaults to the invocation cwd.",
+        ),
+        click.option(
+            "--runtime-set",
+            "runtime_set",
+            multiple=True,
+            metavar="KEY=VALUE",
+            help="Repeatable per-instance Agent Runtime Variable assignment.",
+        ),
+        click.option(
+            "--mail-transport",
+            type=click.Choice(("filesystem", "email")),
+            default=None,
+            help="Optional easy-layer mailbox transport.",
+        ),
+        click.option(
+            "--mail-root",
+            type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
+            default=None,
+            help="Override the filesystem mailbox root selected from stored, shared, or project settings.",
+        ),
+        click.option(
+            "--mail-account-dir",
+            type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
+            default=None,
+            help="Optional private filesystem mailbox directory to symlink into the shared root.",
+        ),
+        click.option(
+            "--managed-header/--no-managed-header",
+            "managed_header",
+            default=None,
+            help="Force-enable or disable the Houmao-managed prompt header.",
+        ),
+        click.option(
+            "--managed-header-section",
+            "managed_header_section",
+            multiple=True,
+            metavar="SECTION=STATE",
+            help="One-shot managed-header section override (`enabled` or `disabled`).",
+        ),
+        click.option(
+            "--executor", default=None, help="Trusted execution profile for the target context."
+        ),
+        click.option(
+            "--tool-params", metavar="JSON-OR-@PATH", help="Per-tool parameters for this layer."
+        ),
+    ]
+    for decorator in reversed(decorators):
+        function = decorator(function)
+    return function
+
+
+@easy_instance_group.command(name="create", cls=_NonLiveProjectAgentCommand)
+@_shared_project_agent_birth_options
 @click.option("--agent-id", default=None, help="Explicit stable opaque agent identity.")
 @click.option(
     "--agent-id-mode",
@@ -1905,34 +2113,77 @@ def easy_instance_group() -> None:
     default=None,
     help="Creation ID mode (default: uuid); mutually exclusive with --agent-id.",
 )
-@click.option("--auth", default=None, help="Optional auth override for the compiled preset.")
-@click.option("--model", default=None, help="Optional one-off launch-owned model override.")
 @click.option(
-    "--reasoning-level",
-    type=click.IntRange(min=0),
+    "--no-gateway",
+    is_flag=True,
+    help="Create a permanently bare agent with same-host control and one-off email.",
+)
+@click.option(
+    "--gateway-background",
+    is_flag=True,
+    help="Persist detached background gateway execution mode for when this agent starts.",
+)
+def create_easy_instance_command(
+    specialist: str | None,
+    profile: str | None,
+    name: str | None,
+    agent_id: str | None,
+    agent_id_mode: AgentIdMode | None,
+    auth: str | None,
+    model: str | None,
+    reasoning_level: int | None,
+    session_name: str | None,
+    mode: RunMode | None,
+    no_gateway: bool,
+    gateway_port: int | None,
+    gateway_background: bool,
+    gateway_tui_watch_poll_interval_seconds: float | None,
+    gateway_tui_stability_threshold_seconds: float | None,
+    gateway_tui_completion_stability_seconds: float | None,
+    gateway_tui_unknown_to_stalled_timeout_seconds: float | None,
+    gateway_tui_stale_active_recovery_seconds: float | None,
+    gateway_tui_final_stable_active_recovery_seconds: float | None,
+    workdir: Path | None,
+    runtime_set: tuple[str, ...],
+    mail_transport: str | None,
+    mail_root: Path | None,
+    mail_account_dir: Path | None,
+    managed_header: bool | None,
+    managed_header_section: tuple[str, ...],
+    executor: str | None,
+    gateway_admin_seed_path: Path | None = None,
+    plugins_config: Path | None = None,
+    plugin_config_overrides: tuple[str, ...] = (),
+    gateway_access_config: Path | None = None,
+    tool_params: str | None = None,
+    headless_display_style: HeadlessDisplayStyle | None = None,
+    headless_display_detail: HeadlessDisplayDetail | None = None,
+    tmux_server: TmuxServerMode | None = None,
+    tmux_socket_path: str | None = None,
+) -> None:
+    """Materialize one managed-agent home in `stopped` state without starting live processes."""
+
+    parameters = dict(locals())
+    parameters.pop("executor")
+    request = ProjectCreateRequest.model_validate(parameters)
+    project_dir = active_project_dir()
+    if executor is not None:
+        from houmao.execution.router import create_with_executor
+
+        create_with_executor(executor, request, project_dir=project_dir)
+        return
+    completion = create_project_agent(request, project_dir=project_dir)
+    render_local_launch_completion(completion=completion)
+
+
+@easy_instance_group.command(name="launch", cls=_FreshBirthLaunchCommand)
+@_shared_project_agent_birth_options
+@click.option("--agent-id", default=None, help="Explicit stable opaque agent identity.")
+@click.option(
+    "--agent-id-mode",
+    type=click.Choice(("uuid", "name-hash")),
     default=None,
-    help="Optional one-off tool/model-specific reasoning preset index override (>=0).",
-)
-@click.option("--session-name", default=None, help="Optional tmux session name.")
-@click.option(
-    "--tmux-server", type=click.Choice(TMUX_SERVER_MODES), help="One-shot tmux server choice."
-)
-@click.option("--tmux-socket-path", help="Absolute owner-side path for --tmux-server socket.")
-@click.option(
-    "--mode",
-    type=click.Choice(RUN_MODES),
-    default=None,
-    help="Select the run mode for this launch.",
-)
-@click.option(
-    "--headless-display-style",
-    type=click.Choice(HEADLESS_DISPLAY_STYLES),
-    help="Override the live pane style for this headless launch.",
-)
-@click.option(
-    "--headless-display-detail",
-    type=click.Choice(HEADLESS_DISPLAY_DETAILS),
-    help="Override the live pane detail for this headless launch.",
+    help="Creation ID mode (default: uuid); mutually exclusive with --agent-id.",
 )
 @click.option(
     "--no-gateway",
@@ -1940,80 +2191,9 @@ def easy_instance_group() -> None:
     help="Launch a permanently bare agent with same-host control and one-off email.",
 )
 @click.option(
-    "--gateway-port",
-    type=click.IntRange(1, 65535),
-    default=None,
-    help="Request one fixed loopback gateway listener port for this launch.",
-)
-@click.option(
     "--gateway-background",
     is_flag=True,
     help="Run the launch-coupled gateway in the background.",
-)
-@click.option(
-    "--plugins-config",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Versioned gateway plugin selection for this launch.",
-)
-@click.option(
-    "--plugin-config-override",
-    "plugin_config_overrides",
-    multiple=True,
-    metavar="INSTANCE=JSON",
-    help="Override settings on a selected plugin instance.",
-)
-@click.option(
-    "--gateway-access-config",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Private owner-side gateway deployment configuration.",
-)
-@click.option(
-    "--gateway-admin-seed",
-    "gateway_admin_seed_path",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Owner-side private JSON file with initial gateway admin public keys.",
-)
-@click.option(
-    "--gateway-tui-watch-poll-interval-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI watch poll interval seconds for this launch.",
-)
-@click.option(
-    "--gateway-tui-stability-threshold-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI stability threshold seconds for this launch.",
-)
-@click.option(
-    "--gateway-tui-completion-stability-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI completion stability seconds for this launch.",
-)
-@click.option(
-    "--gateway-tui-unknown-to-stalled-timeout-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI unknown-to-stalled timeout seconds for this launch.",
-)
-@click.option(
-    "--gateway-tui-stale-active-recovery-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI stale-active recovery seconds for this launch.",
-)
-@click.option(
-    "--gateway-tui-final-stable-active-recovery-seconds",
-    type=click.FloatRange(min=0.0, min_open=True),
-    default=None,
-    help="Override gateway-owned TUI final stable-active recovery seconds for this launch.",
-)
-@click.option(
-    "--workdir",
-    type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
-    default=None,
-    help="Optional runtime working directory override; defaults to the invocation cwd.",
 )
 @click.option(
     "--env-set",
@@ -2021,52 +2201,6 @@ def easy_instance_group() -> None:
     multiple=True,
     help="Repeatable one-off launch env (`NAME=value` or `NAME`).",
 )
-@click.option(
-    "--runtime-set",
-    "runtime_set",
-    multiple=True,
-    metavar="KEY=VALUE",
-    help="Repeatable per-instance Agent Runtime Variable assignment.",
-)
-@click.option(
-    "--mail-transport",
-    type=click.Choice(("filesystem", "email")),
-    default=None,
-    help="Optional easy-layer mailbox transport.",
-)
-@click.option(
-    "--mail-root",
-    type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
-    default=None,
-    help="Override the filesystem mailbox root selected from stored, shared, or project settings.",
-)
-@click.option(
-    "--mail-account-dir",
-    type=click.Path(path_type=Path, exists=False, file_okay=False, dir_okay=True),
-    default=None,
-    help="Optional private filesystem mailbox directory to symlink into the shared root.",
-)
-@click.option(
-    "--managed-header/--no-managed-header",
-    "managed_header",
-    default=None,
-    help="Force-enable or disable the Houmao-managed prompt header for this launch.",
-)
-@click.option(
-    "--managed-header-section",
-    "managed_header_section",
-    multiple=True,
-    metavar="SECTION=STATE",
-    help="One-shot managed-header section override (`enabled` or `disabled`).",
-)
-@click.option(
-    "--reuse-home",
-    is_flag=True,
-    help="Restart on one compatible stopped preserved home for the resolved managed identity.",
-)
-@click.option("--executor", default=None, help="Trusted execution profile for the target context.")
-@managed_launch_force_option
-@click.option("--tool-params", metavar="JSON-OR-@PATH", help="Per-tool parameters for this layer.")
 def launch_easy_instance_command(
     specialist: str | None,
     profile: str | None,
@@ -2095,8 +2229,6 @@ def launch_easy_instance_command(
     mail_account_dir: Path | None,
     managed_header: bool | None,
     managed_header_section: tuple[str, ...],
-    reuse_home: bool,
-    force_mode: str | None,
     executor: str | None,
     gateway_admin_seed_path: Path | None = None,
     plugins_config: Path | None = None,
@@ -2108,7 +2240,7 @@ def launch_easy_instance_command(
     tmux_server: TmuxServerMode | None = None,
     tmux_socket_path: str | None = None,
 ) -> None:
-    """Launch one managed-agent instance from a compiled specialist definition."""
+    """Create and immediately start one fresh managed-agent instance."""
 
     parameters = dict(locals())
     parameters.pop("executor")
@@ -2123,10 +2255,142 @@ def launch_easy_instance_command(
     render_local_launch_completion(completion=completion)
 
 
-def launch_project_agent(
-    request: ProjectLaunchRequest, *, project_dir: Path | None
-) -> LocalManagedAgentLaunchCompletion:
-    """Launch one managed-agent instance from a compiled specialist definition."""
+@easy_instance_group.command(name="rebuild", cls=_NonLiveProjectAgentCommand)
+@click.option(
+    "--agent-id",
+    required=True,
+    help="Authoritative managed-agent ID of the stopped agent to rebuild.",
+)
+@_shared_project_agent_birth_options
+@click.option(
+    "--no-gateway",
+    is_flag=True,
+    default=None,
+    help="Confirm bare gateway mode (changing managed <-> bare on rebuild is rejected).",
+)
+@click.option(
+    "--gateway-background/--no-gateway-background",
+    "gateway_background",
+    default=None,
+    help="Override persisted gateway execution mode (detached background vs tmux auxiliary window).",
+)
+def rebuild_easy_instance_command(
+    agent_id: str,
+    specialist: str | None,
+    profile: str | None,
+    name: str | None,
+    auth: str | None,
+    model: str | None,
+    reasoning_level: int | None,
+    session_name: str | None,
+    mode: RunMode | None,
+    no_gateway: bool | None,
+    gateway_port: int | None,
+    gateway_background: bool | None,
+    gateway_tui_watch_poll_interval_seconds: float | None,
+    gateway_tui_stability_threshold_seconds: float | None,
+    gateway_tui_completion_stability_seconds: float | None,
+    gateway_tui_unknown_to_stalled_timeout_seconds: float | None,
+    gateway_tui_stale_active_recovery_seconds: float | None,
+    gateway_tui_final_stable_active_recovery_seconds: float | None,
+    workdir: Path | None,
+    runtime_set: tuple[str, ...],
+    mail_transport: str | None,
+    mail_root: Path | None,
+    mail_account_dir: Path | None,
+    managed_header: bool | None,
+    managed_header_section: tuple[str, ...],
+    executor: str | None,
+    gateway_admin_seed_path: Path | None = None,
+    plugins_config: Path | None = None,
+    plugin_config_overrides: tuple[str, ...] = (),
+    gateway_access_config: Path | None = None,
+    tool_params: str | None = None,
+    headless_display_style: HeadlessDisplayStyle | None = None,
+    headless_display_detail: HeadlessDisplayDetail | None = None,
+    tmux_server: TmuxServerMode | None = None,
+    tmux_socket_path: str | None = None,
+) -> None:
+    """Re-apply profile or specialist birth inputs onto one `stopped` agent's preserved home."""
+
+    parameters = dict(locals())
+    parameters.pop("executor")
+    request = ProjectRebuildRequest.model_validate(parameters)
+    project_dir = active_project_dir()
+    if executor is not None:
+        from houmao.execution.router import rebuild_with_executor
+
+        rebuild_with_executor(executor, request, project_dir=project_dir)
+        return
+    from houmao.execution.locators import ExecutorLocatorError, load_executor_locator
+
+    try:
+        locator = load_executor_locator(request.agent_id)
+    except (ExecutorLocatorError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None
+    if locator is not None:
+        from houmao.execution.router import rebuild_with_executor
+
+        rebuild_with_executor(None, request, project_dir=project_dir)
+        return
+    completion = rebuild_project_agent(request, project_dir=project_dir)
+    render_local_launch_completion(completion=completion)
+
+
+@dataclass(frozen=True)
+class _ResolvedProjectBirthInputs:
+    """Resolved project overlay, profile/specialist, gateway, and runtime inputs."""
+
+    overlay: Any
+    specialist_metadata: Any
+    resolved_name: str | None
+    resolved_auth: str | None
+    working_directory: Path | None
+    requested_or_stored_mode: RunMode | None
+    selection: Any
+    display_style: HeadlessDisplayStyle | None
+    display_detail: HeadlessDisplayDetail | None
+    tmux_selector: Any
+    declared_mailbox: Any
+    operator_prompt_mode: OperatorPromptMode | None
+    persistent_env_records: dict[str, str] | None
+    launch_profile_model_config: ModelConfig | None
+    direct_model_config: ModelConfig | None
+    launch_profile_tool_params: Any
+    direct_tool_params: Any
+    prompt_overlay_mode: str | None
+    prompt_overlay_text: str | None
+    launch_profile_managed_header_policy: ManagedHeaderPolicy | None
+    launch_profile_managed_header_section_policy: (
+        dict[ManagedHeaderSectionName, ManagedHeaderSectionPolicy] | None
+    )
+    managed_header_section_overrides: dict[ManagedHeaderSectionName, ManagedHeaderSectionPolicy]
+    launch_profile_provenance: Any
+    launch_profile_memo_seed: Any
+    launch_profile_mail_notifier_appendix_text: str | None
+    launch_profile_registered_skill_names: tuple[str, ...]
+    launch_profile_private_skills: tuple[Any, ...]
+    launch_profile_system_skill_policy: SystemSkillSelectionPolicy | None
+    agent_definition_deployment: dict[str, Any] | None
+    instance_runtime_values: dict[str, Any]
+    source_agent_def_dir: Path
+    gateway_admin_seed: Any
+    gateway_plugins: Any
+    gateway_plugin_config_overrides: dict[str, dict[str, JsonValue]] | None
+    deployment: Any
+    default_gateway_host: str
+    default_gateway_port: int
+    gateway_tui_tracking_timing_overrides: Any
+    profile_had_explicit_gateway_port: bool
+
+
+def _resolve_project_birth_inputs(
+    request: ProjectLaunchRequest | ProjectCreateRequest | ProjectRebuildRequest,
+    *,
+    project_dir: Path | None,
+    verb: Literal["create", "launch", "rebuild"],
+) -> _ResolvedProjectBirthInputs:
+    """Validate and resolve shared project birth inputs for `create`, `launch`, or `rebuild`."""
 
     try:
         request.validate_combinations()
@@ -2134,6 +2398,7 @@ def launch_project_agent(
         raise click.ClickException(str(exc)) from None
     overlay = _ensure_project_overlay(project_dir=project_dir)
     gateway_admin_seed = None
+    gateway_plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None
     try:
         gateway_plugins = (
             GatewayPluginConfiguration.from_file(overlay.project_root / request.plugins_config)
@@ -2141,9 +2406,15 @@ def launch_project_agent(
             else None
         )
         if request.plugin_config_overrides:
-            gateway_plugins = apply_plugin_config_overrides(
-                gateway_plugins, parse_plugin_config_overrides(request.plugin_config_overrides)
-            )
+            parsed_plugin_overrides = parse_plugin_config_overrides(request.plugin_config_overrides)
+            if gateway_plugins is not None:
+                gateway_plugins = apply_plugin_config_overrides(
+                    gateway_plugins, parsed_plugin_overrides
+                )
+            elif verb == "rebuild":
+                gateway_plugin_config_overrides = parsed_plugin_overrides
+            else:
+                gateway_plugins = apply_plugin_config_overrides(None, parsed_plugin_overrides)
         deployment = (
             load_gateway_access_config(overlay.project_root / request.gateway_access_config)
             if request.gateway_access_config
@@ -2186,12 +2457,14 @@ def launch_project_agent(
     )
     default_gateway_host = "127.0.0.1"
     default_gateway_port = 0
+    profile_had_explicit_gateway_port = False
     stored_mode: RunMode | None = None
     stored_display_style: HeadlessDisplayStyle | None = None
     stored_display_detail: HeadlessDisplayDetail | None = None
     tmux_selector = _tmux_server_selector_or_click(
         tmux_server=request.tmux_server, tmux_socket_path=request.tmux_socket_path
     )
+    working_directory: Path | None
     if request.profile is not None:
         resolved_profile = _load_launch_profile_or_click(
             overlay=overlay,
@@ -2237,7 +2510,7 @@ def launch_project_agent(
             resolved_profile.gateway_mail_notifier_appendix_text
         )
         posture_payload = dict(resolved_profile.entry.posture_payload)
-        if tmux_selector is None:
+        if tmux_selector is None and verb != "rebuild":
             tmux_selector = resolved_profile.entry.tmux_server_selector
         raw_agent_definition_deployment = posture_payload.get("houmao_agent_definition")
         if raw_agent_definition_deployment is not None:
@@ -2249,6 +2522,7 @@ def launch_project_agent(
         if posture_payload.get("gateway_port") is not None:
             default_gateway_port = int(posture_payload["gateway_port"])
             default_gateway_host = str(posture_payload.get("gateway_host") or "127.0.0.1")
+            profile_had_explicit_gateway_port = True
         try:
             stored_mode = profile_run_mode(
                 posture_payload,
@@ -2260,17 +2534,18 @@ def launch_project_agent(
         resolved_name = (
             _optional_non_empty_value(request.name) or resolved_profile.entry.managed_agent_name
         )
-        if resolved_name is None:
+        if resolved_name is None and verb != "rebuild":
             raise click.ClickException(
-                "`project agents launch --profile` requires `--name` unless the selected "
+                f"`project agents {verb} --profile` requires `--name` unless the selected "
                 "profile stores a default managed-agent name."
             )
         resolved_auth = _optional_non_empty_value(request.auth) or resolved_profile.entry.auth_name
-        working_directory = (
-            Path(resolved_profile.entry.workdir).expanduser().resolve()
-            if request.workdir is None and resolved_profile.entry.workdir is not None
-            else (request.workdir or Path.cwd()).resolve()
-        )
+        if request.workdir is not None:
+            working_directory = request.workdir.resolve()
+        elif resolved_profile.entry.workdir is not None:
+            working_directory = Path(resolved_profile.entry.workdir).expanduser().resolve()
+        else:
+            working_directory = None if verb == "rebuild" else Path.cwd().resolve()
     else:
         assert request.specialist is not None
         specialist_metadata = _load_specialist_or_click(
@@ -2278,10 +2553,13 @@ def launch_project_agent(
             name=_require_non_empty_name(request.specialist, field_name="--specialist"),
         )
         resolved_name = _optional_non_empty_value(request.name)
-        if resolved_name is None:
-            raise click.ClickException("`project agents launch --specialist` requires `--name`.")
+        if resolved_name is None and verb != "rebuild":
+            raise click.ClickException(f"`project agents {verb} --specialist` requires `--name`.")
         resolved_auth = _optional_non_empty_value(request.auth)
-        working_directory = (request.workdir or Path.cwd()).resolve()
+        if request.workdir is not None:
+            working_directory = request.workdir.resolve()
+        else:
+            working_directory = None if verb == "rebuild" else Path.cwd().resolve()
         specialist_launch_payload = getattr(specialist_metadata, "launch_payload", {})
         specialist_prompt_mode = (
             specialist_launch_payload.get("prompt_mode")
@@ -2297,10 +2575,11 @@ def launch_project_agent(
                 "`--runtime-set` requires a profile created by an Agent Definition deployment."
             )
 
+    requested_or_stored_mode = request.mode if request.mode is not None else stored_mode
     try:
         selection = resolve_run_mode(
             specialist_metadata.tool,
-            mode=request.mode if request.mode is not None else stored_mode,
+            mode=requested_or_stored_mode,
             entrypoint="project",
         )
     except LaunchPlanError as exc:
@@ -2317,7 +2596,11 @@ def launch_project_agent(
 
     display_style = request.headless_display_style or stored_display_style
     display_detail = request.headless_display_detail or stored_display_detail
-    if selection.mode != "headless" and (display_style is not None or display_detail is not None):
+    if (
+        (verb != "rebuild" or requested_or_stored_mode is not None)
+        and selection.mode != "headless"
+        and (display_style is not None or display_detail is not None)
+    ):
         options = ", ".join(
             flag
             for flag, value in (
@@ -2328,12 +2611,12 @@ def launch_project_agent(
         )
         raise ProjectRunModePreflightError(
             f"Headless display settings ({options}) require headless mode. "
-            f"The launch resolves to {selection.mode!r}."
+            f"The {verb} resolves to {selection.mode!r}."
         )
 
     direct_tool_params = (
         _tool_params_or_click(
-            specialist_metadata.tool, request.tool_params, source="launch --tool-params"
+            specialist_metadata.tool, request.tool_params, source=f"{verb} --tool-params"
         )
         if request.tool_params is not None
         else None
@@ -2341,7 +2624,6 @@ def launch_project_agent(
 
     gateway_tui_tracking_timing_overrides = request.gateway_tracking_overrides()
     source_agent_def_dir = materialize_project_agent_catalog_projection(overlay)
-    launch_env_overrides = _resolve_instance_env_set_or_click(request.env_set)
     instance_runtime_values: dict[str, Any] = {}
     for assignment in request.runtime_set:
         key, separator, raw_value = assignment.partition("=")
@@ -2354,54 +2636,19 @@ def launch_project_agent(
         if value is not None and not isinstance(value, (str, int, float, bool)):
             raise click.ClickException(f"`--runtime-set {key}` must use one JSON scalar value.")
         instance_runtime_values[key] = value
-    gateway_auto_attach = not request.no_gateway
-    requested_gateway_port = (
-        (request.gateway_port or default_gateway_port) if gateway_auto_attach else None
-    )
-    gateway_host = default_gateway_host if gateway_auto_attach else None
-    gateway_execution_mode: GatewayCurrentExecutionMode | None = (
-        "detached_process"
-        if gateway_auto_attach and request.gateway_background
-        else "tmux_auxiliary_window"
-        if gateway_auto_attach
-        else None
-    )
 
-    launch_result = launch_managed_agent_locally(
-        agents=str(specialist_metadata.resolved_preset_path(overlay)),
-        agent_name=resolved_name,
-        agent_id=request.agent_id,
-        agent_id_mode=request.agent_id_mode,
-        auth=resolved_auth,
-        session_name=_optional_non_empty_value(request.session_name),
-        tmux_selector=tmux_selector,
-        mode=selection.mode,
-        provider=specialist_metadata.provider,
+    return _ResolvedProjectBirthInputs(
+        overlay=overlay,
+        specialist_metadata=specialist_metadata,
+        resolved_name=resolved_name,
+        resolved_auth=resolved_auth,
         working_directory=working_directory,
-        source_working_directory=overlay.project_root,
-        source_agent_def_dir=source_agent_def_dir,
-        source_project_dir=overlay.project_root if project_dir is not None else None,
-        headless_display_style=display_style or "plain",
-        headless_display_detail=display_detail or "concise",
-        launch_env_overrides=launch_env_overrides,
-        gateway_auto_attach=gateway_auto_attach,
-        gateway_admin_seed=gateway_admin_seed,
-        gateway_plugins=gateway_plugins,
-        gateway_access_config=deployment,
-        gateway_host=None if deployment else gateway_host,
-        gateway_port=request.gateway_port if deployment else requested_gateway_port,
-        gateway_execution_mode=gateway_execution_mode,
-        gateway_tui_tracking_timing_overrides=(
-            gateway_tui_tracking_timing_overrides
-            if gateway_tui_tracking_timing_overrides.has_values()
-            else None
-        ),
-        mailbox_transport=request.mail_transport,
-        mailbox_root=request.mail_root.resolve() if request.mail_root is not None else None,
-        mailbox_account_dir=(
-            request.mail_account_dir.resolve() if request.mail_account_dir is not None else None
-        ),
-        declared_mailboxes=declared_mailbox,
+        requested_or_stored_mode=requested_or_stored_mode,
+        selection=selection,
+        display_style=display_style,
+        display_detail=display_detail,
+        tmux_selector=tmux_selector,
+        declared_mailbox=declared_mailbox,
         operator_prompt_mode=operator_prompt_mode,
         persistent_env_records=persistent_env_records,
         launch_profile_model_config=launch_profile_model_config,
@@ -2414,10 +2661,9 @@ def launch_project_agent(
         direct_tool_params=direct_tool_params,
         prompt_overlay_mode=prompt_overlay_mode,
         prompt_overlay_text=prompt_overlay_text,
-        managed_header_override=request.managed_header,
         launch_profile_managed_header_policy=launch_profile_managed_header_policy,
+        launch_profile_managed_header_section_policy=launch_profile_managed_header_section_policy,
         managed_header_section_overrides=managed_header_section_overrides,
-        launch_profile_managed_header_section_policy=(launch_profile_managed_header_section_policy),
         launch_profile_provenance=launch_profile_provenance,
         launch_profile_memo_seed=launch_profile_memo_seed,
         launch_profile_mail_notifier_appendix_text=launch_profile_mail_notifier_appendix_text,
@@ -2426,13 +2672,295 @@ def launch_project_agent(
         launch_profile_system_skill_policy=launch_profile_system_skill_policy,
         agent_definition_deployment=agent_definition_deployment,
         instance_runtime_values=instance_runtime_values,
-        force_mode=request.force_mode,
-        reuse_home=request.reuse_home,
+        source_agent_def_dir=source_agent_def_dir,
+        gateway_admin_seed=gateway_admin_seed,
+        gateway_plugins=gateway_plugins,
+        gateway_plugin_config_overrides=gateway_plugin_config_overrides,
+        deployment=deployment,
+        default_gateway_host=default_gateway_host,
+        default_gateway_port=default_gateway_port,
+        gateway_tui_tracking_timing_overrides=gateway_tui_tracking_timing_overrides,
+        profile_had_explicit_gateway_port=profile_had_explicit_gateway_port,
+    )
+
+
+def create_project_agent(
+    request: ProjectCreateRequest, *, project_dir: Path | None
+) -> LocalManagedAgentLaunchCompletion:
+    """Create one stopped managed-agent home from a profile or specialist."""
+
+    resolved = _resolve_project_birth_inputs(request, project_dir=project_dir, verb="create")
+    assert resolved.working_directory is not None
+    gateway_auto_attach = not request.no_gateway
+    requested_gateway_port = (
+        (request.gateway_port or resolved.default_gateway_port) if gateway_auto_attach else None
+    )
+    gateway_host = resolved.default_gateway_host if gateway_auto_attach else None
+    gateway_execution_mode: GatewayCurrentExecutionMode | None = (
+        "detached_process"
+        if gateway_auto_attach and request.gateway_background
+        else "tmux_auxiliary_window"
+        if gateway_auto_attach
+        else None
+    )
+
+    prepared_result = create_managed_agent_locally(
+        agents=str(resolved.specialist_metadata.resolved_preset_path(resolved.overlay)),
+        agent_name=resolved.resolved_name,
+        agent_id=request.agent_id,
+        agent_id_mode=request.agent_id_mode,
+        auth=resolved.resolved_auth,
+        session_name=_optional_non_empty_value(request.session_name),
+        tmux_selector=resolved.tmux_selector,
+        mode=resolved.selection.mode,
+        provider=resolved.specialist_metadata.provider,
+        working_directory=resolved.working_directory,
+        source_working_directory=resolved.overlay.project_root,
+        source_agent_def_dir=resolved.source_agent_def_dir,
+        source_project_dir=resolved.overlay.project_root if project_dir is not None else None,
+        headless_display_style=resolved.display_style or "plain",
+        headless_display_detail=resolved.display_detail or "concise",
+        gateway_auto_attach=gateway_auto_attach,
+        gateway_admin_seed=resolved.gateway_admin_seed,
+        gateway_plugins=resolved.gateway_plugins,
+        gateway_access_config=resolved.deployment,
+        gateway_host=None if resolved.deployment else gateway_host,
+        gateway_port=request.gateway_port if resolved.deployment else requested_gateway_port,
+        gateway_execution_mode=gateway_execution_mode,
+        gateway_tui_tracking_timing_overrides=(
+            resolved.gateway_tui_tracking_timing_overrides
+            if resolved.gateway_tui_tracking_timing_overrides.has_values()
+            else None
+        ),
+        mailbox_transport=request.mail_transport,
+        mailbox_root=request.mail_root.resolve() if request.mail_root is not None else None,
+        mailbox_account_dir=(
+            request.mail_account_dir.resolve() if request.mail_account_dir is not None else None
+        ),
+        declared_mailboxes=resolved.declared_mailbox,
+        operator_prompt_mode=resolved.operator_prompt_mode,
+        persistent_env_records=resolved.persistent_env_records,
+        launch_profile_model_config=resolved.launch_profile_model_config,
+        direct_model_config=resolved.direct_model_config,
+        launch_profile_tool_params=resolved.launch_profile_tool_params,
+        direct_tool_params=resolved.direct_tool_params,
+        prompt_overlay_mode=resolved.prompt_overlay_mode,
+        prompt_overlay_text=resolved.prompt_overlay_text,
+        managed_header_override=request.managed_header,
+        launch_profile_managed_header_policy=resolved.launch_profile_managed_header_policy,
+        managed_header_section_overrides=resolved.managed_header_section_overrides,
+        launch_profile_managed_header_section_policy=(
+            resolved.launch_profile_managed_header_section_policy
+        ),
+        launch_profile_provenance=resolved.launch_profile_provenance,
+        launch_profile_memo_seed=resolved.launch_profile_memo_seed,
+        launch_profile_mail_notifier_appendix_text=(
+            resolved.launch_profile_mail_notifier_appendix_text
+        ),
+        launch_profile_registered_skill_names=resolved.launch_profile_registered_skill_names,
+        launch_profile_private_skills=resolved.launch_profile_private_skills,
+        launch_profile_system_skill_policy=resolved.launch_profile_system_skill_policy,
+        agent_definition_deployment=resolved.agent_definition_deployment,
+        instance_runtime_values=resolved.instance_runtime_values,
+    )
+    return build_local_prepared_completion(
+        prepared_result=prepared_result,
+        agent_name=resolved.resolved_name,
+    )
+
+
+def launch_project_agent(
+    request: ProjectLaunchRequest, *, project_dir: Path | None
+) -> LocalManagedAgentLaunchCompletion:
+    """Create and launch one fresh managed-agent instance from a profile or specialist."""
+
+    resolved = _resolve_project_birth_inputs(request, project_dir=project_dir, verb="launch")
+    assert resolved.working_directory is not None
+    launch_env_overrides = _resolve_instance_env_set_or_click(request.env_set)
+    gateway_auto_attach = not request.no_gateway
+    requested_gateway_port = (
+        (request.gateway_port or resolved.default_gateway_port) if gateway_auto_attach else None
+    )
+    gateway_host = resolved.default_gateway_host if gateway_auto_attach else None
+    gateway_execution_mode: GatewayCurrentExecutionMode | None = (
+        "detached_process"
+        if gateway_auto_attach and request.gateway_background
+        else "tmux_auxiliary_window"
+        if gateway_auto_attach
+        else None
+    )
+
+    launch_result = launch_managed_agent_locally(
+        agents=str(resolved.specialist_metadata.resolved_preset_path(resolved.overlay)),
+        agent_name=resolved.resolved_name,
+        agent_id=request.agent_id,
+        agent_id_mode=request.agent_id_mode,
+        auth=resolved.resolved_auth,
+        session_name=_optional_non_empty_value(request.session_name),
+        tmux_selector=resolved.tmux_selector,
+        mode=resolved.selection.mode,
+        provider=resolved.specialist_metadata.provider,
+        working_directory=resolved.working_directory,
+        source_working_directory=resolved.overlay.project_root,
+        source_agent_def_dir=resolved.source_agent_def_dir,
+        source_project_dir=resolved.overlay.project_root if project_dir is not None else None,
+        headless_display_style=resolved.display_style or "plain",
+        headless_display_detail=resolved.display_detail or "concise",
+        launch_env_overrides=launch_env_overrides,
+        gateway_auto_attach=gateway_auto_attach,
+        gateway_admin_seed=resolved.gateway_admin_seed,
+        gateway_plugins=resolved.gateway_plugins,
+        gateway_access_config=resolved.deployment,
+        gateway_host=None if resolved.deployment else gateway_host,
+        gateway_port=request.gateway_port if resolved.deployment else requested_gateway_port,
+        gateway_execution_mode=gateway_execution_mode,
+        gateway_tui_tracking_timing_overrides=(
+            resolved.gateway_tui_tracking_timing_overrides
+            if resolved.gateway_tui_tracking_timing_overrides.has_values()
+            else None
+        ),
+        mailbox_transport=request.mail_transport,
+        mailbox_root=request.mail_root.resolve() if request.mail_root is not None else None,
+        mailbox_account_dir=(
+            request.mail_account_dir.resolve() if request.mail_account_dir is not None else None
+        ),
+        declared_mailboxes=resolved.declared_mailbox,
+        operator_prompt_mode=resolved.operator_prompt_mode,
+        persistent_env_records=resolved.persistent_env_records,
+        launch_profile_model_config=resolved.launch_profile_model_config,
+        direct_model_config=resolved.direct_model_config,
+        launch_profile_tool_params=resolved.launch_profile_tool_params,
+        direct_tool_params=resolved.direct_tool_params,
+        prompt_overlay_mode=resolved.prompt_overlay_mode,
+        prompt_overlay_text=resolved.prompt_overlay_text,
+        managed_header_override=request.managed_header,
+        launch_profile_managed_header_policy=resolved.launch_profile_managed_header_policy,
+        managed_header_section_overrides=resolved.managed_header_section_overrides,
+        launch_profile_managed_header_section_policy=(
+            resolved.launch_profile_managed_header_section_policy
+        ),
+        launch_profile_provenance=resolved.launch_profile_provenance,
+        launch_profile_memo_seed=resolved.launch_profile_memo_seed,
+        launch_profile_mail_notifier_appendix_text=(
+            resolved.launch_profile_mail_notifier_appendix_text
+        ),
+        launch_profile_registered_skill_names=resolved.launch_profile_registered_skill_names,
+        launch_profile_private_skills=resolved.launch_profile_private_skills,
+        launch_profile_system_skill_policy=resolved.launch_profile_system_skill_policy,
+        agent_definition_deployment=resolved.agent_definition_deployment,
+        instance_runtime_values=resolved.instance_runtime_values,
     )
     return build_local_launch_completion(
         launch_result=launch_result,
-        agent_name=resolved_name,
+        agent_name=resolved.resolved_name,
         session_name=request.session_name,
+    )
+
+
+def rebuild_project_agent(
+    request: ProjectRebuildRequest, *, project_dir: Path | None
+) -> LocalManagedAgentLaunchCompletion:
+    """Re-apply profile or specialist birth inputs onto one `stopped` agent's preserved home."""
+
+    resolved = _resolve_project_birth_inputs(request, project_dir=project_dir, verb="rebuild")
+    has_explicit_gateway_override = any(
+        (
+            request.gateway_port is not None,
+            request.gateway_background is not None,
+            resolved.gateway_plugins is not None,
+            resolved.gateway_plugin_config_overrides is not None,
+            resolved.deployment is not None,
+            resolved.gateway_admin_seed is not None,
+            resolved.gateway_tui_tracking_timing_overrides.has_values(),
+        )
+    )
+    requested_gateway_mode: GatewayMode | None = (
+        "bare"
+        if request.no_gateway is True
+        else "managed"
+        if has_explicit_gateway_override
+        else None
+    )
+    explicit_gateway_port = (
+        request.gateway_port
+        if request.gateway_port is not None
+        else (resolved.default_gateway_port if resolved.profile_had_explicit_gateway_port else None)
+    )
+    explicit_gateway_host = (
+        resolved.default_gateway_host
+        if resolved.profile_had_explicit_gateway_port and resolved.deployment is None
+        else None
+    )
+    gateway_execution_mode: GatewayCurrentExecutionMode | None = (
+        "detached_process"
+        if request.gateway_background is True
+        else "tmux_auxiliary_window"
+        if request.gateway_background is False
+        else None
+    )
+
+    prepared_result = rebuild_managed_agent_locally(
+        agent_id=request.agent_id,
+        agents=str(resolved.specialist_metadata.resolved_preset_path(resolved.overlay)),
+        agent_name=resolved.resolved_name,
+        auth=resolved.resolved_auth,
+        session_name=_optional_non_empty_value(request.session_name),
+        tmux_selector=resolved.tmux_selector,
+        mode=resolved.requested_or_stored_mode,
+        provider=resolved.specialist_metadata.provider,
+        working_directory=resolved.working_directory,
+        source_working_directory=resolved.overlay.project_root,
+        source_agent_def_dir=resolved.source_agent_def_dir,
+        source_project_dir=resolved.overlay.project_root if project_dir is not None else None,
+        headless_display_style=resolved.display_style,
+        headless_display_detail=resolved.display_detail,
+        gateway_mode=requested_gateway_mode,
+        gateway_admin_seed=resolved.gateway_admin_seed,
+        gateway_plugins=resolved.gateway_plugins,
+        gateway_plugin_config_overrides=resolved.gateway_plugin_config_overrides,
+        gateway_access_config=resolved.deployment,
+        gateway_host=explicit_gateway_host,
+        gateway_port=explicit_gateway_port,
+        gateway_execution_mode=gateway_execution_mode,
+        gateway_tui_tracking_timing_overrides=(
+            resolved.gateway_tui_tracking_timing_overrides
+            if resolved.gateway_tui_tracking_timing_overrides.has_values()
+            else None
+        ),
+        mailbox_transport=request.mail_transport,
+        mailbox_root=request.mail_root.resolve() if request.mail_root is not None else None,
+        mailbox_account_dir=(
+            request.mail_account_dir.resolve() if request.mail_account_dir is not None else None
+        ),
+        declared_mailboxes=resolved.declared_mailbox,
+        operator_prompt_mode=resolved.operator_prompt_mode,
+        persistent_env_records=resolved.persistent_env_records,
+        launch_profile_model_config=resolved.launch_profile_model_config,
+        direct_model_config=resolved.direct_model_config,
+        launch_profile_tool_params=resolved.launch_profile_tool_params,
+        direct_tool_params=resolved.direct_tool_params,
+        prompt_overlay_mode=resolved.prompt_overlay_mode,
+        prompt_overlay_text=resolved.prompt_overlay_text,
+        managed_header_override=request.managed_header,
+        launch_profile_managed_header_policy=resolved.launch_profile_managed_header_policy,
+        managed_header_section_overrides=resolved.managed_header_section_overrides,
+        launch_profile_managed_header_section_policy=(
+            resolved.launch_profile_managed_header_section_policy
+        ),
+        launch_profile_provenance=resolved.launch_profile_provenance,
+        launch_profile_memo_seed=resolved.launch_profile_memo_seed,
+        launch_profile_mail_notifier_appendix_text=(
+            resolved.launch_profile_mail_notifier_appendix_text
+        ),
+        launch_profile_registered_skill_names=resolved.launch_profile_registered_skill_names,
+        launch_profile_private_skills=resolved.launch_profile_private_skills,
+        launch_profile_system_skill_policy=resolved.launch_profile_system_skill_policy,
+        agent_definition_deployment=resolved.agent_definition_deployment,
+        instance_runtime_values=resolved.instance_runtime_values,
+    )
+    return build_local_prepared_completion(
+        prepared_result=prepared_result,
+        agent_name=resolved.resolved_name,
     )
 
 

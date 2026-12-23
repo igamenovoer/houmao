@@ -19,7 +19,7 @@ pixi run houmao-mgr project agents launch --profile researcher --name alice --ag
 
 In `name-hash` mode, the caller guarantees name uniqueness. Repeating the same normalized name produces the same ID and addresses the same logical agent. Names are case sensitive. A name lookup can be ambiguous when distinct IDs share a friendly name; select the returned `agent_id` explicitly for later operations.
 
-A supported launch establishes the managed identity. Subsequent managed relaunches preserve it.
+A supported `create` or `launch` establishes the managed identity. Subsequent `rebuild`, `start`, and `restart` cycles preserve it.
 
 ## Reusing an Agent or a Template
 
@@ -27,14 +27,15 @@ A brain built without identity inputs is a reusable template. It does not contai
 
 Managed launch resolves the ID before brain materialization and prompt rendering, then passes the same ID into runtime startup. The typed `AgentIdentityCreation` input provides the same decision for Python callers. UUID, `name-hash`, and `supplied` provenance is diagnostic metadata; callers still treat the resulting ID as opaque.
 
-Use a persisted ID with `--reuse-home` or `--force`. Explicit `--agent-id-mode name-hash` can select an existing identity in a deliberately name-based local setup. An ordinary friendly name does not select a preserved home under UUID defaults.
+Use a persisted ID with `project agents rebuild`, `agents single ... start`, or `agents single ... restart`. Explicit `--agent-id-mode name-hash` can select an existing identity in a deliberately name-based local setup. An ordinary friendly name does not select a preserved home under UUID defaults.
 
 ```bash
-pixi run houmao-mgr project agents launch --profile researcher --name alice --agent-id <persisted-id> --reuse-home
-pixi run houmao-mgr agents single --agent-id <persisted-id> relaunch
+pixi run houmao-mgr project agents rebuild --agent-id <persisted-id> --profile researcher
+pixi run houmao-mgr agents single --agent-id <persisted-id> start
+pixi run houmao-mgr agents single --agent-id <persisted-id> restart
 ```
 
-Resume, relaunch, discovery, manifest serialization, and registry refresh validate the stored identity. They never hash a name or generate a UUID to repair a missing durable ID. Invalid records fail explicitly so that another logical agent cannot silently inherit sessions, history, or mailbox ownership.
+Resume, `rebuild`, `start`, `restart`, discovery, manifest serialization, and registry refresh validate the stored identity. They never hash a name or generate a UUID to repair a missing durable ID. Invalid records fail explicitly so that another logical agent cannot silently inherit sessions, history, or mailbox ownership.
 
 ## Mail Addresses
 

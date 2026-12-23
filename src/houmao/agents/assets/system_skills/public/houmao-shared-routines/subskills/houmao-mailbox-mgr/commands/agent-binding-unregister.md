@@ -1,4 +1,4 @@
-# Leave Offline Mail Without Relaunch
+# Leave Offline Mail Without Restart
 
 ## Workflow
 

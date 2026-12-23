@@ -296,38 +296,31 @@ def test_preserved_runtime_reference_blocks_both_named_artifacts(
     assert binding.project_home_link.is_symlink() and binding.profile_home.is_dir()
 
 
-def test_force_clean_retry_finishes_a_stopped_predecessor_once(
+def test_remove_stopped_session_settles_owned_hermes_profile(
     owned_profile: tuple[Path, Path, HermesProfileBinding], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """`remove_managed_agent_session` removes the session envelope and settles Hermes profile ownership."""
+
     runtime, manifest, binding = owned_profile
     session = runtime / "sessions" / "hermes_headless" / "predecessor"
     session.mkdir(parents=True)
-    record = SimpleNamespace(
-        identity=SimpleNamespace(tool="hermes"), lifecycle=SimpleNamespace(state="active")
-    )
-    context = core._ManagedPredecessorHomeContext(
-        agent_name="worker",
-        agent_id="worker",
-        record=record,
-        home_id=binding.project_home_link.name,
-        home_path=binding.profile_home,
-        runtime_root=runtime,
-        last_tmux_session_name=None,
-        force_mode="clean",
-        target=SimpleNamespace(mode="local"),
+    session_manifest = session / "manifest.json"
+    session_manifest.write_text("{}\n", encoding="utf-8")
+    target = runtime_cleanup.ResolvedManagedSessionCleanupTarget(
+        manifest_path=session_manifest,
         session_root=session,
-        mailbox_cleanup_paths=(),
-        brain_manifest_path=manifest,
-        hermes_profile=binding,
+        payload=SimpleNamespace(
+            brain_manifest_path=str(manifest),
+            launch_plan=SimpleNamespace(hermes_profile=binding),
+            tmux=None,
+            tmux_session_name=None,
+            agent_id="worker",
+            agent_name="worker",
+        ),
+        resolution={"authority": "agent_id", "value": "worker"},
+        registry_record=None,
     )
-    operations = []
-
-    def stop(_: object) -> SimpleNamespace:
-        """Record the single confirmed transition away from the live worker."""
-
-        operations.append("stop")
-        record.lifecycle.state = "stopped"
-        return SimpleNamespace(success=True)
+    operations: list[str] = []
 
     def run(command: list[str], **_: object) -> CompletedProcess[str]:
         """Confirm physical cleanup before reporting an unresolved native identity."""
@@ -336,16 +329,25 @@ def test_force_clean_retry_finishes_a_stopped_predecessor_once(
         operations.append(verb)
         if verb == "delete":
             _native_delete(binding)
-            return CompletedProcess(command, 1)
+            return CompletedProcess(command, 0)
         return CompletedProcess(command, 0)
 
-    monkeypatch.setattr(core, "stop_managed_agent", stop)
-    monkeypatch.setattr(core, "resolve_live_agent_record_by_agent_id", lambda _: None)
+    monkeypatch.setattr(
+        runtime_cleanup, "resolve_managed_session_cleanup_target", lambda **_: target
+    )
+    monkeypatch.setattr(runtime_cleanup, "_cleanup_target_tmux_binding", lambda _: None)
+    monkeypatch.setattr(runtime_cleanup, "_require_current_cleanup_authority", lambda _: None)
+    monkeypatch.setattr(runtime_cleanup, "discover_runtime_session_envelopes", lambda _: ())
     monkeypatch.setattr(hermes_profile_cleanup.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="predecessor stopped.*cleanup is incomplete"):
-        core._perform_managed_force_takeover(context)
-    assert manifest.exists() and session.exists() and binding.project_home_link.is_symlink()
-    core._perform_managed_force_takeover(context)
-    assert operations == ["stop", "delete", "purge-identity"]
+
+    payload = runtime_cleanup.remove_managed_agent_session(
+        agent_id="worker",
+        agent_name=None,
+        dry_run=False,
+        force=False,
+        purge=False,
+    )
+    assert not payload["blocked_actions"]
+    assert operations == ["delete"]
     assert not manifest.exists() and not session.exists()
     assert not os.path.lexists(binding.project_home_link)

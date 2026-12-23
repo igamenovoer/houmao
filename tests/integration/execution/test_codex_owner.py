@@ -323,7 +323,7 @@ else:
         assert state["last_turn"]["result"] == "success"
         assert state["identity"]["execution_context"]["uid"] == sandbox.owner.uid
         _manager(sandbox, execution_entrypoint, [*scope, "gateway", "detach"])
-        _manager(sandbox, execution_entrypoint, [*scope, "relaunch"])
+        _manager(sandbox, execution_entrypoint, [*scope, "restart"])
         reattached = _manager(
             sandbox,
             execution_entrypoint,

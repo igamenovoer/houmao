@@ -43,7 +43,7 @@ Timezone matters:
 Rules:
 
 - a new tmux-backed live session gets one `generation_id`,
-- a successful relaunch rotates the live generation even when it reuses the tmux envelope,
+- a successful `start` or `restart --full` rotates the live generation even when it reuses the tmux envelope,
 - refreshes keep the same `generation_id`,
 - resume reuses the persisted `generation_id` when the same live session is being reclaimed,
 - a replacement publisher must use a different `generation_id`,
@@ -51,7 +51,7 @@ Rules:
 
 Fresh duplicate ownership is not allowed.
 
-An explicit relaunch can replace its captured old generation only when logical identity, backend identity, runtime pointers, execution binding, and tmux socket still match. Atomic publication runs under the logical owner's lock. Execution-bound controllers check the saved generation before control, and manifest writes compare the captured generation while holding the manifest lock. Manifest generation checks also block stale registry publication or teardown during the interval between committing the new manifest and replacing the registry projection.
+An explicit `start` or `restart` can replace its captured old generation only when logical identity, backend identity, runtime pointers, execution binding, and tmux socket still match. Atomic publication runs under the logical owner's lock. Execution-bound controllers check the saved generation before control, and manifest writes compare the captured generation while holding the manifest lock. Manifest generation checks also block stale registry publication or teardown during the interval between committing the new manifest and replacing the registry projection.
 
 If a fresh record already exists for the same canonical `agent_name` with a different `generation_id`:
 

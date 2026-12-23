@@ -156,9 +156,7 @@ def test_non_headless_display_rejection_precedes_launch_preparation(
     monkeypatch.setattr(project_easy, "materialize_project_agent_catalog_projection", projection)
     launch = _capture_launch(monkeypatch)
 
-    result = project_cli.invoke(
-        cli, ["project", "agents", "launch", *arguments, "--mode", mode, "--force", "clean"]
-    )
+    result = project_cli.invoke(cli, ["project", "agents", "launch", *arguments, "--mode", mode])
     assert result.exit_code == 1, result.output
     assert "require headless mode" in result.output
     assert repr(mode) in result.output

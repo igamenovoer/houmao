@@ -11,8 +11,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Mapping, Protocol, Sequence, cast
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
+from houmao.gateway.plugins import GatewayPluginConfiguration
+from houmao.gateway.plugins.configuration import apply_plugin_config_overrides
 from houmao.agents.realm_controller.errors import RetiredJoinedSessionError, SessionManifestError
 from houmao.agents.realm_controller.gateway_models import (
     DEFAULT_GATEWAY_MAIL_NOTIFIER_CONTEXT_ERROR_POLICY,
@@ -25,6 +27,8 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayAttachBackendMetadataWebV1,
     GatewayAttachBackendMetadataHeadlessV1,
     GatewayAttachBackendMetadataServiceV1,
+    GatewayCurrentExecutionMode,
+    GatewayDiagnosticLoggingConfigV1,
     GatewayDshCapabilitiesV1,
     GatewayAttachContractV1,
     GatewayCurrentInstanceV1,
@@ -42,8 +46,11 @@ from houmao.agents.realm_controller.gateway_models import (
     GatewayProtocolVersion,
     GatewayStatusV1,
     GatewayExecutionState,
+    GatewayTuiTrackingTimingConfigV1,
+    GatewayTuiTrackingTimingInput,
     default_gateway_execution_mode_for_backend,
     format_gateway_validation_error,
+    resolve_gateway_tui_tracking_timing_config,
 )
 from houmao.agents.realm_controller.managed_control import (
     MANAGED_SERVICE_BACKENDS,
@@ -268,6 +275,205 @@ def gateway_paths_from_session_root(*, session_root: Path) -> GatewayPaths:
     )
 
 
+def persist_gateway_desired_config(
+    paths: GatewayPaths,
+    *,
+    backend: BackendKind,
+    host_override: str | None = None,
+    port_override: int | None = None,
+    execution_mode_override: GatewayCurrentExecutionMode | None = None,
+    tui_tracking_timing_overrides: GatewayTuiTrackingTimingInput | None = None,
+    plugin_config: GatewayPluginConfiguration | None = None,
+    plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+) -> GatewayDesiredConfigV1:
+    """Merge and atomically persist ``desired-config.json`` for one gateway root.
+
+    Parameters
+    ----------
+    paths:
+        Resolved gateway filesystem layout for the session.
+    backend:
+        Runtime backend kind used to choose the default gateway execution mode.
+    host_override:
+        Optional explicit listener host override (``"127.0.0.1"`` or ``"0.0.0.0"``).
+    port_override:
+        Optional explicit listener port override; ``0`` clears any pinned port for
+        ephemeral assignment at start time.
+    execution_mode_override:
+        Optional explicit gateway execution mode override.
+    tui_tracking_timing_overrides:
+        Optional explicit TUI tracking timing overrides merged over existing config.
+    plugin_config:
+        Optional complete plugin configuration replacing any saved selection.
+    plugin_config_overrides:
+        Optional per-instance plugin config overrides applied to the selected plugins.
+    blueprint_gateway_defaults:
+        Optional blueprint-level gateway defaults used when no explicit or saved
+        setting is present.
+
+    Returns
+    -------
+    GatewayDesiredConfigV1
+        Validated and persisted desired gateway configuration.
+    """
+
+    existing = (
+        load_gateway_desired_config(paths.desired_config_path)
+        if paths.desired_config_path.is_file()
+        else None
+    )
+    resolved_host_raw: str | None
+    if host_override is not None:
+        resolved_host_raw = host_override
+    elif existing is not None and existing.desired_host is not None:
+        resolved_host_raw = existing.desired_host
+    elif blueprint_gateway_defaults is not None:
+        resolved_host_raw = blueprint_gateway_defaults.host
+    else:
+        resolved_host_raw = None
+    if resolved_host_raw is not None and resolved_host_raw not in {"127.0.0.1", "0.0.0.0"}:
+        raise SessionManifestError("Gateway host must resolve to exactly '127.0.0.1' or '0.0.0.0'.")
+    resolved_host = cast(GatewayHost | None, resolved_host_raw)
+
+    resolved_port: int | None
+    if port_override is not None:
+        if port_override < 0 or port_override > 65535:
+            raise SessionManifestError("Gateway port must be between 1 and 65535.")
+        resolved_port = None if port_override == 0 else port_override
+    elif existing is not None and existing.desired_port is not None:
+        resolved_port = existing.desired_port
+    elif blueprint_gateway_defaults is not None:
+        resolved_port = blueprint_gateway_defaults.port
+    else:
+        resolved_port = None
+
+    if execution_mode_override is not None:
+        resolved_execution_mode: GatewayCurrentExecutionMode = execution_mode_override
+    elif existing is not None:
+        resolved_execution_mode = existing.desired_execution_mode
+    else:
+        resolved_execution_mode = default_gateway_execution_mode_for_backend(backend)
+
+    resolved_timings: GatewayTuiTrackingTimingConfigV1 | None
+    if tui_tracking_timing_overrides is not None and (
+        isinstance(tui_tracking_timing_overrides, GatewayTuiTrackingTimingConfigV1)
+        or tui_tracking_timing_overrides.has_values()
+    ):
+        resolved_timings = resolve_gateway_tui_tracking_timing_config(
+            explicit=tui_tracking_timing_overrides,
+            desired=existing.desired_tui_tracking_timings if existing is not None else None,
+        )
+    else:
+        resolved_timings = existing.desired_tui_tracking_timings if existing is not None else None
+
+    resolved_diagnostic_logging: GatewayDiagnosticLoggingConfigV1 | None
+    if existing is not None and existing.desired_diagnostic_logging is not None:
+        resolved_diagnostic_logging = existing.desired_diagnostic_logging
+    elif blueprint_gateway_defaults is not None:
+        resolved_diagnostic_logging = blueprint_gateway_defaults.diagnostic_logging
+    else:
+        resolved_diagnostic_logging = None
+
+    selected_plugins = (
+        plugin_config
+        if plugin_config is not None
+        else (existing.desired_plugins if existing is not None else None)
+    )
+    if plugin_config_overrides:
+        selected_plugins = apply_plugin_config_overrides(selected_plugins, plugin_config_overrides)
+
+    desired_config = GatewayDesiredConfigV1(
+        desired_host=resolved_host,
+        desired_port=resolved_port,
+        desired_execution_mode=resolved_execution_mode,
+        desired_tui_tracking_timings=resolved_timings,
+        desired_diagnostic_logging=resolved_diagnostic_logging,
+        desired_plugins=selected_plugins,
+    )
+    write_gateway_desired_config(paths.desired_config_path, desired_config)
+    return desired_config
+
+
+def prepare_gateway_storage(
+    *,
+    manifest_path: Path,
+    backend: BackendKind,
+    tool: str,
+    session_id: str,
+    tmux_session_name: str,
+    working_directory: Path,
+    agent_def_dir: Path | None = None,
+    host_override: str | None = None,
+    port_override: int | None = None,
+    execution_mode_override: GatewayCurrentExecutionMode | None = None,
+    tui_tracking_timing_overrides: GatewayTuiTrackingTimingInput | None = None,
+    plugin_config: GatewayPluginConfiguration | None = None,
+    plugin_config_overrides: dict[str, dict[str, JsonValue]] | None = None,
+    blueprint_gateway_defaults: BlueprintGatewayDefaults | None = None,
+    clear_stale_attach_contract: bool = False,
+) -> GatewayPaths:
+    """Materialize non-live gateway metadata without creating live runtime artifacts.
+
+    Writes ``gateway_manifest.json``, ``desired-config.json``, ``protocol-version.txt``,
+    and initializes ``queue.sqlite`` if absent, while omitting ``attach.json``,
+    ``current-instance.json``, ``gateway.pid``, and ``relaunch-continuity.json``.
+    """
+
+    paths = require_gateway_paths_for_runtime_owned_manifest(manifest_path)
+    paths.gateway_root.mkdir(parents=True, exist_ok=True)
+    paths.logs_dir.mkdir(parents=True, exist_ok=True)
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    _write_text(paths.protocol_version_path, GATEWAY_PROTOCOL_VERSION + "\n")
+    _ensure_queue_database(paths.queue_path)
+    if not paths.events_path.exists():
+        _write_text(paths.events_path, "")
+    if clear_stale_attach_contract and paths.attach_path.exists():
+        paths.attach_path.unlink()
+
+    desired_config = persist_gateway_desired_config(
+        paths,
+        backend=backend,
+        host_override=host_override,
+        port_override=port_override,
+        execution_mode_override=execution_mode_override,
+        tui_tracking_timing_overrides=tui_tracking_timing_overrides,
+        plugin_config=plugin_config,
+        plugin_config_overrides=plugin_config_overrides,
+        blueprint_gateway_defaults=blueprint_gateway_defaults,
+    )
+
+    backend_metadata: (
+        GatewayAttachBackendMetadataHeadlessV1 | GatewayAttachBackendMetadataServiceV1 | None
+    )
+    if backend in MANAGED_WEB_BACKENDS:
+        backend_metadata = None
+    elif backend in MANAGED_SERVICE_BACKENDS:
+        backend_metadata = GatewayAttachBackendMetadataServiceV1(tool=tool)
+    else:
+        backend_metadata = GatewayAttachBackendMetadataHeadlessV1(
+            session_id=session_id,
+            tool=tool,
+            native_capabilities=GatewayDshCapabilitiesV1() if backend == "dsh_headless" else None,
+        )
+
+    gateway_manifest = GatewayManifestV1(
+        attach_identity=session_id,
+        backend=backend,
+        tmux_session_name=tmux_session_name,
+        working_directory=str(working_directory.resolve()),
+        backend_metadata=backend_metadata,
+        manifest_path=str(manifest_path.resolve()),
+        agent_def_dir=str(agent_def_dir.resolve()) if agent_def_dir is not None else None,
+        runtime_session_id=session_id,
+        native_surface=None,
+        desired_host=desired_config.desired_host,
+        desired_port=desired_config.desired_port,
+    )
+    write_gateway_manifest(paths.gateway_manifest_path, gateway_manifest)
+    return paths
+
+
 def ensure_gateway_capability(
     request: GatewayCapabilityPublication,
 ) -> GatewayPaths:
@@ -289,35 +495,11 @@ def ensure_gateway_capability(
     if not paths.events_path.exists():
         _write_text(paths.events_path, "")
 
-    desired_defaults = GatewayDesiredConfigV1(
-        desired_host=request.blueprint_gateway_defaults.host
-        if request.blueprint_gateway_defaults is not None
-        else None,
-        desired_port=request.blueprint_gateway_defaults.port
-        if request.blueprint_gateway_defaults is not None
-        else None,
-        desired_execution_mode=default_gateway_execution_mode_for_backend(request.backend),
-        desired_diagnostic_logging=request.blueprint_gateway_defaults.diagnostic_logging
-        if request.blueprint_gateway_defaults is not None
-        else None,
+    persist_gateway_desired_config(
+        paths,
+        backend=request.backend,
+        blueprint_gateway_defaults=request.blueprint_gateway_defaults,
     )
-    if paths.desired_config_path.is_file():
-        existing = load_gateway_desired_config(paths.desired_config_path)
-        desired_defaults = GatewayDesiredConfigV1(
-            desired_host=existing.desired_host
-            if existing.desired_host is not None
-            else desired_defaults.desired_host,
-            desired_port=existing.desired_port
-            if existing.desired_port is not None
-            else desired_defaults.desired_port,
-            desired_execution_mode=existing.desired_execution_mode,
-            desired_plugins=existing.desired_plugins,
-            desired_tui_tracking_timings=existing.desired_tui_tracking_timings,
-            desired_diagnostic_logging=existing.desired_diagnostic_logging
-            if existing.desired_diagnostic_logging is not None
-            else desired_defaults.desired_diagnostic_logging,
-        )
-    write_gateway_desired_config(paths.desired_config_path, desired_defaults)
 
     attach_contract = refresh_internal_gateway_publication(
         paths,

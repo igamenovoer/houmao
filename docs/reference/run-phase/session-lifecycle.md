@@ -2,7 +2,22 @@
 
 Module: `src/houmao/agents/realm_controller/runtime.py` — High-level session runtime orchestration.
 
-The session lifecycle covers starting, interacting with, resuming, and stopping agent sessions. The `RuntimeSessionController` is the main controller class that manages this lifecycle, backed by persisted session manifests that enable resume across process restarts.
+The session lifecycle separates **project-scoped home verbs** (`project agents create`, `project agents launch`, `project agents rebuild`) from **agent-scoped process verbs** (`agents single ... start`, `stop`, `restart`, `remove`; `agents self restart`) across three persisted registry states (`active`, `stopped`, `retired`). The `RuntimeSessionController` manages live sessions backed by persisted session manifests that enable start, resume, and restart across process lifecycles.
+
+```mermaid
+stateDiagram-v2
+    [*] --> stopped: project agents create
+    [*] --> active: project agents launch (create + start)
+    stopped --> stopped: project agents rebuild
+    stopped --> active: agents single ... start
+    active --> stopped: agents single ... stop
+    active --> active: agents single/self ... restart
+    stopped --> retired: agents single ... remove
+    active --> retired: agents single ... remove --force
+    stopped --> [*]: agents single ... remove --purge
+    retired --> [*]: agents single ... remove --purge
+    active --> [*]: agents single ... remove --force --purge
+```
 
 On the skill surface, a human operator uses `$houmao-admin-entrypoint agent-instance ...` with an explicit target. A managed agent uses `$houmao-agent-entrypoint agent-instance ...` after self-identity verification; self-scoped follow-up defaults to verified self. Both entrypoints delegate to the parent-scoped `houmao-shared-routines->houmao-agent-instance` child.
 
@@ -19,9 +34,9 @@ On the skill surface, a human operator uses `$houmao-admin-entrypoint agent-inst
 
 Claude supports `headless` and `tui`. Codex supports `headless`, `service`, and `tui` (defaulting to structured `codex_app_server_tui` on Codex CLI `0.170.0` or later), and Kimi supports all four modes. DeepSeek Harness (DSH) supports `headless`, `service`, and `web`. Hermes supports `tui`, `service`, and `headless`. Project launches default to `web` for DSH, `service` for Hermes, and `tui` for the other tools. Passive headless birth requires `headless`. The low-level Codex runtime start defaults to `headless` when both mode and backend are omitted.
 
-Legacy Codex `local_interactive` TUI tracking is deprecated and planned for retirement. New Codex `tui` births default to `codex_app_server_tui`, and explicit `local_interactive` launches for Codex require `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (emitting a retirement warning). Pre-existing persisted Codex `local_interactive` agents continue to allow read-only `state` inspection and `stop` without the environment variable while emitting a retirement warning, whereas `relaunch` (including stopped-session revival and gateway recovery) fails explicitly before mutating runtime state unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set.
+Legacy Codex `local_interactive` TUI tracking is deprecated and planned for retirement. New Codex `tui` births default to `codex_app_server_tui`, and explicit `local_interactive` launches for Codex require `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` (emitting a retirement warning). Pre-existing persisted Codex `local_interactive` agents continue to allow read-only `state` inspection and `stop` without the environment variable while emitting a retirement warning, whereas `start` and `restart` (including stopped-session revival and gateway recovery) fail explicitly before mutating runtime state unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set.
 
-Launch and inspection report `tool`, `mode`, `backend`, and `native_surface`. A terminal launch from a script includes a tmux attach command. A Web launch reports the native browser origin and session ID. For a routed launch, browser origins and tmux targets refer to the execution owner. Service and headless supervision panes are available for diagnostics. Relaunch selects the saved mode and backend even if the profile has changed.
+Create, launch, rebuild, and inspection report `tool`, `mode`, `backend`, and `native_surface` (`native_surface` is `null` until the first live start, and `create`/`rebuild` never auto-attach to tmux). A terminal launch from a script includes a tmux attach command. A Web launch reports the native browser origin and session ID. For a routed launch, browser origins and tmux targets refer to the execution owner. Service and headless supervision panes are available for diagnostics. `start` and `restart` select the saved mode and backend even if the profile has changed (use `project agents rebuild` on a `stopped` agent to apply updated profile settings).
 
 The launch result and agent identity share these fields. The sample uses a representative local origin and native session ID.
 
@@ -40,9 +55,14 @@ The launch result and agent identity share these fields. The sample uses a repre
 
 The current launch plan uses schema 3, the session manifest uses schema 6, the registry record uses schema 5, and the execution locator uses schema 2. Stop RC2 agents with RC2 before switching to the current runtime, then start fresh agents. Replace `defaults.posture.headless` with an explicit mode or omit it to use the project default.
 
-## RuntimeSessionController
+## RuntimeSessionController and Prepared Sessions
 
-`RuntimeSessionController` is the primary entry point for managing a live agent session. It is constructed via one of two class-level factory functions: `start_runtime_session` (for new sessions) or `resume_runtime_session` (for previously persisted sessions).
+`RuntimeSessionController` manages a live agent session. Runtime entrypoints split cleanly across non-live preparation, in-place stopped-home rebuild, fresh birth, and resume:
+
+- `prepare_runtime_session(...) -> PreparedRuntimeSession`: backs `houmao-mgr project agents create`. Persists `session_manifest.json` (`runtime.has_started = False`, `native_surface = None`, prepared `backend_state`, planned tmux binding, resolved mailboxes, and `gateway_mode`), writes `gateway_manifest.json`, `gateway/desired-config.json`, and any mail-notifier appendix when `gateway_mode == "managed"`, and publishes a `stopped` (`relaunchable = True`, `stop_reason = "created"`) registry record without spawning tmux, a provider process, or a gateway listener.
+- `rebuild_stopped_session(...) -> PreparedRuntimeSession`: backs `houmao-mgr project agents rebuild --agent-id <id>`. Validates `stopped` state, same runtime root, same tool family, and unchanged `gateway_mode`, re-projects Houmao-managed home files onto the preserved home under the manifest lock while keeping `agent_id`, provider-local history, memory, `session_root`, `queue.sqlite`, and gateway access files, merges explicit gateway overrides into `desired-config.json`, and publishes `stop_reason = "rebuilt"`.
+- `start_runtime_session(...) -> RuntimeSessionController`: backs fresh-birth `houmao-mgr project agents launch` (`create` followed by `start`), rejecting existing `active` or `stopped` owners for the resolved `agent_id`.
+- `resume_runtime_session(...) -> RuntimeSessionController`: loads a previously persisted session manifest for inspection or control.
 
 ### Starting a new session
 
@@ -152,7 +172,7 @@ The session root serves as the persistent root for all session-related state, in
 
 New runtime launches record an observed execution binding independently of `agent_id`. The binding identifies the actual owner UID/GID, host and durable context ID, state roots, execution profile, and admitted controller scope. Current-account launch records existing local-user authority without changing the caller's launch environment or requiring an executor configuration file. It initializes `execution-context.json` under the resolved runtime root when the launch prepares its runtime authority.
 
-The manifest stores the binding in `runtime.execution_binding` and the persisted launch plan. Strict validation requires those copies to agree. Resume restores the saved binding before backend reconstruction; controller operations restore it independently in each worker thread. A mismatched admitted context or actual UID/GID fails before control. Relaunch keeps this binding while updating live generation and surface handles. The owner lifecycle registry record publishes the same secret-free binding; discovery does not itself grant delegation rights.
+The manifest stores the binding in `runtime.execution_binding` and the persisted launch plan. Strict validation requires those copies to agree. Resume restores the saved binding before backend reconstruction; controller operations restore it independently in each worker thread. A mismatched admitted context or actual UID/GID fails before control. `rebuild`, `start`, and `restart` keep this binding while updating live generation and surface handles. The owner lifecycle registry record publishes the same secret-free binding; discovery does not itself grant delegation rights.
 
 ### Tmux Server Authority
 
@@ -210,62 +230,71 @@ Releases resources held by the session controller without necessarily terminatin
 
 Use scoped `agents single ... home` or `agents self home` to inspect the active native home. `refresh --check` observes common skill/MCP freshness without initiating reload. `refresh` chooses verified no-op, automatic future discovery, or a qualified native reload. It preserves the running agent and conversation, can have broader native extension effects, and never applies edited Houmao launch profiles or regenerates launch-derived materials. See [Native Home and Common-Plugin Refresh](native-refresh.md).
 
-### relaunch
+### `start` (`start_stopped_session`) and `restart`
 
 ```python
-def relaunch(
+def start_stopped_session(
     *,
     chat_session: RelaunchChatSessionSelection | None = None,
 ) -> SessionControlResult
+
+def restart(
+    *,
+    chat_session: RelaunchChatSessionSelection | None = None,
+    full: bool = False,
+) -> SessionControlResult
 ```
 
-Relaunches a tmux-backed managed session without rebuilding the brain home. Relaunch reuses the runtime-owned session root, existing built home, persisted launch authority, and tmux window `0`. It is the runtime primitive behind `houmao-mgr agents single ... relaunch`, the narrower `houmao-mgr agents self relaunch`, and gateway-managed relaunch recovery.
+Process lifecycle cleanly separates starting a `stopped` session from restarting or recovering an `active` session without rebuilding the brain home. Both reuse the runtime-owned session root, existing built home, persisted launch authority, and recorded birth tmux socket:
 
-A full relaunch rotates the generation and self-signing key under the runtime owner lock. After gateway loss, ordinary relaunch can recover the original generation when it verifies the same native body and CCCC registration. Use `--full` to replace the body explicitly.
+- **`start` (`agents single ... start`, backed by `start_stopped_session()` / `revive_stopped_session()`)**: transitions `stopped -> active` for created (`stop_reason = "created"`), stopped (`stop_reason = "operator_stop"`), or rebuilt (`stop_reason = "rebuilt"`) agents. Rejects healthy `active` records (directing to `restart`) and `retired` records. When `manifest.runtime.has_started` is `False` (a freshly `create`d agent) and no explicit `--chat-session-mode` was passed, `start` skips live-body gateway recovery and forces a fresh provider chat (`new`) rather than firing a launch profile's stored restart chat-session policy. On success, Houmao flips `has_started = True` so later `stop` + `start` or `restart` cycles follow normal continuation policy. Partial startup failures roll back cleanly.
+- **`restart` (`agents single ... restart` and active-only `agents self restart`, backed by `controller.restart()`)**: handles `active` (healthy, `degraded_missing_primary`, or `stale_missing_session`) sessions and rejects `stopped` records (directing to `start`). After gateway loss on a verified live body and original CCCC registration, ordinary `restart` recovers the original signing generation and retains private launch inputs. Passing `--full` replaces the body explicitly and rotates the runtime generation and self-signing key under the runtime owner lock, restoring durable settings and the saved root context (one-off `--env-set` assignments expire at that boundary). See [Launch Environment](launch-plan.md#managed-launch-environment).
 
-A recovered generation retains its private launch inputs. A full relaunch prepares the new generation from durable settings and the saved root context, including for an exact chat continuation. One-off environment assignments expire at that boundary. [Launch Environment](launch-plan.md#managed-launch-environment)
+After `start` or `restart`, use `houmao-mgr agents single --agent-id ID gateway status` to verify the selected listener before submitting more work.
 
-After relaunch, use `houmao-mgr agents single --agent-id ID gateway status` to verify the selected listener before submitting more work.
+To apply updated launch-profile or specialist inputs while preserving provider-local home state and session/gateway continuity, stop the agent (if active), run `houmao-mgr project agents rebuild --agent-id <id> --profile <name>`, and then run `houmao-mgr agents single --agent-id <id> start`.
 
-Fresh project launch can also intentionally target a preserved home through `houmao-mgr project agents launch --reuse-home`, but that is a different lifecycle shape. Reuse-home launch rebuilds current Houmao-managed launch inputs onto one compatible preserved home, creates a new live session root and new registry authority, and does not automatically consume relaunch-only chat-session policy. Relaunch remains the supported path when the operator wants to restart the same built session/home posture rather than request a fresh launch over preserved provider-local state.
-
-The optional relaunch chat-session selector controls provider-native startup behavior:
+The optional chat-session selector (`--chat-session-mode` / `--chat-session-id`) controls provider-native startup behavior:
 
 | Mode | Meaning |
 | --- | --- |
-| `new` | Start a fresh provider chat. This is the default and preserves prior relaunch behavior. |
+| `new` | Start a fresh provider chat. Default when no stored policy applies, and always the default on initial `start` of a never-started `create`d agent (`has_started = false`) unless explicitly overridden. |
 | `tool_last_or_new` | Ask the provider CLI to continue its latest stored chat, falling back according to that provider's native behavior. |
-| `exact` | Resume the exact provider-native session id supplied by the caller. |
+| `exact` | Resume the exact provider-native session ID supplied by the caller (`--chat-session-id <id>`). |
 
-For local interactive TUI sessions, the selector is translated into startup arguments before the provider process is respawned in tmux window `0`. The maintained mappings are Claude Code `--continue` or `--resume <session_id>`, Codex `resume --last` or `resume <session_id>`, and Kimi Code `--continue` or `--session <session_id>`. For native headless sessions, the selector is stored as the startup/default chat-session policy for the next managed headless prompt; relaunch itself does not send a provider turn.
+For local interactive TUI sessions, the selector is translated into startup arguments before the provider process is spawned in tmux window `0`. The maintained mappings are Claude Code `--continue` or `--resume <session_id>`, Codex `resume --last` or `resume <session_id>`, and Kimi Code `--continue` or `--session <session_id>`. For native headless sessions, `start` and `restart` record the selector as the startup/default chat-session policy for the next managed headless prompt; neither command sends a provider turn itself.
 
-The relaunch uses the saved authoring inputs to resolve Claude or Codex permissions before provider startup. Claude and Codex TUI and headless startup use native configuration and CLI options. Exact Codex `codex_app_server` and `codex_app_server_tui` continuation sends the resolved approval and sandbox settings to `thread/resume` and verifies the native response before reporting readiness; in `codex_app_server_tui`, a fresh detached `ServiceOwner` binds the verified thread before launching a fresh tmux Codex TUI pane. Pre-existing legacy Codex `local_interactive` sessions refuse `relaunch` unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set. [Launch Policy](../build-phase/launch-policy.md), [Codex App-Server Service and Structured TUI](codex-app-server-service.md).
+`start` and `restart` use the saved authoring inputs to resolve Claude or Codex permissions before provider startup. Claude and Codex TUI and headless startup use native configuration and CLI options. Exact Codex `codex_app_server` and `codex_app_server_tui` continuation sends the resolved approval and sandbox settings to `thread/resume` and verifies the native response before reporting readiness; in `codex_app_server_tui`, a fresh detached `ServiceOwner` binds the verified thread before launching a fresh tmux Codex TUI pane. Pre-existing legacy Codex `local_interactive` sessions refuse `start` and `restart` unless `HOUMAO_CODEX_LEGACY_TUI_TRACKING=1` is set. [Launch Policy](../build-phase/launch-policy.md), [Codex App-Server Service and Structured TUI](codex-app-server-service.md).
 
-When a local interactive relaunch resumes an existing provider chat, the runtime does not replay bootstrap-message role injection into that resumed chat. For Kimi, it verifies and repairs the managed native system prompt before respawning the provider, without submitting any role turn.
+When a local interactive `start` or `restart` resumes an existing provider chat, the runtime does not replay bootstrap-message role injection into that resumed chat. For Kimi, it verifies and repairs the managed native system prompt before respawning the provider, without submitting any role turn.
 
-For Kimi Code 2.1.1 or later, resumed TUI startup accepts native `--auto` or `--yolo` with `--continue` or `--session <session_id>`. Houmao preserves the selected continuation and model, validates prompt precedence, and repairs `$KIMI_CODE_HOME/SYSTEM.md` when needed. Explicit `manual` mode uses the private home default on fresh startup and requires `--chat-session-mode new` for TUI relaunch.
+For Kimi Code 2.1.1 or later, resumed TUI startup accepts native `--auto` or `--yolo` with `--continue` or `--session <session_id>`. Houmao preserves the selected continuation and model, validates prompt precedence, and repairs `$KIMI_CODE_HOME/SYSTEM.md` when needed. Explicit `manual` mode uses the private home default on fresh startup and requires `--chat-session-mode new` for TUI `start` or `restart`.
 
-The Kimi TUI unattended posture requires `auto`. An `as_is` relaunch with omitted permission mode restores the native session's permission settings. Houmao sets policy through startup options before sending any managed input.
+The Kimi TUI unattended posture requires `auto`. An `as_is` `start` or `restart` with omitted permission mode restores the native session's permission settings. Houmao sets policy through startup options before sending any managed input.
 
-## Degraded and stale recovery
+## Degraded and Stale Recovery
 
-When a managed agent's registry record claims `active` but the underlying tmux session is broken, selected-agent `agents single ... stop` and `agents single ... relaunch` route through dedicated recovery helpers instead of failing with a generic unusable-target error. The runtime probes tmux authority first, classifies the session as `healthy`, `degraded_missing_primary`, or `stale_missing_session`, and then dispatches to the appropriate recovery path.
+When a managed agent's registry record claims `active` but the underlying tmux session is broken, selected-agent `agents single ... stop`, `agents single ... restart`, and `agents single ... remove --force --purge` route through dedicated recovery helpers instead of failing with a generic unusable-target error. The runtime probes tmux authority on the recorded socket first, classifies the session as `healthy`, `degraded_missing_primary`, or `stale_missing_session`, and then dispatches to the appropriate recovery path.
 
-For degraded sessions, the gateway remnant is cleaned up and the primary surface is rebuilt. For stale sessions with unreadable manifest authority, the record is retired and the operator is directed to a fresh `project agents launch`. See [Degraded and Stale Active Recovery](degraded-stale-recovery.md) for the full probe model, recovery paths, and cleanup integration.
+For degraded sessions, the gateway remnant is cleaned up and the primary surface is rebuilt on `restart`. For stale sessions with unreadable manifest authority, `restart` fails explicitly and directs the operator to `agents single ... remove --force --purge` followed by a fresh `project agents launch`. See [Degraded and Stale Active Recovery](degraded-stale-recovery.md) for the full probe model, recovery paths, and removal integration.
 
-## Lifecycle flow
+## Lifecycle Flow
 
 ```mermaid
 flowchart TD
-    A[build-brain] -->|BrainManifest| B[start_runtime_session]
-    B --> C[build_launch_plan]
+    A[build-brain] -->|BrainManifest| B[prepare_runtime_session / start_runtime_session]
+    B -->|create: stopped| S[Stopped prepared session]
+    S -->|rebuild_stopped_session| S
+    S -->|start_stopped_session| E[Live active session]
+    B -->|launch: active| C[build_launch_plan]
     C --> D[Backend dispatch]
-    D --> E[Live session]
+    D --> E
     E --> F{Interact}
     F -->|send_prompt| E
     F -->|interrupt| E
-    F -->|relaunch| E
-    F -->|terminate| G[Session ended]
+    F -->|restart| E
+    F -->|stop| S
+    S -->|remove| G[Retired or purged]
     F -->|close| H[Detached]
     B --> I[Session manifest persisted]
     I -->|resume_runtime_session| E
@@ -328,7 +357,7 @@ sequenceDiagram
     CTL-->>Op: ready
 ```
 
-## Relaunch sequence
+## Restart Sequence
 
 ```mermaid
 sequenceDiagram
@@ -339,14 +368,14 @@ sequenceDiagram
     participant BE as Backend
     participant TM as tmux
 
-    Op->>CLI: agents single ... relaunch<br/>(optional chat-session selector)
-    CLI->>RT: RuntimeSessionController.relaunch()
-    RT->>MF: read persisted relaunch authority
-    RT->>BE: relaunch(chat_session)
+    Op->>CLI: agents single ... restart<br/>(optional chat-session selector)
+    CLI->>RT: RuntimeSessionController.restart()
+    RT->>MF: read persisted session authority
+    RT->>BE: restart(chat_session)
     BE->>TM: respawn provider<br/>in window 0
     TM-->>BE: provider surface restored
     BE-->>RT: SessionControlResult
-    RT-->>CLI: relaunch result
+    RT-->>CLI: restart result
 ```
 
 ## Finalized Usage and Turn Artifacts
@@ -366,7 +395,7 @@ The private accounting evidence includes:
 
 Completed, failed, and interrupted headless turns produce final lifecycle records even when token metrics are unavailable. An interruption can preserve known request measurements with partial availability. Controller timeout alone leaves accounting pending while the provider process remains active.
 
-Gateway startup and passive-server recovery resume source checkpoints and reconcile missing final records using their original evidence. Relaunch does not relabel older records with the new registry generation. Provider-chat reset establishes a separate provider binding or counter epoch while preserving the runtime-session usage cursor.
+Gateway startup and passive-server recovery resume source checkpoints and reconcile missing final records using their original evidence. `start` and `restart` do not relabel older records with the new registry generation. Provider-chat reset establishes a separate provider binding or counter epoch while preserving the runtime-session usage cursor.
 
 Qualified TUI agents use their bound native JSONL logs and structured lifecycle markers. Direct native turns can produce native-observed records. A managed prompt whose provider-turn association is unresolved remains an explicit collection limitation rather than producing a guessed or duplicate charge.
 
@@ -374,9 +403,9 @@ Use gateway `GET /v1/usage` or maintained `GET /houmao/agents/{agent_ref}/usage`
 
 ## Execution-Bound Lifecycle
 
-Project launch can select a provisioned execution context with `--executor <name>`. Delegation occurs before project projection, credential/native-home preparation, runtime directories, or tmux creation. Later selected-agent controls enter the saved owner route rather than reconstructing a foreign manifest in the operator process. Logical agent identity, OS ownership, admitted controller scope, and live generation remain distinct.
+Project `create`, `launch`, and `rebuild` can select a provisioned execution context with `--executor <name>`. Delegation occurs before project projection, credential/native-home preparation, runtime directories, or tmux creation. Delegated `create` publishes an `ExecutorAgentLocatorV1` cleanly even when `native_surface` is `null`. Later selected-agent controls enter the saved owner route rather than reconstructing a foreign manifest in the operator process. Logical agent identity, OS ownership, admitted controller scope, and live generation remain distinct.
 
-Resume/inspect, interrupt, stop, and relaunch preserve the owner binding. Relaunch changes live generation and handles within that context; it does not migrate the agent when an execution profile changes. Stop returns owner-qualified cleanup pointers and retains the locator for later recovery. Concurrent generation replacement produces a conflict; route loss or an indeterminate result never triggers automatic replay or caller-local fallback.
+Resume/inspect, interrupt, `rebuild`, `start`, `stop`, `restart`, and `remove` preserve the owner binding. `start` and `restart` change live generation and handles within that context; they do not migrate the agent when an execution profile changes. Stop returns owner-qualified session locators and retains the locator for later recovery or removal. Concurrent generation replacement produces a conflict; route loss or an indeterminate result never triggers automatic replay or caller-local fallback.
 
 Every tmux operation uses the captured socket and exact agent handles. Delegated entry clears both TMUX and TMUX_PANE. Teardown affects only the selected agent and never restarts or kills the shared localhost tmux server. Owner-side control retains its existing backend/gateway contracts; interactive terminal forwarding and unbounded streaming are outside the finite execution transport.
 

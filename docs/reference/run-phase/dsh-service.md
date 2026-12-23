@@ -12,12 +12,12 @@ The manager and authenticated gateway use the same current owner. The gateway en
 
 ## Lifecycle
 
-A failed gateway limits the managed agent to saved observations until relaunch. During an active prompt, Houmao projects correlated ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and `usage_update`) into live `ServiceTurnActivityV1` observations while keeping final replies and usage tied to the verified native journal flush. Service turns default to unbounded execution budgets while the ACP connection stays healthy; if a caller sets `turn_timeout_seconds` or `inactivity_timeout_seconds` and it expires, the adapter sends session-scoped `session/cancel` first and settles cleanly as `interrupted` before degrading to `uncertain`. An interrupt targets the active operation and waits for bounded native settlement. Stop closes the native session and reaps the owned service. An explicit exact relaunch creates a new service incarnation using the saved conversation in the same workspace and private home.
+A failed gateway limits the managed agent to saved observations until `agents single ... restart`. During an active prompt, Houmao projects correlated ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, and `usage_update`) into live `ServiceTurnActivityV1` observations while keeping final replies and usage tied to the verified native journal flush. Service turns default to unbounded execution budgets while the ACP connection stays healthy; if a caller sets `turn_timeout_seconds` or `inactivity_timeout_seconds` and it expires, the adapter sends session-scoped `session/cancel` first and settles cleanly as `interrupted` before degrading to `uncertain`. An interrupt targets the active operation and waits for bounded native settlement. `stop` closes the native session and reaps the owned service. An explicit exact `start` (from `stopped`) or `restart` (from `active`) creates a new service incarnation using the saved conversation in the same workspace and private home.
 
 ```bash
 houmao-mgr agents single --agent-id "$agent_id" state
 houmao-mgr agents single --agent-id "$agent_id" stop
-houmao-mgr agents single --agent-id "$agent_id" relaunch \
+houmao-mgr agents single --agent-id "$agent_id" start \
   --chat-session-mode exact --chat-session-id "$native_session_id"
 ```
 
@@ -25,8 +25,8 @@ If the native child or service owner disappears, state exposes unavailable or un
 
 ## Native Home
 
-The service reads role text, provider configuration, and the configured skill loader when it starts. It binds qualified typed MCP declarations when it creates or resumes the ACP session. `refresh --check` reports these boundaries for the current service. Apply edited startup resources with an explicit relaunch. Use the exact session option when preserving the conversation. [Native home and refresh](native-refresh.md).
+The service reads role text, provider configuration, and the configured skill loader when it starts. It binds qualified typed MCP declarations when it creates or resumes the ACP session. `refresh --check` reports these boundaries for the current service. Apply edited startup resources with an explicit `restart` (or `stop` + `project agents rebuild` + `start` for changed birth inputs). Use the exact session option when preserving the conversation. [Native home and refresh](native-refresh.md).
 
-Unattended launch requires `danger-full-access` and `never`. Use `as_is` to select a custom sandbox or approval policy. Omitted `as_is` fields use the native baseline. The native session binding verifies the selected permission preset on startup and exact relaunch. [DSH permission fields](dsh-headless.md#startup-permissions-and-prompt-provenance)
+Unattended launch requires `danger-full-access` and `never`. Use `as_is` to select a custom sandbox or approval policy. Omitted `as_is` fields use the native baseline. The native session binding verifies the selected permission preset on startup, `start`, and exact `restart`. [DSH permission fields](dsh-headless.md#startup-permissions-and-prompt-provenance)
 
 A supported request-scoped model or reasoning override is temporary. The owner verifies that it restored the prior setting before admitting conflicting work.

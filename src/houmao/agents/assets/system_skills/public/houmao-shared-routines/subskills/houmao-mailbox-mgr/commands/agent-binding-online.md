@@ -12,7 +12,7 @@ metadata:
     Forms such as `X()` and `X->Y()` are invalid for skill or subskill entrypoints.
 ---
 
-# Manage Online Mailbox Binding Without Relaunch
+# Manage Online Mailbox Binding Without Restart
 
 ## Workflow
 

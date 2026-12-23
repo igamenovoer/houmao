@@ -76,7 +76,7 @@ A launch profile may store, with no inline secrets:
 - declarative mailbox configuration (transport, root, address, principal id, and Stalwart-only fields when applicable),
 - launch posture defaults (run mode, tmux server, headless pane display, gateway auto-attach, fixed loopback gateway port),
 - an optional gateway mail-notifier appendix default,
-- a relaunch-only provider chat-session policy for future selected-agent `agents single ... relaunch` operations,
+- a stored restart chat-session policy for future `agents single ... start` (after first start), `agents single ... restart`, and `agents self restart` operations,
 - a managed prompt-header whole-header policy (`inherit`, `enabled`, or `disabled`) plus optional per-section policy (`identity`, `memo-cue`, `houmao-runtime-guidance`, `automation-notice`, `task-reminder`, and `mail-ack` set to `enabled` or `disabled`),
 - a prompt overlay (mode plus inline text or a referenced file),
 - an optional memo seed for managed memory (`houmao-memo.md` and/or contained `pages/`) plus one apply policy.
@@ -130,13 +130,9 @@ flowchart TD
 Rules:
 
 - Fields omitted by a higher-priority layer survive from the next lower-priority layer.
-- Direct CLI overrides win over launch-profile defaults but **never rewrite the stored launch profile**. Overrides such as `--agent-name`, `--agent-id`, `--auth`, and `--workdir` apply to one launch and are dropped on the next launch from the same profile.
-- `--reuse-home` is also override-only. `houmao-mgr project agents launch --reuse-home` reuses one compatible preserved home for the resolved managed identity, rebuilds current Houmao-managed launch inputs onto that home, and still creates fresh live session authority for the new launch. The flag is not stored back into the profile.
-- Launch-time force takeover is also override-only. `--force [keep-stale|clean]` applies to the current `project agents launch` invocation, never persists into the stored profile, and never changes what the next launch from that profile will request by default.
-- Bare `--force` means `keep-stale`: Houmao resolves the live-owner conflict, reuses the predecessor managed home, and leaves untouched stale artifacts alone. If stale leftovers break the replacement launch, the operator must clean or correct them explicitly.
-- `--force clean` is the explicit destructive variant: Houmao stops the predecessor and removes only predecessor-owned replaceable launch artifacts before rebuilding, while preserving unrelated operator-owned paths and shared mailbox message stores.
-- `--reuse-home` never silently falls back to a new home. The preserved home must belong to the same managed identity, runtime root, and tool family, and its home path must still exist on disk. `--reuse-home` alone does not replace a fresh live owner, and `--reuse-home --force clean` is rejected because `clean` would destroy the preserved home the operator asked to keep.
-- Stored relaunch chat-session policy is not a birth-time launch default and does not affect first launch. It is carried as secret-free launch-profile provenance so later `agents single ... relaunch` can decide whether the provider TUI should start fresh, ask the provider for its latest chat, or resume an exact provider session id.
+- Direct CLI overrides win over launch-profile defaults but **never rewrite the stored launch profile**. Overrides such as `--agent-name`, `--agent-id`, `--auth`, and `--workdir` apply to one `create`, `launch`, or `rebuild` and are dropped on the next command from the same profile.
+- Home lifecycle stays explicit and separate from process lifecycle: `project agents create` materializes a `stopped` home (`has_started = false`, `native_surface = null`, `stop_reason = "created"`) without starting live processes, `project agents launch` performs fresh birth only (`create` + `start`), and `project agents rebuild --agent-id <id>` re-projects Houmao-managed home files onto a compatible `stopped` home (`stop_reason = "rebuilt"`) while keeping `agent_id`, provider-local history, memory, and session/gateway continuity. None of these mutate the stored launch profile.
+- Stored restart chat-session policy is not a birth-time launch default and never applies to first launch or to the initial `agents single ... start` of a freshly `create`d agent (`has_started = false`) unless `--chat-session-mode` is passed explicitly. It is carried as secret-free launch-profile provenance so later `stop` + `start` or `restart` cycles can decide whether the provider should start fresh, ask the provider for its latest chat, or resume an exact provider session ID.
 - Live runtime mutations such as late filesystem mailbox registration are runtime-owned. They affect the running session and the runtime manifest, but they never rewrite the stored launch profile.
 - For project profiles, the easy lane compiles down through the same five layers — the specialist resolves into a recipe-backed source layer before the launch-profile layer applies.
 - Managed system-skill policy resolves as a source/profile pair before the managed home is built. Source specialists and recipes default to the managed `agent` pack; launch profiles default to inheriting the source's effective pack selection.
@@ -179,7 +175,7 @@ houmao-mgr project profile set --name worker-display --clear-headless-display-de
 
 Display settings require the resolved run mode to be `headless`. Select it with `--mode headless` or save it in the profile as shown above. Houmao rejects both direct and inherited display settings if the resolved mode is `tui`, `service`, or `web`.
 
-Houmao records the effective style and detail in the instance's runtime manifest and uses those values when the same instance resumes or relaunches. A fresh launch resolves them again from the current profile and launch flags. [Headless Display Options](../reference/cli/houmao-mgr.md#headless-display-options)
+Houmao records the effective style and detail in the instance's runtime manifest and uses those values when the same instance resumes, starts, or restarts. A fresh create, launch, or rebuild resolves them again from the current profile and CLI flags. [Headless Display Options](../reference/cli/houmao-mgr.md#headless-display-options)
 
 ## Managed System-Skill Policy
 
@@ -199,7 +195,7 @@ Launch profiles may store profile-owned policy under `defaults.system_skills` wi
 - `replace` — use exactly the selected packs from the profile.
 - `none` — install no current Houmao-owned system skills.
 
-Pack ids are validated against the versioned manifest. On reused homes, Houmao synchronizes the config-owned standalone paths to the effective pack selection while preserving unrelated user skills. Registered project skills and profile-private skills cannot use standalone or shared-child names because those surfaces share the visible skill root or parent-scoped routing namespace.
+Pack ids are validated against the versioned manifest. On rebuilt homes (`project agents rebuild`), Houmao synchronizes the config-owned standalone paths to the effective pack selection while preserving unrelated user skills. Registered project skills and profile-private skills cannot use standalone or shared-child names because those surfaces share the visible skill root or parent-scoped routing namespace.
 
 Examples:
 
@@ -225,17 +221,17 @@ houmao-mgr project profile set --name minimal --no-system-skills
 houmao-mgr internals native-agent launch-dossiers set --name researcher --clear-system-skills
 ```
 
-## Relaunch Chat Sessions
+## Restart Chat-Session Policy
 
-A launch profile may store a relaunch-only `chat_session` policy under its projected `relaunch` block. The supported modes are:
+A launch profile may store an optional restart `chat_session` policy under its projected `relaunch` block (configured via `--relaunch-chat-session-mode`, `--relaunch-chat-session-id`, and `--clear-relaunch-chat-session`). The supported modes are:
 
-- `new` — relaunch starts a fresh provider chat.
-- `tool_last_or_new` — relaunch asks the provider CLI to continue its latest chat when supported, or create one according to the provider's native behavior.
-- `exact` — relaunch resumes the exact provider chat id stored as `id`.
+- `new`: `start` or `restart` starts a fresh provider chat.
+- `tool_last_or_new`: `start` or `restart` asks the provider CLI to continue its latest chat when supported, or create one according to the provider's native behavior.
+- `exact`: `start` or `restart` resumes the exact provider chat ID stored as `id`.
 
-This policy applies only to future instances launched from the profile. It does not mutate already-running agents, recipes, specialists, or the provider's own chat store. A direct `houmao-mgr agents single --agent-name <name> relaunch --chat-session-mode ...` override wins for that one relaunch and does not rewrite the stored profile.
+This policy applies only to future instances created or launched from the profile, and never applies to first launch or to the initial `agents single ... start` of a freshly `create`d agent (`has_started = false`) unless `--chat-session-mode` is passed explicitly. Once the agent has completed its first start (`has_started = true`), subsequent `stop` + `start` or `restart` invocations honor the stored policy. It does not mutate already-running agents, recipes, specialists, or the provider's own chat store. A direct `houmao-mgr agents single --agent-name <name> start|restart --chat-session-mode ...` or `houmao-mgr agents self restart --chat-session-mode ...` override wins for that one invocation and does not rewrite the stored profile.
 
-That same relaunch policy is still relaunch-only even when an operator uses `--reuse-home` on a fresh launch. Reuse-home preserves provider-local history in the reused home, so provider-native surfaces such as `/resume` may still observe that history after startup, but Houmao does not automatically translate the stored relaunch policy into fresh-launch startup arguments.
+When an operator updates a `stopped` home with `houmao-mgr project agents rebuild --agent-id <id> --profile <name>`, Houmao preserves provider-local history and `has_started` on disk; the following `agents single --agent-id <id> start` applies first-launch `new` semantics if the agent has never started yet, or the stored restart policy if it has already run once.
 
 ## Prompt Overlays
 
@@ -329,7 +325,7 @@ Inspection commands surface that provenance:
 Use the easy lane (`project specialist` plus `project profile`) when:
 
 - you want one specialist with a small set of opinionated defaults,
-- you want the same specialist relaunched with the same managed-agent name, workdir, mailbox, and credential lane each time,
+- you want the same specialist created or launched with the same managed-agent name, workdir, mailbox, and credential lane each time,
 - you do not want to hand-author the underlying recipe.
 
 Use the explicit lane (`internals native-agent recipes` plus `internals native-agent launch-dossiers`) when:
@@ -377,8 +373,9 @@ Canonical authoring surfaces:
 houmao-mgr project specialist create --name <name> --tool <tool> ...
 houmao-mgr project profile create --name <profile> --specialist <name> ...
 houmao-mgr project profile set --name <profile> ...
-houmao-mgr project agents launch --profile <profile>           # project-profile-backed
-houmao-mgr project agents launch --profile <profile> --reuse-home
+houmao-mgr project agents create --profile <profile>            # materialize stopped home
+houmao-mgr project agents launch --profile <profile>            # fresh birth (create + start)
+houmao-mgr project agents rebuild --agent-id <id> --profile <profile>  # update stopped home in place
 houmao-mgr project agents launch --specialist <name> --name <managed-name>
 
 # Explicit lane
@@ -386,9 +383,9 @@ houmao-mgr internals native-agent recipes add --name <recipe> --role <role> --to
 houmao-mgr internals native-agent launch-dossiers add --name <profile> --recipe <recipe> ...
 ```
 
-`--profile` and `--specialist` cannot be combined on `project agents launch`. Root/global/single `agents launch` paths are not maintained public launch paths.
+`--profile` and `--specialist` cannot be combined on `project agents create`, `project agents launch`, or `project agents rebuild`. Root/global/single `agents launch` paths are not maintained public launch paths.
 
-Use `--reuse-home` when you want fresh launch inputs plus preserved provider-local home state. Use `agents single ... relaunch` when you want the same built session/home posture restarted without rebuilding. `--reuse-home` never persists into the reusable profile itself.
+Use `project agents rebuild --agent-id <id>` followed by `agents single --agent-id <id> start` when you want updated birth inputs applied to a `stopped` agent's preserved home. Use `agents single --agent-id <id> start` to start a `stopped` agent without rebuilding its home, and `agents single --agent-id <id> restart` (or `agents self restart`) to restart or recover an `active` agent in place. For a clean replacement, run `agents single --agent-id <id> remove --force --purge` before `project agents launch`.
 
 `project agents presets ...` remains valid as a compatibility alias for the same files that `internals native-agent recipes ...` administers; both names map to `.houmao/agents/presets/<name>.yaml`.
 

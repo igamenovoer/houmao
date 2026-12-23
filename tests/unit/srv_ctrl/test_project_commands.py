@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
-import click
 from click.testing import CliRunner
 import pytest
 import yaml
@@ -289,7 +288,7 @@ def test_project_module_remains_public_entrypoint() -> None:
 
 def test_project_extracted_subgroup_help_surfaces() -> None:
     cases = [
-        (["project", "agents", "--help"], ("launch", "list", "get", "stop")),
+        (["project", "agents", "--help"], ("create", "launch", "rebuild", "list", "get", "stop")),
         (["project", "specialist", "--help"], ("create", "set", "list", "get", "remove")),
         (["project", "profile", "--help"], ("create", "set", "list", "get", "remove")),
         (["project", "skills", "--help"], ("add", "set", "list", "get", "remove")),
@@ -3887,14 +3886,11 @@ def test_project_passes_explicit_kimi_web_to_managed_launch(
             "existing",
             "--mode",
             "web",
-            "--force",
-            "clean",
         ],
     )
     assert result.exit_code == 0, result.output
     assert captured["mode"] == "web"
     assert captured["provider"] == "kimi"
-    assert captured["force_mode"] == "clean"
 
 
 def test_project_agents_launch_preserves_explicit_kimi_headless(
@@ -8669,53 +8665,35 @@ def test_project_agents_launch_filesystem_accepts_default_mailbox_placement(
     assert captured["mailbox_account_dir"] is None
 
 
-def test_project_agents_launch_bare_force_forwards_keep_stale(
+@pytest.mark.parametrize(
+    ("retired_args", "expected_guidance"),
+    [
+        (["--reuse-home"], "project agents rebuild --agent-id"),
+        (["--force"], "remove --force --purge"),
+        (["--force", "clean"], "remove --force --purge"),
+        (["--force", "keep-stale"], "remove --force --purge"),
+        (["--force=clean"], "remove --force --purge"),
+    ],
+)
+def test_project_agents_launch_rejects_retired_flags_with_migration_guidance(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    retired_args: list[str],
+    expected_guidance: str,
 ) -> None:
-    runner = CliRunner()
-    overlay = SimpleNamespace(project_root=tmp_path.resolve())
-    preset_path = (tmp_path / "preset.yaml").resolve()
-    preset_path.write_text("role: researcher\n", encoding="utf-8")
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    source_agent_def_dir.mkdir(parents=True, exist_ok=True)
-    captured: dict[str, object] = {}
+    """`project agents launch` is fresh-birth only and refuses retired takeover/reuse flags."""
 
+    runner = CliRunner()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._ensure_project_overlay",
-        lambda **_: overlay,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._load_specialist_or_click",
-        lambda **kwargs: SimpleNamespace(
-            tool="codex",
-            provider="codex",
-            resolved_preset_path=lambda project_overlay: preset_path,
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.materialize_project_agent_catalog_projection",
-        lambda project_overlay: source_agent_def_dir,
-    )
-    monkeypatch.setattr(
         "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
-        lambda **kwargs: (
-            captured.update(kwargs)
-            or SimpleNamespace(
-                agent_identity=kwargs["agent_name"],
-                agent_id="agent-123",
-                tmux_session_name="repo-research-1",
-                manifest_path=(tmp_path / "manifest.json").resolve(),
-            )
-        ),
+        lambda **kwargs: pytest.fail("retired launch flags must fail before local launch"),
     )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.build_local_launch_completion", lambda **kwargs: None
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
-    )
+
+    help_result = runner.invoke(cli, ["project", "agents", "launch", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "--reuse-home" not in help_result.output
+    assert "--force" not in help_result.output
 
     result = runner.invoke(
         cli,
@@ -8729,145 +8707,153 @@ def test_project_agents_launch_bare_force_forwards_keep_stale(
             "repo-research-1",
             "--mode",
             "headless",
-            "--force",
+            *retired_args,
         ],
     )
-
-    assert result.exit_code == 0, result.output
-    assert captured["force_mode"] == "keep-stale"
-
-
-def test_project_agents_launch_forwards_reuse_home(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runner = CliRunner()
-    overlay = SimpleNamespace(project_root=tmp_path.resolve())
-    preset_path = (tmp_path / "preset.yaml").resolve()
-    preset_path.write_text("role: researcher\n", encoding="utf-8")
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    source_agent_def_dir.mkdir(parents=True, exist_ok=True)
-    captured: dict[str, object] = {}
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._ensure_project_overlay",
-        lambda **_: overlay,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._load_specialist_or_click",
-        lambda **kwargs: SimpleNamespace(
-            tool="codex",
-            provider="codex",
-            resolved_preset_path=lambda project_overlay: preset_path,
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.materialize_project_agent_catalog_projection",
-        lambda project_overlay: source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
-        lambda **kwargs: (
-            captured.update(kwargs)
-            or SimpleNamespace(
-                agent_identity=kwargs["agent_name"],
-                agent_id="agent-123",
-                tmux_session_name="repo-research-1",
-                manifest_path=(tmp_path / "manifest.json").resolve(),
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.build_local_launch_completion", lambda **kwargs: None
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
-    )
-
-    result = runner.invoke(
-        cli,
-        [
-            "project",
-            "agents",
-            "launch",
-            "--specialist",
-            "researcher",
-            "--name",
-            "repo-research-1",
-            "--mode",
-            "headless",
-            "--reuse-home",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert captured["reuse_home"] is True
-
-
-def test_project_agents_launch_reuse_home_missing_home_failure_surfaces_clearly(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runner = CliRunner()
-    overlay = SimpleNamespace(project_root=tmp_path.resolve())
-    preset_path = (tmp_path / "preset.yaml").resolve()
-    preset_path.write_text("role: researcher\n", encoding="utf-8")
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    source_agent_def_dir.mkdir(parents=True, exist_ok=True)
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._ensure_project_overlay",
-        lambda **_: overlay,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._load_specialist_or_click",
-        lambda **kwargs: SimpleNamespace(
-            tool="codex",
-            provider="codex",
-            resolved_preset_path=lambda project_overlay: preset_path,
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.materialize_project_agent_catalog_projection",
-        lambda project_overlay: source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
-        lambda **kwargs: (_ for _ in ()).throw(
-            click.ClickException(
-                "Managed launch `--reuse-home` requires one compatible stopped preserved home for "
-                "managed agent `repo-research-1` (agent_id `agent-repo-research-1`), but none "
-                "was found."
-            )
-        ),
-    )
-
-    result = runner.invoke(
-        cli,
-        [
-            "project",
-            "agents",
-            "launch",
-            "--specialist",
-            "researcher",
-            "--name",
-            "repo-research-1",
-            "--mode",
-            "headless",
-            "--reuse-home",
-        ],
-    )
-
     assert result.exit_code != 0
-    assert "requires one compatible stopped preserved home" in result.output
+    assert expected_guidance in result.output
 
 
-def test_project_agents_launch_profile_forwards_clean_force_mode(
+def test_project_agents_create_delegates_without_starting_processes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """`project agents create` delegates to `create_managed_agent_locally` and renders stopped summary."""
+
+    runner = CliRunner()
+    overlay = SimpleNamespace(project_root=tmp_path.resolve())
+    preset_path = (tmp_path / "preset.yaml").resolve()
+    preset_path.write_text("role: researcher\n", encoding="utf-8")
+    source_agent_def_dir = (tmp_path / "agents").resolve()
+    source_agent_def_dir.mkdir(parents=True, exist_ok=True)
+    captured: dict[str, object] = {}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy._ensure_project_overlay",
+        lambda **_: overlay,
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy._load_specialist_or_click",
+        lambda **kwargs: SimpleNamespace(
+            tool="codex",
+            provider="codex",
+            resolved_preset_path=lambda project_overlay: preset_path,
+        ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.materialize_project_agent_catalog_projection",
+        lambda project_overlay: source_agent_def_dir,
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.create_managed_agent_locally",
+        lambda **kwargs: (
+            captured.update(kwargs)
+            or SimpleNamespace(
+                prepared=SimpleNamespace(
+                    agent_identity=kwargs["agent_name"],
+                    agent_id="agent-created-1",
+                    tmux_session_name="HOUMAO-repo-research-1",
+                    manifest_path=(tmp_path / "manifest.json").resolve(),
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.build_local_prepared_completion",
+        lambda **kwargs: (
+            captured.setdefault("prepared_result", kwargs["prepared_result"]) or SimpleNamespace()
+        ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
+    )
+
+    help_result = runner.invoke(cli, ["project", "agents", "create", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "--env-set" not in help_result.output
+    assert "--reuse-home" not in help_result.output
+    assert "--force" not in help_result.output
+
+    result = runner.invoke(
+        cli,
+        [
+            "project",
+            "agents",
+            "create",
+            "--specialist",
+            "researcher",
+            "--name",
+            "repo-research-1",
+            "--mode",
+            "headless",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["agent_name"] == "repo-research-1"
+    assert captured["mode"] == "headless"
+    assert captured["prepared_result"].prepared.agent_id == "agent-created-1"
+
+
+def test_project_agents_create_and_rebuild_reject_env_set_before_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Non-live `create` and `rebuild` reject `--env-set` before touching disk or runtime."""
+
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.create_managed_agent_locally",
+        lambda **kwargs: pytest.fail("create must not run when --env-set is passed"),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.rebuild_managed_agent_locally",
+        lambda **kwargs: pytest.fail("rebuild must not run when --env-set is passed"),
+    )
+
+    create_result = runner.invoke(
+        cli,
+        [
+            "project",
+            "agents",
+            "create",
+            "--specialist",
+            "researcher",
+            "--name",
+            "repo-research-1",
+            "--env-set",
+            "FOO=bar",
+        ],
+    )
+    assert create_result.exit_code != 0
+    assert "--env-set" in create_result.output
+
+    rebuild_result = runner.invoke(
+        cli,
+        [
+            "project",
+            "agents",
+            "rebuild",
+            "--agent-id",
+            "agent-123",
+            "--specialist",
+            "researcher",
+            "--env-set",
+            "FOO=bar",
+        ],
+    )
+    assert rebuild_result.exit_code != 0
+    assert "--env-set" in rebuild_result.output
+
+
+def test_project_agents_rebuild_profile_forwards_current_profile_inputs_and_preserves_omitted_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`project agents rebuild --agent-id <id>` projects current profile settings and omits unset overrides."""
+
     runner = CliRunner()
     overlay = SimpleNamespace(project_root=tmp_path.resolve())
     preset_path = (tmp_path / "preset.yaml").resolve()
@@ -8883,8 +8869,8 @@ def test_project_agents_launch_profile_forwards_clean_force_mode(
         specialist=specialist,
         source_exists=True,
         recipe_name="researcher",
-        prompt_overlay_text=None,
-        gateway_mail_notifier_appendix_text=None,
+        prompt_overlay_text="Prefer review summaries first.",
+        gateway_mail_notifier_appendix_text="Check mail.",
         memo_seed=None,
         entry=SimpleNamespace(
             name="alice",
@@ -8892,16 +8878,16 @@ def test_project_agents_launch_profile_forwards_clean_force_mode(
             source_kind="specialist",
             source_name="researcher",
             mailbox_payload=None,
-            operator_prompt_mode=None,
-            env_payload={},
-            model_name=None,
-            reasoning_level=None,
+            operator_prompt_mode="unattended",
+            env_payload={"PROJECT_CONTEXT": "alice"},
+            model_name="gpt-5.4-mini",
+            reasoning_level=4,
             managed_header_policy="inherit",
-            prompt_overlay_mode=None,
+            prompt_overlay_mode="append",
             posture_payload={"mode": "headless"},
             tmux_server_selector=None,
             managed_agent_name="profile-agent",
-            auth_name=None,
+            auth_name="alice-creds",
             workdir=None,
             managed_header_section_policy={"mail-ack": "enabled"},
         ),
@@ -8922,155 +8908,80 @@ def test_project_agents_launch_profile_forwards_clean_force_mode(
         lambda project_overlay: source_agent_def_dir,
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
+        "houmao.srv_ctrl.commands.project_easy.rebuild_managed_agent_locally",
         lambda **kwargs: (
             captured.update(kwargs)
             or SimpleNamespace(
-                agent_identity=kwargs["agent_name"],
-                agent_id="agent-123",
-                tmux_session_name="profile-agent",
-                manifest_path=(tmp_path / "manifest.json").resolve(),
+                prepared=SimpleNamespace(
+                    agent_identity="profile-agent",
+                    agent_id=kwargs["agent_id"],
+                    tmux_session_name="HOUMAO-profile-agent",
+                    manifest_path=(tmp_path / "manifest.json").resolve(),
+                )
             )
         ),
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.build_local_launch_completion", lambda **kwargs: None
+        "houmao.srv_ctrl.commands.project_easy.build_local_prepared_completion",
+        lambda **kwargs: (
+            captured.setdefault("prepared_result", kwargs["prepared_result"]) or SimpleNamespace()
+        ),
     )
     monkeypatch.setattr(
         "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
     )
+
+    help_result = runner.invoke(cli, ["project", "agents", "rebuild", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "--agent-id" in help_result.output
+    assert "--env-set" not in help_result.output
 
     result = runner.invoke(
         cli,
         [
             "project",
             "agents",
-            "launch",
+            "rebuild",
+            "--agent-id",
+            "agent-123",
             "--profile",
             "alice",
-            "--force",
-            "clean",
             "--managed-header-section",
             "automation-notice=disabled",
         ],
     )
 
     assert result.exit_code == 0, result.output
-    assert captured["force_mode"] == "clean"
-    assert captured["managed_header_section_overrides"] == {"automation-notice": "disabled"}
-    assert captured["launch_profile_managed_header_section_policy"] == {"mail-ack": "enabled"}
-
-
-def test_project_agents_launch_profile_forwards_reuse_home_with_current_profile_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    runner = CliRunner()
-    overlay = SimpleNamespace(project_root=tmp_path.resolve())
-    preset_path = (tmp_path / "preset.yaml").resolve()
-    preset_path.write_text("role: researcher\n", encoding="utf-8")
-    source_agent_def_dir = (tmp_path / "agents").resolve()
-    source_agent_def_dir.mkdir(parents=True, exist_ok=True)
-    specialist = SimpleNamespace(
-        tool="codex",
-        provider="codex",
-        resolved_preset_path=lambda project_overlay: preset_path,
-    )
-    resolved_profile = SimpleNamespace(
-        specialist=specialist,
-        source_exists=True,
-        recipe_name="researcher",
-        prompt_overlay_text="Prefer review summaries first.",
-        gateway_mail_notifier_appendix_text=None,
-        memo_seed=None,
-        entry=SimpleNamespace(
-            name="alice",
-            profile_lane="easy_profile",
-            source_kind="specialist",
-            source_name="researcher",
-            mailbox_payload=None,
-            operator_prompt_mode="unattended",
-            env_payload={"PROJECT_CONTEXT": "alice"},
-            model_name="gpt-5.4-mini",
-            reasoning_level=4,
-            managed_header_policy="inherit",
-            prompt_overlay_mode="append",
-            posture_payload={"mode": "headless"},
-            tmux_server_selector=None,
-            managed_agent_name="profile-agent",
-            auth_name="alice-creds",
-            workdir=None,
-            managed_header_section_policy={},
-        ),
-    )
-    captured: dict[str, object] = {}
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._ensure_project_overlay",
-        lambda **_: overlay,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy._load_launch_profile_or_click",
-        lambda **kwargs: resolved_profile,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.materialize_project_agent_catalog_projection",
-        lambda project_overlay: source_agent_def_dir,
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
-        lambda **kwargs: (
-            captured.update(kwargs)
-            or SimpleNamespace(
-                agent_identity=kwargs["agent_name"],
-                agent_id="agent-123",
-                tmux_session_name="profile-agent",
-                manifest_path=(tmp_path / "manifest.json").resolve(),
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.build_local_launch_completion", lambda **kwargs: None
-    )
-    monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
-    )
-
-    result = runner.invoke(
-        cli,
-        [
-            "project",
-            "agents",
-            "launch",
-            "--profile",
-            "alice",
-            "--reuse-home",
-        ],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert captured["reuse_home"] is True
+    assert captured["agent_id"] == "agent-123"
     assert captured["agent_name"] == "profile-agent"
     assert captured["auth"] == "alice-creds"
+    assert captured["working_directory"] is None
+    assert captured["gateway_mode"] is None
+    assert captured["gateway_execution_mode"] is None
     assert captured["operator_prompt_mode"] == "unattended"
     assert captured["persistent_env_records"] == {"PROJECT_CONTEXT": "alice"}
     assert captured["prompt_overlay_mode"] == "append"
     assert captured["prompt_overlay_text"] == "Prefer review summaries first."
     assert captured["launch_profile_model_config"].name == "gpt-5.4-mini"
     assert captured["launch_profile_model_config"].reasoning.level == 4
+    assert captured["managed_header_section_overrides"] == {"automation-notice": "disabled"}
+    assert captured["launch_profile_managed_header_section_policy"] == {"mail-ack": "enabled"}
+    assert captured["prepared_result"].prepared.agent_id == "agent-123"
 
 
-def test_project_agents_launch_rejects_reuse_home_clean_force_before_delegation(
+def test_project_agents_rebuild_forwards_plugin_config_override_without_plugins_config(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """`project agents rebuild --plugin-config-override` works without `--plugins-config`."""
+
     runner = CliRunner()
     overlay = SimpleNamespace(project_root=tmp_path.resolve())
     preset_path = (tmp_path / "preset.yaml").resolve()
     preset_path.write_text("role: researcher\n", encoding="utf-8")
     source_agent_def_dir = (tmp_path / "agents").resolve()
     source_agent_def_dir.mkdir(parents=True, exist_ok=True)
+    captured: dict[str, object] = {}
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
@@ -9090,10 +9001,25 @@ def test_project_agents_launch_rejects_reuse_home_clean_force_before_delegation(
         lambda project_overlay: source_agent_def_dir,
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.project_easy.launch_managed_agent_locally",
-        lambda **kwargs: pytest.fail(
-            "project-agent launch should not delegate `--reuse-home --force clean`"
+        "houmao.srv_ctrl.commands.project_easy.rebuild_managed_agent_locally",
+        lambda **kwargs: (
+            captured.update(kwargs)
+            or SimpleNamespace(
+                prepared=SimpleNamespace(
+                    agent_identity="worker-a",
+                    agent_id=kwargs["agent_id"],
+                    tmux_session_name="HOUMAO-worker-a",
+                    manifest_path=(tmp_path / "manifest.json").resolve(),
+                )
+            )
         ),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.build_local_prepared_completion",
+        lambda **kwargs: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.project_easy.render_local_launch_completion", lambda **_: None
     )
 
     result = runner.invoke(
@@ -9101,21 +9027,39 @@ def test_project_agents_launch_rejects_reuse_home_clean_force_before_delegation(
         [
             "project",
             "agents",
-            "launch",
+            "rebuild",
+            "--agent-id",
+            "agent-123",
             "--specialist",
             "researcher",
-            "--name",
-            "repo-research-1",
-            "--mode",
-            "headless",
-            "--reuse-home",
-            "--force",
-            "clean",
+            "--plugin-config-override",
+            'team={"poll_timeout_seconds": 5}',
         ],
     )
 
-    assert result.exit_code != 0
-    assert "`--reuse-home` is incompatible with `--force clean`" in result.output
+    assert result.exit_code == 0, result.output
+    assert captured["agent_id"] == "agent-123"
+    assert captured["gateway_mode"] == "managed"
+    assert captured["gateway_plugins"] is None
+    assert captured["gateway_plugin_config_overrides"] == {"team": {"poll_timeout_seconds": 5}}
+
+    # Verify create still rejects --plugin-config-override without --plugins-config.
+    create_result = runner.invoke(
+        cli,
+        [
+            "project",
+            "agents",
+            "create",
+            "--specialist",
+            "researcher",
+            "--name",
+            "worker-a",
+            "--plugin-config-override",
+            'team={"poll_timeout_seconds": 5}',
+        ],
+    )
+    assert create_result.exit_code != 0
+    assert "must name a selected instance" in create_result.output
 
 
 def test_project_agents_stop_checks_overlay_and_delegates(

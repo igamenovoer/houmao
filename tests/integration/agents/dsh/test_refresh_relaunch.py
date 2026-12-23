@@ -141,7 +141,7 @@ def test_edited_launch_profile_refresh_and_separate_relaunch_keep_their_boundari
             if chat_policy == "exact"
             else []
         )
-        relaunched = prepare.manager_root_call([*scope, "relaunch", *selection], env=environment)
+        relaunched = prepare.manager_root_call([*scope, "restart", *selection], env=environment)
         assert relaunched["success"] is True
         assert role.read_bytes() == initial_role
         assert brain_path.read_bytes() == brain_before

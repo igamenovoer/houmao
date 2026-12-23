@@ -19,15 +19,15 @@ For name-addressed tmux-backed live control such as `houmao-mgr agents single --
 3. fall back to the shared registry when tmux-local discovery is unavailable,
 4. validate the resolved manifest and agent-definition pointers before resuming control.
 
-Path-like manifest identities do not use the shared registry. They go straight to the addressed `manifest.json`. Relaunch and cleanup are the two managed-agent commands that can intentionally address stopped sessions: they prefer a matching lifecycle registry record when one exists and scan the effective runtime root for exactly one stopped manifest only as a migration fallback when no matching lifecycle record exists. Other live-control commands do not use stopped manifests as targets.
+Path-like manifest identities do not use the shared registry. They go straight to the addressed `manifest.json`. `start`, `project agents rebuild`, `remove`, and `cleanup logs|mailbox` are the managed-agent commands that intentionally address `stopped` sessions: they prefer a matching lifecycle registry record when one exists and scan the effective runtime root for exactly one stopped manifest only as a migration fallback when no matching lifecycle record exists. Other live-control commands do not use stopped manifests as targets.
 
 ## Stopped Lifecycle Records And Migration Fallback
 
 For current releases, the expected stopped-session path is lifecycle-aware:
 
-1. `agents single ... stop` on a relaunchable tmux-backed local session publishes a stopped registry record instead of deleting the registry entry.
-2. `agents single ... relaunch` can target that stopped record directly and revive the same managed-agent identity.
-3. `agents single ... cleanup session` can target that stopped record directly and retire it by default or purge it explicitly.
+1. `project agents create` (with `stop_reason = "created"`) and `agents single ... stop` (with `stop_reason = "operator_stop"`) publish a `stopped` registry record (`relaunchable = true`) instead of leaving an untracked home or deleting the registry entry.
+2. `project agents rebuild --agent-id <id>` updates a `stopped` home in place (`stop_reason = "rebuilt"`), and `agents single ... start` targets that `stopped` record directly to activate the same managed-agent identity (`stopped -> active`).
+3. `agents single ... remove` targets that `stopped` record directly to delete its session envelope and retire it (`retired`, `relaunchable = false`) by default or delete the record with `--purge`.
 
 The runtime-root stopped-manifest scan is still maintained for older stopped sessions that predate lifecycle-aware registry persistence. It is intentionally bounded: exactly one stopped manifest must match the requested identity or the command fails explicitly.
 
@@ -108,15 +108,15 @@ pixi run python -m houmao.agents.realm_controller stop-session \
   --agent-identity HOUMAO-gpu
 ```
 
-## Cleanup Semantics
+## Removal And Cleanup Semantics
 
-For managed-agent cleanup commands:
+For managed-agent removal and maintenance commands:
 
-- `agents single ... cleanup session` prefers lifecycle registry records over runtime-root scans,
-- `agents single ... cleanup session` retires stopped records by default after successful session-root removal or validated absence,
-- `agents single ... cleanup session --purge-registry` deletes the lifecycle record after removing the runtime artifacts. For a fresh active record, purge requires the current generation and confirmed absence or a verified missing primary surface on the saved owner socket. [Degraded and Stale Active Recovery](../../run-phase/degraded-stale-recovery.md)
+- `agents single ... remove` prefers lifecycle registry records over runtime-root scans,
+- `agents single ... remove` deletes the session envelope and retires `stopped` records by default (`retired`, `relaunchable = false`) while preserving managed memory,
+- `agents single ... remove --purge` deletes the lifecycle record completely after removing the runtime artifacts; `agents single ... remove --force --purge` stops a live or confirmed broken active session first (verifying the current generation and recorded owner socket) before removing artifacts and deleting the record. [Degraded and Stale Active Recovery](../../run-phase/degraded-stale-recovery.md)
 - `agents single ... cleanup logs` and `agents single ... cleanup mailbox` preserve the lifecycle record,
-- default session cleanup requires a stopped or retired record.
+- default `remove` (without `--force`) requires a `stopped` or `retired` record.
 
 `houmao-mgr admin cleanup registry` is the operator-facing janitor for stale `live_agents/` directories.
 

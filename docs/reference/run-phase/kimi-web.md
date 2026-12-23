@@ -30,8 +30,8 @@ After submission, the default Kimi Web prompt call waits for the native journal 
 
 The Kimi Web journal records command results and summaries of model requests. CCCC's presentation milestone stays unknown because those summaries omit the identities and contents of the exact messages sent to the model.
 
-Select the model and permission posture at launch. Unattended startup requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native settings. Houmao applies the resolved mode to the exact native browser session before publishing it on fresh launch and explicit relaunch. Browser changes to the live permission mode persist through observation and verified gateway recovery.
+Select the model and permission posture at create or launch. Unattended startup requires `auto`. With `as_is`, choose `auto`, `yolo`, or `manual` in `tool_params.permission_mode`, or omit the field to use Kimi's native settings. Houmao applies the resolved mode to the exact native browser session before publishing it on fresh launch, `start`, and explicit `restart`. Browser changes to the live permission mode persist through observation and verified gateway recovery.
 
 ## Host Lifetime
 
-A failed gateway limits the managed agent to saved observations until relaunch. The next gateway verifies the same host and exact native conversation. Stop closes the owned process. Set `--chat-session-mode exact --chat-session-id "$native_session_id"` on an explicit relaunch to preserve the conversation.
+A failed gateway limits the managed agent to saved observations until `agents single ... restart`. The next gateway verifies the same host and exact native conversation. `stop` closes the owned process. Set `--chat-session-mode exact --chat-session-id "$native_session_id"` on `start` or `restart` to preserve the conversation.

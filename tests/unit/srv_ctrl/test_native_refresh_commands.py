@@ -140,13 +140,13 @@ def test_home_plain_output_is_the_selected_native_directory(
 
 
 @pytest.mark.parametrize("scope", ["single", "self"])
-def test_help_separates_home_refresh_check_and_explicit_relaunch(scope: str) -> None:
-    """An operator can find inspection and non-restarting refresh beside relaunch."""
+def test_help_separates_home_refresh_check_and_explicit_restart(scope: str) -> None:
+    """An operator can find inspection and non-restarting refresh beside restart."""
 
     runner = CliRunner()
     group = runner.invoke(cli, ["agents", scope, "--help"])
     assert group.exit_code == 0
-    assert all(name in group.output for name in ("home", "refresh", "relaunch"))
+    assert all(name in group.output for name in ("home", "refresh", "restart"))
     selector = ["--agent-id", "selected"] if scope == "single" else []
     home = runner.invoke(cli, ["agents", scope, *selector, "home", "--help"])
     assert home.exit_code == 0 and "native home" in home.output

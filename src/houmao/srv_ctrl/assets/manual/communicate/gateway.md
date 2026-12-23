@@ -13,7 +13,7 @@ Start with `houmao-mgr agents self --help`. Nested help describes installed comm
 | Read usage or file mounts | `agents self usage`, `agents self files mounts` | Gateway observations and qualified mounts |
 | List reminders | `agents self gateway reminders list` | Gateway scheduler |
 
-The manager owns launch, policy, identity, and persisted evidence. A managed launch starts the gateway before it reports success. The gateway owns live control, service credentials, queues, and authorization. A dead gateway leaves recorded state, finalized usage, and saved turns available for inspection. Run `houmao-mgr agents single --agent-id ID relaunch` to recover. Verifying the same body and original CCCC registration permits recovery of the existing generation. A full relaunch rotates the managed-self key.
+The manager owns launch, policy, identity, and persisted evidence. A managed launch starts the gateway before it reports success. The gateway owns live control, service credentials, queues, and authorization. A dead gateway leaves recorded state, finalized usage, and saved turns available for inspection. Run `houmao-mgr agents single --agent-id ID restart` to recover. Verifying the same body and original CCCC registration permits recovery of the existing generation. A full `restart --full` rotates the managed-self key.
 
 Choose `--no-gateway` during launch for a permanently bare agent. A bare agent can submit work to another agent's live gateway, execute immediate same-host control, and access its email adapter under the caller's OS permissions. Gateway services require a managed launch. Commands for live attach and detach return migration guidance.
 
@@ -33,7 +33,7 @@ A stored send returns a handle and operation ID. After an uncertain send, reconc
 | `instance_selector_required` | Use the returned command, such as `houmao-mgr agents self chat --instance team inbox`. |
 | `invalid_gateway_url` | Supply the gateway base, including any proxy prefix, to `internals gateway call --gateway-base-url`. Put `/v1/plugins/INSTANCE/...` in the request path. |
 | `invalid_email_query` | Sign `read_state=unread` and the binding in the GET query. The manager accepts `--read-state unread`. |
-| `gateway_dead` | Inspect saved state, finalized usage or turn logs, or recover the verified generation with `relaunch`. |
+| `gateway_dead` | Inspect saved state, finalized usage or turn logs, or recover the verified generation with `restart`. |
 | `gateway_required` | Select an agent launched in managed mode. |
 
 If an ordinary deferred Mail send loses its response, inspect `houmao-mgr agents self cccc-mail --instance NAME history` under the original authority. An absent match leaves the result unknown.

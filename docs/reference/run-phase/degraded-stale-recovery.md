@@ -5,8 +5,8 @@
 When the selected agent has an active registry record, the following commands can recover a confirmed broken tmux session.
 
 - `houmao-mgr agents single --agent-id <id> stop`
-- `houmao-mgr agents single --agent-id <id> relaunch`
-- `houmao-mgr agents single --agent-id <id> cleanup session --purge-registry`
+- `houmao-mgr agents single --agent-id <id> restart`
+- `houmao-mgr agents single --agent-id <id> remove --force --purge`
 
 Houmao selects the agent and its saved execution owner and tmux socket before it probes the recorded session. Before recovery changes anything, it checks that the selected generation and owner still match.
 
@@ -29,7 +29,7 @@ For unavailable inspection, verify the session from the recorded execution owner
 
 ```mermaid
 flowchart TD
-    A[Operator runs stop, relaunch, or cleanup] --> B{Registry record active?}
+    A[Operator runs stop, restart, or remove --force] --> B{Registry record active?}
     B -->|No| C[Normal command path]
     B -->|Yes| D[probe_tmux_backed_authority]
     D --> E{Classification}
@@ -41,7 +41,7 @@ flowchart TD
     H --> I[Resume from preserved manifest]
     G --> J{Manifest readable?}
     J -->|Yes| I
-    J -->|No| K[Retire record without continuity]
+    J -->|No| K[Fail explicitly and direct to remove --force --purge]
 ```
 
 ## Recovery Paths
@@ -53,34 +53,34 @@ The tmux session exists and the primary window or pane is missing. A gateway rem
 **`agents single ... stop`**
 
 1. Stops the verified surviving tmux session.
-2. Publishes a stopped record when the saved manifest supports relaunch.
-3. Removes the broken active record when relaunch authority is unavailable.
+2. Publishes a `stopped` record when the saved manifest supports `start`.
+3. Removes the broken active record when revival authority is unavailable.
 
-**`agents single ... relaunch`**
+**`agents single ... restart`**
 
-1. Stops the verified surviving tmux session.
+1. Stops the verified surviving tmux session (including any surviving auxiliary gateway window).
 2. Restarts through the saved manifest, rebuilding the primary surface and reprovisioning the gateway according to its recorded posture.
-3. Directs the operator to `houmao-mgr project agents launch` if the saved authority cannot support a revival.
+3. Directs the operator to `agents single --agent-id <id> remove --force --purge` followed by `houmao-mgr project agents launch` if the saved authority cannot support a revival.
 
 ### Stale (`stale_missing_session`)
 
 The tmux session is entirely missing.
 
-Stop publishes a stopped record when the saved manifest supports relaunch. Relaunch revives the session from that authority. If the authority is unavailable, Houmao removes the broken active record and directs the operator to `houmao-mgr project agents launch` for a fresh launch.
+`stop` publishes a `stopped` record when the saved manifest supports `start`. `restart` revives a fresh live tmux container on the preserved home from that authority and republishes `active` lifecycle metadata. If the manifest authority is unreadable or unavailable, `restart` fails explicitly and directs the operator to `houmao-mgr agents single --agent-id <id> remove --force --purge` followed by `houmao-mgr project agents launch`.
 
-## Cleanup Integration
+## Removal Integration
 
-`agents single ... cleanup session --purge-registry` can remove the runtime artifacts and registry record for confirmed broken active local authority.
+`agents single ... remove --force --purge` can remove the runtime artifacts and delete the registry record for live or confirmed broken active local authority while preserving managed memory (`houmao-memo.md` and `pages/`).
 
-- A completed probe must establish the missing session or missing primary surface on the recorded socket.
-- If a session survives, cleanup verifies ownership and requires successful teardown before removing artifacts.
-- Registry purge follows successful session-root removal or validated absence.
-- With `--dry-run`, cleanup reports actions supported by the same evidence.
+- A completed probe must establish the missing session or missing primary surface on the recorded socket (or stop a verified healthy session under `--force`).
+- If a session survives, `remove --force` verifies ownership and requires successful teardown before removing artifacts.
+- Registry deletion (`--purge`) follows successful session-root removal or validated absence.
+- With `--dry-run`, `remove` reports planned actions supported by the same evidence without mutating state.
 
-Default cleanup of a stopped session retires the registry record after artifact removal.
+Default `remove` on a `stopped` session deletes the session root and retires the registry record to `retired` (`relaunchable = false`). Session-scoped log and mailbox-secret maintenance remains under `agents single ... cleanup logs|mailbox`.
 
-## See also
+## See Also
 
-- [Session Lifecycle](session-lifecycle.md) — start, resume, prompt, stop, and relaunch
-- [Managed Agent API](../managed_agent_api.md) — direct agent control API surface
-- [Registry Discovery and Cleanup](../registry/operations/discovery-and-cleanup.md) — registry maintenance commands
+- [Session Lifecycle](session-lifecycle.md): `create`, `launch`, `rebuild`, `start`, `stop`, `restart`, and `remove`
+- [Managed Agent API](../managed_agent_api.md): direct agent control API surface
+- [Registry Discovery and Cleanup](../registry/operations/discovery-and-cleanup.md): registry maintenance commands

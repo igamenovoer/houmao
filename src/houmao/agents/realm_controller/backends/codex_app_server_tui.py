@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 import shlex
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from houmao.agents.model_selection import ModelConfig
 from houmao.agents.realm_controller.backends.dispatch_control import (
@@ -88,22 +88,52 @@ class CodexAppServerTuiSessionState(BaseModel):
 
     runtime_session_id: str
     generation_id: str
-    service_incarnation: str
-    native_session_id: str
+    service_incarnation: str = ""
+    native_session_id: str = ""
     tmux_session_name: str
-    tmux_window_id: str
-    tmux_pane_id: str
-    tmux_session_id: str
+    tmux_window_id: str = ""
+    tmux_pane_id: str = ""
+    tmux_session_id: str = ""
     tmux_socket_path: str
     pane_pid: int | None = None
     pane_birth_token: str | None = None
     home: str
     working_directory: str
+    prepared: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _validate_live_binding(self) -> CodexAppServerTuiSessionState:
+        """Require complete live process and tmux identifiers unless prepared."""
+
+        if self.prepared:
+            return self
+        required = (
+            self.service_incarnation,
+            self.native_session_id,
+            self.tmux_window_id,
+            self.tmux_pane_id,
+            self.tmux_session_id,
+        )
+        if any(not value for value in required):
+            raise ValueError("Live Codex structured TUI state requires active native and tmux IDs")
+        return self
 
     @classmethod
     def from_payload(cls, payload: object) -> CodexAppServerTuiSessionState:
         """Restore a persisted structured TUI binding without starting any process."""
 
+        if isinstance(payload, Mapping) and payload.get("prepared") is True:
+            normalized = dict(payload)
+            for key in (
+                "service_incarnation",
+                "native_session_id",
+                "tmux_window_id",
+                "tmux_pane_id",
+                "tmux_session_id",
+            ):
+                if normalized.get(key) is None:
+                    normalized[key] = ""
+            return cls.model_validate(normalized)
         return cls.model_validate(payload)
 
     def to_payload(self) -> dict[str, Any]:
@@ -121,8 +151,9 @@ class CodexAppServerTuiSessionState(BaseModel):
             native_session_id=self.native_session_id,
             tmux_session_name=self.tmux_session_name,
             tmux_pane_id=self.tmux_pane_id,
-            tmux_window_id=self.tmux_window_id,
+            tmux_window_id=self.tmux_window_id or None,
             working_directory=self.working_directory,
+            prepared=self.prepared,
         )
 
     @property
@@ -408,6 +439,12 @@ class CodexAppServerTuiSession:
         """Stop both the detached ServiceOwner (with descendants) and the managed tmux TUI."""
 
         state = self.state
+        if state.prepared is True:
+            return SessionControlResult(
+                status="ok",
+                action="terminate",
+                detail="Stopped prepared Codex app-server TUI session",
+            )
         errors: list[str] = []
         service_result = self.service.terminate()
         if service_result.status != "ok":
@@ -448,20 +485,27 @@ class CodexAppServerTuiSession:
         selection = chat_session or RelaunchChatSessionSelection(mode="new")
         previous = self.state
         if selection.mode not in {"exact", "new"} or (
-            selection.mode == "exact" and selection.session_id != previous.native_session_id
+            selection.mode == "exact"
+            and (
+                not selection.session_id
+                or (not previous.prepared and selection.session_id != previous.native_session_id)
+            )
         ):
             return SessionControlResult(
                 status="error",
                 action="relaunch",
                 detail="Codex structured TUI relaunch requires new or its exact saved thread ID",
             )
-        stopped = self.terminate()
-        if stopped.status != "ok":
-            return SessionControlResult(status="error", action="relaunch", detail=stopped.detail)
+        if previous.prepared is not True:
+            stopped = self.terminate()
+            if stopped.status != "ok":
+                return SessionControlResult(
+                    status="error", action="relaunch", detail=stopped.detail
+                )
         try:
             self._start_session(
                 tmux_session_name=previous.tmux_session_name,
-                session_id=selection.session_id,
+                session_id=selection.session_id if selection.mode == "exact" else None,
             )
         except (OSError, ValueError, BackendExecutionError, TmuxCommandError) as exc:
             return SessionControlResult(status="error", action="relaunch", detail=str(exc))

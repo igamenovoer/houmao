@@ -12,7 +12,7 @@ Use `houmao-mgr agents launch --gateway-admin-seed "$seed_file" ...` to record i
 
 Each supported managed launch commits a new Ed25519 managed-self key for its generation in the execution owner's `authorization.sqlite3`. Launch commits the key before starting the native agent. Gateway readiness requires a matching private key and public registration. Gateway and passive ingress verify signatures from the public registration and its revision. Owner-local commands load the private key only for the verified live generation. Detach and reattach preserve the registration and issue fresh challenges for the new listener.
 
-The execution owner's captured configuration root locates the database. Its owner-only directory, database, and SQLite sidecars stay outside runtime manifests, shared registry artifacts, and remote file exports. Houmao stores the signing key without application-level encryption. Stable peer and admin enrollments, grants, and roles remain in the retained policy across restart and relaunch. Upgrade an existing SQLite policy in place and relaunch the managed agent to prepare its new self key. For earlier file-based roster state, explicitly initialize policy with `agents single access init --seed` or `--empty` before relaunching.
+The execution owner's captured configuration root locates the database. Its owner-only directory, database, and SQLite sidecars stay outside runtime manifests, shared registry artifacts, and remote file exports. Houmao stores the signing key without application-level encryption. Stable peer and admin enrollments, grants, and roles remain in the retained policy across `rebuild`, `stop`/`start`, and `restart`. Upgrade an existing SQLite policy in place and restart the managed agent (`restart --full`) to prepare its new self key. For earlier file-based roster state, explicitly initialize policy with `agents single access init --seed` or `--empty` before starting or restarting.
 
 When `access init` reports an open roster, its stderr guidance points to `access admin-add --first`. Initialization can use retained policy while detached. First-admin enrollment needs a verified attached gateway and proof of the proposed key. [Change a Live Admin Roster](authorization-policy.md#change-a-live-admin-roster)
 
@@ -174,7 +174,7 @@ For a browser and terminal in separate network namespaces, make the exact gatewa
 
 ## Open a Managed Tmux Terminal
 
-Run `houmao-mgr agents single --agent-id "$agent_id" gateway status` in the execution owner's context to find the running gateway port. If the managed gateway has died, recover it with a scoped `relaunch`. Open the exact owner-local base URL, such as `http://127.0.0.1:43123/`.
+Run `houmao-mgr agents single --agent-id "$agent_id" gateway status` in the execution owner's context to find the running gateway port. If the managed gateway has died, recover it with a scoped `agents single --agent-id "$agent_id" restart`. Open the exact owner-local base URL, such as `http://127.0.0.1:43123/`.
 
 **View tmux terminal** opens a read-only view of the recorded live terminal. Viewing on the direct owner-local gateway works regardless of roster mode. A service or native Web launch can expose its supervisor console, and a headless launch can expose its headless console. A native Web agent with both surfaces also shows **Open agent Web UI**.
 

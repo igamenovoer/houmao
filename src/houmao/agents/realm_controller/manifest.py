@@ -71,6 +71,7 @@ class SessionManifestRequest:
     registry_launch_authority: RegistryLaunchAuthorityV1 = "runtime"
     agent_launch_authority: SessionManifestAgentLaunchAuthorityV1 | dict[str, Any] | None = None
     tmux_binding: SessionManifestTmuxSectionV1 | None = None
+    has_started: bool = True
 
 
 def generate_session_id(prefix: str = "session") -> str:
@@ -258,6 +259,8 @@ def _build_manifest_native_surface(
 ) -> dict[str, Any] | None:
     """Describe the native human interface independently of process supervision."""
 
+    if not request.has_started or request.backend_state.get("prepared") is True:
+        return None
     if request.launch_plan.mode == "web":
         identity = request.backend_state.get("web_identity")
         if not isinstance(identity, dict):
@@ -315,6 +318,7 @@ def write_session_manifest(
     expected_web_identity: dict[str, Any] | None = None,
     expected_registry_generation_id: str | None = None,
     expected_tmux_binding: SessionManifestTmuxSectionV1 | None = None,
+    allow_stopped_rebuild: bool = False,
 ) -> SessionManifestHandle:
     """Validate and persist a session manifest.
 
@@ -330,6 +334,10 @@ def write_session_manifest(
         Captured generation authorizing a deliberate execution-bound replacement.
     expected_tmux_binding:
         Captured primary binding for a controller writing an existing manifest.
+    allow_stopped_rebuild:
+        When true, permit an authorized stopped-home rebuild to refresh launch plan,
+        mailboxes, optional gateway admin seed, and prepared backend state within the
+        same logical agent, tool family, execution context, and gateway mode.
 
     Returns
     -------
@@ -347,50 +355,71 @@ def write_session_manifest(
         if path.exists():
             current = load_session_manifest(path).payload
             _require_same_manifest_owner(current, proposed)
-            if expected_tmux_binding is not None and current.get(
-                "tmux"
-            ) != expected_tmux_binding.model_dump(mode="json"):
+            if allow_stopped_rebuild and current.get("tool") != proposed.get("tool"):
+                raise SessionManifestError(
+                    "Stopped-home rebuild cannot change the agent's tool family."
+                )
+            if (
+                not allow_stopped_rebuild
+                and expected_tmux_binding is not None
+                and current.get("tmux") != expected_tmux_binding.model_dump(mode="json")
+            ):
                 raise SessionManifestError(
                     "Runtime primary tmux binding changed; resolve the current manifest again"
                 )
-            proposed["gateway_admin_seed"] = current.get("gateway_admin_seed")
+            if allow_stopped_rebuild:
+                if proposed.get("gateway_admin_seed") is None:
+                    proposed["gateway_admin_seed"] = current.get("gateway_admin_seed")
+            else:
+                proposed["gateway_admin_seed"] = current.get("gateway_admin_seed")
             current_binding = current["runtime"].get("execution_binding")
             if current_binding is not None:
                 accepted_generations = {
                     proposed.get("registry_generation_id"),
                     expected_registry_generation_id,
                 }
-                if (
-                    proposed["runtime"].get("execution_binding") != current_binding
-                    or current.get("registry_generation_id") not in accepted_generations
+                if proposed["runtime"].get("execution_binding") != current_binding or (
+                    not allow_stopped_rebuild
+                    and current.get("registry_generation_id") not in accepted_generations
                 ):
                     raise SessionManifestError(
                         "Runtime execution generation changed; resolve the current manifest again"
                     )
-            if current.get("mode") == "web":
+            if not allow_stopped_rebuild and current.get("mode") == "web":
                 current_identity = current["backend_state"].get("web_identity")
                 proposed_identity = proposed["backend_state"].get("web_identity")
-                expected = expected_web_identity or proposed_identity
-                if (
-                    proposed.get("backend") != current.get("backend")
-                    or current_identity != expected
-                ):
-                    raise SessionManifestError(
-                        "Web execution binding changed; resolve the current manifest again"
-                    )
-                if current_identity == proposed_identity:
-                    proposed["backend_state"] = {
-                        **proposed["backend_state"],
-                        "turn_index": max(
-                            current["backend_state"].get("turn_index", 0),
-                            proposed["backend_state"].get("turn_index", 0),
-                        ),
-                    }
-            launch_plan = dict(proposed["launch_plan"])
-            launch_plan["mailboxes"] = current["launch_plan"]["mailboxes"]
-            proposed["launch_plan"] = launch_plan
-            _preserve_headless_conversation(current, proposed)
-            _preserve_headless_server_authority(current, proposed)
+                current_prepared = current_identity is None and (
+                    not current["runtime"].get("has_started", True)
+                    or current["backend_state"].get("prepared") is True
+                )
+                if current_prepared:
+                    if proposed.get("backend") != current.get("backend"):
+                        raise SessionManifestError(
+                            "Web execution binding changed; resolve the current manifest again"
+                        )
+                else:
+                    expected = expected_web_identity or proposed_identity
+                    if (
+                        proposed.get("backend") != current.get("backend")
+                        or current_identity != expected
+                    ):
+                        raise SessionManifestError(
+                            "Web execution binding changed; resolve the current manifest again"
+                        )
+                    if current_identity == proposed_identity:
+                        proposed["backend_state"] = {
+                            **proposed["backend_state"],
+                            "turn_index": max(
+                                current["backend_state"].get("turn_index", 0),
+                                proposed["backend_state"].get("turn_index", 0),
+                            ),
+                        }
+            if not allow_stopped_rebuild:
+                launch_plan = dict(proposed["launch_plan"])
+                launch_plan["mailboxes"] = current["launch_plan"]["mailboxes"]
+                proposed["launch_plan"] = launch_plan
+                _preserve_headless_conversation(current, proposed)
+                _preserve_headless_server_authority(current, proposed)
         return _write_session_manifest_locked(path, proposed)
 
 
@@ -1032,6 +1061,7 @@ def _build_manifest_runtime_section(
         "agent_pid": agent_pid,
         "registry_generation_id": request.registry_generation_id,
         "registry_launch_authority": request.registry_launch_authority,
+        "has_started": request.has_started,
     }
 
 

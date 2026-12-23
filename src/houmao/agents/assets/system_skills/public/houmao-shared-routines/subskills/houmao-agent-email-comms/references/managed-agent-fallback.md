@@ -25,6 +25,6 @@ Use only the structured fields returned by `agents self email resolve-live` or `
 
 `post` is filesystem-only in v1 and refuses live TUI submission fallback.
 
-A dead managed gateway refuses email. Inspect persisted evidence or recover the agent with `relaunch`.
+A dead managed gateway refuses email. Inspect persisted evidence or recover the agent with `agents single ... restart`.
 
 Use placement commands only when the selected binding supports them. The manager route uses the same protected placement restrictions as the gateway.

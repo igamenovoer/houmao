@@ -20,7 +20,7 @@ Generated lite Markdown contracts and skills own loop-local workflow semantics; 
 
 - Agent definitions, specialists, project profiles, and `project skills`: `houmao-shared-routines->houmao-agent-definition`.
 - Workspace `plan`, `create`, `validate`, and `summarize`: `houmao-shared-routines->houmao-utils-workspace-mgr`.
-- Live instance `launch`, `join`, `relaunch`, `stop`, `cleanup`, and `agents external`: `houmao-shared-routines->houmao-agent-instance`.
+- Managed-agent home and process lifecycle (`create`, `launch`, `rebuild`, `start`, `stop`, `restart`, `remove`, `cleanup logs|mailbox`) and `agents external`: `houmao-shared-routines->houmao-agent-instance`.
 - Gateway admission policy, `default-group`, roles/templates, grants, and peer/`self-key` management: `houmao-shared-routines->houmao-agent-access`.
 - Authorized `workspace`, `memory`, `skills`, and `mcp` mount reads, patches, and `publish`: `houmao-shared-routines->houmao-agent-files`.
 - Offline mailbox setup/repair/cleanup/export and `mailbox online` Stalwart JMAP bindings: `houmao-shared-routines->houmao-mailbox-mgr`.

@@ -144,7 +144,7 @@ cp "$RUN_TUI/workdir/detach-proof.txt" "$CASE_EVIDENCE/detach-proof.txt"
 
 ```bash
 pixi run python "$LAB" manager --run-dir "$RUN_TUI" -- \
-  relaunch --chat-session-mode exact --chat-session-id "$TUI_NATIVE_SID" \
+  restart --chat-session-mode exact --chat-session-id "$TUI_NATIVE_SID" \
   > "$CASE_EVIDENCE/relaunch-exact.json"
 for _ in $(seq 1 30); do
   pixi run python "$LAB" state --run-dir "$RUN_TUI" > "$CASE_EVIDENCE/state-after-relaunch.json"

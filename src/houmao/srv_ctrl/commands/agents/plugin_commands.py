@@ -425,7 +425,13 @@ def install_managed_commands(scope: click.Group) -> None:
     """Publish optional nested help while leaving uninstalled services undiscovered."""
 
     inventory = installed_commands(core_definitions())
-    scope.help = "Inspect your verified runtime and its capabilities. Use chat for live team discussion with CCCC Actors, cccc-mail for deferred correspondence, email for mailbox addresses, and agents single work submit for a Houmao agent ID. Operators use control prompt for verbatim input. Integrations use owner-enabled public notices."
+    scope.help = (
+        "Inspect your verified runtime and its capabilities. Use chat for live team discussion "
+        "with CCCC Actors, cccc-mail for deferred correspondence, email for mailbox addresses, "
+        "and agents single work submit for a Houmao agent ID. Operators use control prompt for "
+        "verbatim input. Integrations use owner-enabled public notices. For selected-agent "
+        "start, stop, restart, or remove, use houmao-mgr agents single --agent-id <id> ..."
+    )
     scope.epilog = (
         "Install houmao-cccc for managed chat and deferred CCCC Mail."
         if "cccc" not in inventory.contributions

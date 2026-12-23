@@ -8,7 +8,7 @@ For `backend=dsh_web`, typed `native_surface` metadata identifies the token-free
 
 For `mode=service`, `GET /v1/status` and `GET /v1/control/service/state` expose service incarnation, connection readiness, native session, and active request evidence. `GET /v1/control/service/requests/{request_id}` returns the selected request's canonical events and native outcome. The gateway applies its administrator access policy to the two service routes. Service discovery exposes only the public managed state. The owner retains the private socket and native stdio credentials.
 
-`POST /v1/control/prompt` reserves the service's current request slot and returns `outcome=queued` with its operation ID. Use that ID to read native handoff and completion. The live connection accepts prompts on its current or exact bound session. Use the owner relaunch operation to select a different conversation. After a gateway failure, use persisted evidence to inspect the request and explicit relaunch to recover service.
+`POST /v1/control/prompt` reserves the service's current request slot and returns `outcome=queued` with its operation ID. Use that ID to read native handoff and completion. The live connection accepts prompts on its current or exact bound session. Use owner `start` or `restart` with `--chat-session-mode` to select a different conversation. After a gateway failure, use persisted evidence to inspect the request and explicit `agents single ... restart` to recover service.
 
 Kimi ACP uses the model bound at service launch and rejects per-prompt model overrides. Its request events and usage come from the exact native Kimi turn. ACP replay and context-occupancy notifications stay outside that request's evidence.
 
@@ -392,7 +392,7 @@ For example, a queryable stream at its current end can return the following page
 }
 ```
 
-Persist `next_cursor` after every successful page, including an empty page. The next poll supplies that token as `after`. Late-finalizing turns receive later stream positions and remain visible; provider-chat resets and registry relaunches retain the runtime stream, while a new runtime session or replacement ledger has a distinct stream identity.
+Persist `next_cursor` after every successful page, including an empty page. The next poll supplies that token as `after`. Late-finalizing turns receive later stream positions and remain visible; provider-chat resets and `start`/`restart` cycles retain the runtime stream, while a new runtime session or replacement ledger has a distinct stream identity.
 
 Each record preserves stable accounting and provider identities, outcome, metric availability, units, and provenance. Missing measurements remain null rather than zero. Cache and reasoning counters declare their inclusion semantics, so callers must not add every token field blindly. See [Usage Records](../../run-phase/usage-records.md) for the complete accounting contract and provider qualification matrix.
 
@@ -406,7 +406,7 @@ Invalid, wrong-stream, or future-position cursors and invalid page limits return
 
 `POST /v1/control/refresh` accepts only a schema version and an optional finite bounded timeout. It first observes common state, then returns a verified already-current no-op, qualified automatic future discovery, or one native reload. Native reload can affect other extensions and apply partially. Results preserve common observations separately from native completion, diagnostics, and effect evidence. The public contract exposes no common native-special-plugin inventory or freshness API.
 
-Refresh never invokes agent restart, host exit, cold activation, or relaunch. Typed POST outcomes use HTTP 200 for already-current/confirmed common refresh/qualified automatic discovery, 409 for busy or common restart-required, 422 for invalid input, 501 for unsupported control, and 503 for unavailable/failed/partial-unverified/uncertain execution. A restart requirement after partial application retains those applied effects.
+Refresh never invokes agent `start`, `restart`, host exit, or cold activation. Typed POST outcomes use HTTP 200 for already-current/confirmed common refresh/qualified automatic discovery, 409 for busy or common restart-required, 422 for invalid input, 501 for unsupported control, and 503 for unavailable/failed/partial-unverified/uncertain execution. A restart requirement after partial application retains those applied effects.
 
 Managed ordinary work observes refresh admission, while health, status, interruption, and explicit recovery remain independently available. A caller timeout does not release a guard for native work still executing. Missing freshness evidence alone does not indefinitely block an otherwise settled valid runtime. See [Native Home and Common-Plugin Refresh](../operations/native-refresh.md) for state interpretation, broader native effects, and passive-server projection.
 

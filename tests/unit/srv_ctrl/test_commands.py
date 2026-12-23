@@ -2270,7 +2270,7 @@ def test_agents_gateway_tui_watch_emits_polled_state_until_interrupted(
     }
 
 
-def test_agents_relaunch_current_session_uses_manifest_first_runtime(
+def test_agents_restart_current_session_uses_manifest_first_runtime(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2279,45 +2279,45 @@ def test_agents_relaunch_current_session_uses_manifest_first_runtime(
     manifest = _prepare_manifest_self(tmp_path, monkeypatch)
 
     def resume(target: ManagedAgentTarget, *, operation: str) -> SimpleNamespace:
-        assert operation == "relaunch the current agent"
+        assert operation == "restart the current agent"
         assert target.self_manifest is not None and target.self_manifest.path == manifest
         return SimpleNamespace(
             agent_id=target.agent_ref,
             agent_identity=target.identity.agent_name,
             manifest_path=manifest,
-            relaunch=lambda: SimpleNamespace(status="ok", detail="Runtime relaunched."),
+            restart=lambda: SimpleNamespace(status="ok", detail="Runtime restarted."),
         )
 
     monkeypatch.setattr(core, "_require_live_local_controller", resume)
-    result = CliRunner().invoke(cli, ["agents", "self", "relaunch"])
+    result = CliRunner().invoke(cli, ["agents", "self", "restart"])
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == {
         "success": True,
         "tracked_agent_id": "agent-id",
-        "detail": "Runtime relaunched.",
+        "detail": "Runtime restarted.",
     }
 
 
-def test_agents_relaunch_rejects_port_without_explicit_selector() -> None:
-    result = CliRunner().invoke(cli, ["agents", "self", "relaunch", "--port", "9889"])
+def test_agents_self_restart_rejects_port_without_explicit_selector() -> None:
+    result = CliRunner().invoke(cli, ["agents", "self", "restart", "--port", "9889"])
 
     assert result.exit_code != 0
     assert "No such option" in result.output
     assert "--port" in result.output
 
 
-def test_agents_relaunch_rejects_chat_session_id_without_exact_mode() -> None:
+def test_agents_self_restart_rejects_chat_session_id_without_exact_mode() -> None:
     result = CliRunner().invoke(
         cli,
-        ["agents", "self", "relaunch", "--chat-session-id", "provider-session-1"],
+        ["agents", "self", "restart", "--chat-session-id", "provider-session-1"],
     )
 
     assert result.exit_code != 0
     assert "`--chat-session-id` requires `--chat-session-mode exact`" in result.output
 
 
-def test_agents_relaunch_current_session_forwards_chat_session_selection(
+def test_agents_self_restart_current_session_forwards_chat_session_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2326,10 +2326,10 @@ def test_agents_relaunch_current_session_forwards_chat_session_selection(
     manifest = _prepare_manifest_self(tmp_path, monkeypatch)
     captured: dict[str, object] = {}
 
-    def relaunch(*, chat_session: object, full: bool) -> SimpleNamespace:
+    def restart(*, chat_session: object, full: bool) -> SimpleNamespace:
         assert full is False
         captured["chat_session"] = chat_session
-        return SimpleNamespace(status="ok", detail="Runtime relaunched.")
+        return SimpleNamespace(status="ok", detail="Runtime restarted.")
 
     def resume(target: ManagedAgentTarget, *, operation: str) -> SimpleNamespace:
         assert target.self_manifest is not None and target.self_manifest.path == manifest
@@ -2337,7 +2337,7 @@ def test_agents_relaunch_current_session_forwards_chat_session_selection(
             agent_id=target.agent_ref,
             agent_identity="agent-name",
             manifest_path=manifest,
-            relaunch=relaunch,
+            restart=restart,
         )
 
     monkeypatch.setattr(core, "_require_live_local_controller", resume)
@@ -2346,7 +2346,7 @@ def test_agents_relaunch_current_session_forwards_chat_session_selection(
         [
             "agents",
             "self",
-            "relaunch",
+            "restart",
             "--chat-session-mode",
             "exact",
             "--chat-session-id",
@@ -2360,99 +2360,174 @@ def test_agents_relaunch_current_session_forwards_chat_session_selection(
     assert chat_session.session_id == "provider-session-1"
 
 
-def test_agents_relaunch_with_explicit_target_uses_managed_agent_helper(
+def test_agents_start_and_restart_with_explicit_target_use_managed_agent_helpers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
     target = SimpleNamespace(agent_ref="published-alpha")
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunch_managed_agent_target",
-        lambda **kwargs: (captured.setdefault("resolve_kwargs", kwargs), target)[1],
+        "houmao.srv_ctrl.commands.agents.core.resolve_start_managed_agent_target",
+        lambda **kwargs: (captured.setdefault("start_resolve_kwargs", kwargs), target)[1],
     )
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.relaunch_managed_agent",
+        "houmao.srv_ctrl.commands.agents.core.start_managed_agent",
         lambda resolved_target: (
-            captured.setdefault("target", resolved_target),
+            captured.setdefault("start_target", resolved_target),
             {
                 "success": True,
                 "tracked_agent_id": "tracked-alpha",
-                "detail": "Relaunched through managed authority.",
+                "detail": "Started through managed authority.",
             },
         )[1],
     )
-
-    result = CliRunner().invoke(
+    start_result = CliRunner().invoke(
         cli,
-        [
-            "agents",
-            "single",
-            "--agent-id",
-            "agent-123",
-            "relaunch",
-            "--port",
-            "9889",
-        ],
+        ["agents", "single", "--agent-id", "agent-123", "start", "--port", "9889"],
     )
-
-    assert result.exit_code == 0, result.output
-    assert captured["resolve_kwargs"] == {
+    assert start_result.exit_code == 0, start_result.output
+    assert captured["start_resolve_kwargs"] == {
         "agent_id": "agent-123",
         "agent_name": None,
         "port": 9889,
     }
-    assert captured["target"] is target
-    assert json.loads(result.output) == {
+    assert captured["start_target"] is target
+    assert json.loads(start_result.output) == {
         "success": True,
         "tracked_agent_id": "tracked-alpha",
-        "detail": "Relaunched through managed authority.",
+        "detail": "Started through managed authority.",
+    }
+
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.resolve_restart_managed_agent_target",
+        lambda **kwargs: (captured.setdefault("restart_resolve_kwargs", kwargs), target)[1],
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.restart_managed_agent",
+        lambda resolved_target: (
+            captured.setdefault("restart_target", resolved_target),
+            {
+                "success": True,
+                "tracked_agent_id": "tracked-alpha",
+                "detail": "Restarted through managed authority.",
+            },
+        )[1],
+    )
+    restart_result = CliRunner().invoke(
+        cli,
+        ["agents", "single", "--agent-id", "agent-123", "restart", "--port", "9889"],
+    )
+    assert restart_result.exit_code == 0, restart_result.output
+    assert captured["restart_resolve_kwargs"] == {
+        "agent_id": "agent-123",
+        "agent_name": None,
+        "port": 9889,
+    }
+    assert captured["restart_target"] is target
+    assert json.loads(restart_result.output) == {
+        "success": True,
+        "tracked_agent_id": "tracked-alpha",
+        "detail": "Restarted through managed authority.",
     }
 
 
-def test_agents_relaunch_explicit_target_forwards_chat_session_selection(
+def test_agents_start_and_restart_forward_chat_session_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
     target = SimpleNamespace(agent_ref="published-alpha")
 
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.resolve_relaunch_managed_agent_target",
+        "houmao.srv_ctrl.commands.agents.core.resolve_start_managed_agent_target",
         lambda **kwargs: target,
     )
-
-    def _relaunch_managed_agent(resolved_target, *, relaunch_chat_session=None, full=False):
-        assert full is False
-        captured["target"] = resolved_target
-        captured["relaunch_chat_session"] = relaunch_chat_session
-        return {
-            "success": True,
-            "tracked_agent_id": "tracked-alpha",
-            "detail": "Relaunched through managed authority.",
-        }
-
     monkeypatch.setattr(
-        "houmao.srv_ctrl.commands.agents.core.relaunch_managed_agent",
-        _relaunch_managed_agent,
+        "houmao.srv_ctrl.commands.agents.core.start_managed_agent",
+        lambda resolved_target, *, chat_session=None: (
+            captured.update({"start_target": resolved_target, "start_chat_session": chat_session})
+            or {"success": True, "tracked_agent_id": "tracked-alpha", "detail": "Started."}
+        ),
     )
-
-    result = CliRunner().invoke(
+    start_result = CliRunner().invoke(
         cli,
         [
             "agents",
             "single",
             "--agent-name",
             "alpha",
-            "relaunch",
+            "start",
             "--chat-session-mode",
             "tool_last_or_new",
         ],
     )
+    assert start_result.exit_code == 0, start_result.output
+    assert captured["start_target"] is target
+    assert captured["start_chat_session"].mode == "tool_last_or_new"
 
-    assert result.exit_code == 0, result.output
-    assert captured["target"] is target
-    chat_session = captured["relaunch_chat_session"]
-    assert chat_session.mode == "tool_last_or_new"
-    assert chat_session.session_id is None
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.resolve_restart_managed_agent_target",
+        lambda **kwargs: target,
+    )
+    monkeypatch.setattr(
+        "houmao.srv_ctrl.commands.agents.core.restart_managed_agent",
+        lambda resolved_target, *, chat_session=None, full=False: (
+            captured.update(
+                {
+                    "restart_target": resolved_target,
+                    "restart_chat_session": chat_session,
+                    "restart_full": full,
+                }
+            )
+            or {"success": True, "tracked_agent_id": "tracked-alpha", "detail": "Restarted."}
+        ),
+    )
+    restart_result = CliRunner().invoke(
+        cli,
+        [
+            "agents",
+            "single",
+            "--agent-name",
+            "alpha",
+            "restart",
+            "--full",
+            "--chat-session-mode",
+            "tool_last_or_new",
+        ],
+    )
+    assert restart_result.exit_code == 0, restart_result.output
+    assert captured["restart_target"] is target
+    assert captured["restart_chat_session"].mode == "tool_last_or_new"
+    assert captured["restart_full"] is True
+
+
+def test_retired_relaunch_and_scope_boundaries_and_relaunching_state_rejection() -> None:
+    """Verify retired `relaunch` leaves, `agents self --help`, and `--state relaunching` rejection."""
+
+    runner = CliRunner()
+
+    single_relaunch = runner.invoke(
+        cli, ["agents", "single", "--agent-id", "agent-123", "relaunch"]
+    )
+    assert single_relaunch.exit_code != 0
+    assert "Retired command" in single_relaunch.output
+    assert "start" in single_relaunch.output and "restart" in single_relaunch.output
+
+    self_relaunch = runner.invoke(cli, ["agents", "self", "relaunch"])
+    assert self_relaunch.exit_code != 0
+    assert "Retired command" in self_relaunch.output
+    assert "agents self restart" in self_relaunch.output
+
+    self_help = runner.invoke(cli, ["agents", "self", "--help"])
+    assert self_help.exit_code == 0
+    assert "\n  control" in self_help.output
+    assert "\n  restart" in self_help.output
+    for omitted in ("relaunch", "start", "stop", "remove", "cleanup"):
+        assert f"\n  {omitted}" not in self_help.output
+    assert "agents single --agent-id <id>" in self_help.output
+
+    bad_state = runner.invoke(cli, ["agents", "global", "list", "--state", "relaunching"])
+    assert bad_state.exit_code != 0
+    assert "relaunching" in bad_state.output
 
 
 def test_native_agent_brain_build_reports_direct_root_and_runtime_selection(

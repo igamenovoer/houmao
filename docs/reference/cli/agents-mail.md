@@ -1,6 +1,6 @@
 # houmao-mgr agents single/self email
 
-Use scoped `email` for mailbox discovery, messages, and writes. A managed agent routes these operations through its live gateway. An explicitly bare agent polls and sends through the local mailbox adapter. Gateway loss returns `gateway_dead`. Recover the managed agent through relaunch.
+Use scoped `email` for mailbox discovery, messages, and writes. A managed agent routes these operations through its live gateway. An explicitly bare agent polls and sends through the local mailbox adapter. Gateway loss returns `gateway_dead`. Recover the managed agent through `agents single ... restart`.
 
 This is the **operator-facing CLI** for ordinary mailbox follow-up. The matching parent-scoped workflows live in the standalone shared-routines sibling and are selected through public actor entrypoints:
 

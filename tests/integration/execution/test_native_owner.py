@@ -571,7 +571,7 @@ def test_native_dsh_web_control_and_gateway_down_lifecycle_keep_owner(
         stopped = _manager(sandbox, execution_entrypoint, [*scope, "stop"])
         assert stopped["success"] and stopped["execution_context"] == binding
         sandbox.tmux(sandbox.owner, ["has-session", "-t", "sibling"])
-        revived = _manager(sandbox, execution_entrypoint, [*scope, "relaunch"])
+        revived = _manager(sandbox, execution_entrypoint, [*scope, "start"])
         assert revived["success"] and revived["execution_context"] == binding
         resumed_state = _manager(sandbox, execution_entrypoint, [*scope, "state"])
         assert resumed_state["identity"]["execution_context"] == binding

@@ -203,12 +203,40 @@ class DshWebSessionState:
     managed_skill_lineage: str | None = None
     managed_mcp_lineage: str | None = None
     managed_mcp_connectors: tuple[str, ...] = ()
+    prepared: bool = False
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> DshWebSessionState:
         """Validate an existing owned binding without activating any native session."""
 
         names = {entry.name for entry in fields(cls)}
+        if payload.get("prepared") is True:
+            if payload.get("web_identity") is not None:
+                raise BackendExecutionError("Prepared DSH Web state must omit web_identity")
+            tmux_session_name = payload.get("tmux_session_name")
+            working_directory = payload.get("working_directory")
+            if (
+                not isinstance(tmux_session_name, str)
+                or not tmux_session_name.strip()
+                or not isinstance(working_directory, str)
+                or not Path(working_directory).is_absolute()
+            ):
+                raise BackendExecutionError("Prepared DSH Web state is incomplete")
+            return cls(
+                origin="",
+                web_identity={},
+                bootstrap_path="",
+                cookie_path="",
+                control_path="",
+                supervisor_pid=0,
+                supervisor_birth_token="",
+                tmux_session_name=tmux_session_name,
+                evidence_path="",
+                working_directory=working_directory,
+                turn_index=int(payload.get("turn_index", 0)),
+                role_name=str(payload.get("role_name", "")),
+                prepared=True,
+            )
         state = cls(**{key: value for key, value in payload.items() if key in names})
         connectors = state.managed_mcp_connectors
         if not isinstance(connectors, (list, tuple)) or any(
@@ -216,6 +244,8 @@ class DshWebSessionState:
         ):
             raise BackendExecutionError("DSH Web MCP connector identity is invalid")
         state.managed_mcp_connectors = tuple(connectors)
+        if not isinstance(state.web_identity, dict):
+            raise BackendExecutionError("DSH Web persisted ownership is incomplete")
         state.native_surface
         if (
             state.web_identity.get("protocol_version") != 1
@@ -253,11 +283,16 @@ class DshWebSessionState:
     def to_payload(self) -> dict[str, Any]:
         """Return JSON-safe ownership metadata containing references rather than credentials."""
 
-        return {
+        payload = {
             **asdict(self),
             "managed_mcp_connectors": list(self.managed_mcp_connectors),
             "browser_url": self.browser_url,
         }
+        if self.prepared:
+            payload["web_identity"] = None
+        else:
+            payload.pop("prepared", None)
+        return payload
 
     @property
     def browser_url(self) -> str:
@@ -373,16 +408,45 @@ class DshWebSession:
         """Explicitly replace the owned host with a new or exactly restored conversation."""
 
         selected = chat_session or RelaunchChatSessionSelection(mode="new")
+        previous = self.state
+        if previous.prepared is True:
+            if selected.mode != "new":
+                return SessionControlResult(
+                    status="error",
+                    action="relaunch",
+                    detail="DSH Web first start requires chat-session mode `new`",
+                )
+            force_cleanup, self.m_force_cleanup = self.m_force_cleanup, False
+            self.m_state = None
+            try:
+                self._start_owned_host(
+                    role_name=previous.role_name,
+                    tmux_session_name=previous.tmux_session_name,
+                    new_session=True,
+                )
+                return SessionControlResult(
+                    status="ok",
+                    action="relaunch",
+                    detail="Started the owned native Web Host",
+                )
+            except (OSError, ValueError, BackendExecutionError) as exc:
+                self.m_state = previous
+                return SessionControlResult(
+                    status="error",
+                    action="relaunch",
+                    detail=f"DSH Web relaunch failed: {self._diagnostic_detail(exc)}",
+                )
+            finally:
+                self.m_force_cleanup = force_cleanup
         if selected.mode not in {"new", "exact"} or (
             selected.mode == "exact"
-            and selected.session_id != self.state.web_identity["native_session_id"]
+            and selected.session_id != previous.web_identity["native_session_id"]
         ):
             return SessionControlResult(
                 status="error",
                 action="relaunch",
                 detail="DSH Web relaunch requires new or its exact recorded native session",
             )
-        previous = self.state
         force_cleanup, self.m_force_cleanup = self.m_force_cleanup, False
         try:
             stopped = self.terminate()
@@ -1874,6 +1938,10 @@ class DshWebSession:
     def terminate(self) -> SessionControlResult:
         """Stop the owned host while preserving native history and accounting artifacts."""
 
+        if self.state.prepared is True:
+            return SessionControlResult(
+                status="ok", action="terminate", detail="Stopped prepared native Web Host"
+            )
         try:
             try:
                 self._client().stop(self.state.web_identity)

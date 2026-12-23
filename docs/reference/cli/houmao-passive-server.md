@@ -161,7 +161,7 @@ A source that has not initialized returns HTTP 503. An observation with missing 
 
 ### Gateway Proxy
 
-Gateway routes forward operations to the selected live listener. A new launch selects the permanent mode. Use host-side relaunch to recover a dead gateway.
+Gateway routes forward operations to the selected live listener. A new create or launch selects the permanent mode. Use host-side `agents single ... restart` to recover a dead gateway.
 
 | Method | Path | Description |
 |---|---|---|
@@ -179,7 +179,7 @@ Gateway routes forward operations to the selected live listener. A new launch se
 | `GET` | `/houmao/agents/{agent_ref}/gateway/tui/history` | Gateway-owned parser TUI state history (returns HTTP 501 on structured TUI backends). |
 | `POST` | `/houmao/agents/{agent_ref}/gateway/tui/note-prompt` | Record explicit prompt provenance on the gateway parser tracker (returns HTTP 501 on structured TUI backends). |
 
-Native-home and refresh projections use the shared [native refresh contracts](../gateway/operations/native-refresh.md). GET preserves normal pending/unknown observations as HTTP 200. POST preserves typed no-op, automatic, confirmed, busy, restart-required, unsupported, partial, and uncertain outcomes, including already-applied effects and native-only diagnostics. It accepts only `schema_version` and an optional finite positive `timeout_seconds` up to 120 seconds (default 30). A missing or unreachable gateway returns HTTP 502. The passive server makes no local freshness decision, reads no native home material, and performs no automatic attachment, relaunch, replacement process, or retry.
+Native-home and refresh projections use the shared [native refresh contracts](../gateway/operations/native-refresh.md). GET preserves normal pending/unknown observations as HTTP 200. POST preserves typed no-op, automatic, confirmed, busy, restart-required, unsupported, partial, and uncertain outcomes, including already-applied effects and native-only diagnostics. It accepts only `schema_version` and an optional finite positive `timeout_seconds` up to 120 seconds (default 30). A missing or unreachable gateway returns HTTP 502. The passive server makes no local freshness decision, reads no native home material, and performs no automatic attachment, restart, replacement process, or retry.
 
 `PassiveServerClient.refresh_managed_agent_gateway_native()` returns typed non-success refresh outcomes. Its HTTP timeout adds ten seconds to the requested native budget for the gateway and passive-server hops. Transport, invalid-response, and scoped resolution errors remain exceptions with safe diagnostics.
 
@@ -259,7 +259,7 @@ houmao-mgr agents single --agent-name <name> email list --channel offline --port
 houmao-mgr agents single --agent-name <name> control prompt --port 9891 --text "Run the next step."
 ```
 
-A managed target requires its live gateway. If it stops, inspect saved artifacts or run `houmao-mgr agents single --agent-id ID relaunch`. A bare target supports same-host immediate control and one-off email.
+A managed target requires its live gateway. If it stops, inspect saved artifacts or run `houmao-mgr agents single --agent-id ID restart`. A bare target supports same-host immediate control and one-off email.
 
 ## Runtime Layout
 

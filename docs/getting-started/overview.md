@@ -6,7 +6,7 @@ Kimi Code headless and TUI launches require 2.1.1 or later. ACP service and Web 
 
 ## Breaking Kimi Migration
 
-This boundary requires a clean managed brain and a fresh provider session. Stop Kimi agents built by the earlier Houmao release, then launch a clean replacement without `--reuse-home`; when replacing the same managed identity, use the supported `--force clean` launch posture. Do not relaunch or resume provider history under a session manifest created by the earlier prompt-delivery contract.
+This boundary requires a clean managed brain and a fresh provider session. Remove Kimi agents built by the earlier Houmao release with `houmao-mgr agents single --agent-id <id> remove --force --purge`, then launch a clean replacement with `houmao-mgr project agents launch`. Do not start, restart, or resume provider history under a session manifest created by the earlier prompt-delivery contract.
 
 A home containing `skills/houmao-auto-system-prompt` is stale and must be rebuilt, not repaired in place. A session manifest whose `launch_plan.role_injection.method` is `auto_skill_system_prompt` is deliberately rejected by current schema validation. The former `houmao-mgr agents self system-prompt show` command is removed; current manifests expose secret-free native method, path, validation state, and prompt digests instead of prompt text.
 
@@ -64,7 +64,7 @@ flowchart TD
 
 `src/houmao/agents/realm_controller/` reads the built manifest, pairs it with a role package, and resolves a backend-specific `LaunchPlan`.
 
-When a managed agent's registry record claims `active` but the underlying tmux session is broken, selected-agent `agents single ... stop` and `agents single ... relaunch` route through dedicated recovery helpers rather than failing with a generic error. The runtime probes tmux authority, classifies the session as healthy, degraded, or stale, and dispatches to the appropriate recovery path. See [Degraded and Stale Active Recovery](../reference/run-phase/degraded-stale-recovery.md).
+When a managed agent's registry record claims `active` but the underlying tmux session is broken, selected-agent `agents single ... stop`, `agents single ... restart`, and `agents single ... remove --force --purge` route through dedicated recovery helpers rather than failing with a generic error. The runtime probes tmux authority, classifies the session as healthy, degraded, or stale, and dispatches to the appropriate recovery path. See [Degraded and Stale Active Recovery](../reference/run-phase/degraded-stale-recovery.md).
 
 ### Key Types
 

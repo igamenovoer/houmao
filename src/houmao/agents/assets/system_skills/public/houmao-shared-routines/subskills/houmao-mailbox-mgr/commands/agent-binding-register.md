@@ -1,4 +1,4 @@
-# Join Offline Mail Without Relaunch
+# Join Offline Mail Without Restart
 
 ## Workflow
 

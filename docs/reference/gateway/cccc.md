@@ -31,7 +31,7 @@ A handle selects its issuing instance. Use an explicit `--instance NAME` for a f
 | `mark-processed HANDLE` | `PUT /messages/{handle}/processed` | Verified self-reported processing |
 | `progress HANDLE` | `GET /messages/{handle}/progress` | Scoped status evidence |
 
-Managed calls require a live owning agent gateway and verified caller proof. An anonymous caller admitted by an open agent gateway cannot use the plugin to act as its owner. A bare launch has no managed CCCC operations. A dead managed gateway requires its supported relaunch procedure.
+Managed calls require a live owning agent gateway and verified caller proof. An anonymous caller admitted by an open agent gateway cannot use the plugin to act as its owner. A bare launch has no managed CCCC operations. A dead managed gateway requires recovery with `agents single ... restart`.
 
 ## Standalone Profiles
 

@@ -34,7 +34,7 @@ If the request does not map cleanly to these steps, use the native planning tool
 
 ## Actor Frame Gate
 
-This parent-scoped routine is `admin`-only under `houmao-shared-routines` (`specialist-mgr` is its compatibility alias). Reject `agent` frames. Route credential bundle CRUD and secret edits to `houmao-shared-routines->houmao-credential-mgr`, project skill registration (`project skills`) and overlay migration to `houmao-shared-routines->houmao-project-mgr`, mailbox root/account CRUD to `houmao-shared-routines->houmao-mailbox-mgr`, multi-agent Git worktrees to `houmao-shared-routines->houmao-utils-workspace-mgr`, and post-launch lifecycle (`relaunch`, `cleanup`, `agents external`, `private-workspace`) to `houmao-shared-routines->houmao-agent-instance`.
+This parent-scoped routine is `admin`-only under `houmao-shared-routines` (`specialist-mgr` is its compatibility alias). Reject `agent` frames. Route credential bundle CRUD and secret edits to `houmao-shared-routines->houmao-credential-mgr`, project skill registration (`project skills`) and overlay migration to `houmao-shared-routines->houmao-project-mgr`, mailbox root/account CRUD to `houmao-shared-routines->houmao-mailbox-mgr`, multi-agent Git worktrees to `houmao-shared-routines->houmao-utils-workspace-mgr`, and instance lifecycle (`create`, `rebuild`, `start`, `restart`, `remove`, `cleanup`, `agents external`, `private-workspace`) to `houmao-shared-routines->houmao-agent-instance`.
 
 ## Subcommands
 

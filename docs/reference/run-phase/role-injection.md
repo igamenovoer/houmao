@@ -93,7 +93,7 @@ Role injection is intentionally backend-specific rather than using a single univ
 
 3. **Legacy backends are not public launch targets.** `cao_rest` and `houmao_server_rest` may still appear in old manifests or internal compatibility code, but new user-facing launches fail fast before relying on their profile mechanism.
 
-Kimi's canonical file starts with `${base_prompt}`, followed by a blank line and the complete effective Houmao prompt. Houmao rejects every `${identifier}` token in authored prompt text because Kimi would expand it as a provider template variable. Before fresh headless startup, fresh TUI startup, or relaunch, Houmao rejects higher-priority agent selectors, repairs file drift atomically, and verifies prompt hashes under the provider-state lock. This contract requires `KIMI_CODE_LEGACY_FLAG=0` and supports Kimi Code from 2.1.1 onward without an upper limit.
+Kimi's canonical file starts with `${base_prompt}`, followed by a blank line and the complete effective Houmao prompt. Houmao rejects every `${identifier}` token in authored prompt text because Kimi would expand it as a provider template variable. Before fresh headless startup, fresh TUI startup, `start`, or `restart`, Houmao rejects higher-priority agent selectors, repairs file drift atomically, and verifies prompt hashes under the provider-state lock. This contract requires `KIMI_CODE_LEGACY_FLAG=0` and supports Kimi Code from 2.1.1 onward without an upper limit.
 
 ## See also
 

@@ -36,9 +36,11 @@ from houmao.execution.models import (
     validate_absolute_path,
 )
 from houmao.execution.arguments import (
+    CreateArguments,
     LaunchArguments,
     OwnerAdmissionError as OwnerAdmissionError,
     OwnerOperation,
+    RebuildArguments,
     validate_owner_operation,
 )
 from houmao.execution.context import execution_binding_scope, execution_deadline_scope
@@ -520,7 +522,7 @@ def prepare_owner_operation(request: ExecutionRequestV1, policy: OwnerPolicyV1) 
     started = monotonic()
     operation = validate_owner_operation(request)
     arguments = operation.arguments
-    if not isinstance(arguments, LaunchArguments):
+    if not isinstance(arguments, (LaunchArguments, CreateArguments, RebuildArguments)):
         return operation
 
     roots = tuple(
@@ -529,9 +531,13 @@ def prepare_owner_operation(request: ExecutionRequestV1, policy: OwnerPolicyV1) 
     )
     owner_root = Path(policy.profile.project_root)
     project = _scoped_launch_path(arguments.project_dir, base=owner_root, roots=roots)
-    workdir = _scoped_launch_path(request.arguments.get("workdir"), base=project, roots=roots)
-    if arguments.workdir is not None and not workdir.is_dir():
-        raise OwnerAdmissionError("invalid_target_path", "Target workdir is unavailable.")
+    workdir: Path | None
+    if isinstance(arguments, RebuildArguments) and arguments.workdir is None:
+        workdir = None
+    else:
+        workdir = _scoped_launch_path(request.arguments.get("workdir"), base=project, roots=roots)
+        if arguments.workdir is not None and not workdir.is_dir():
+            raise OwnerAdmissionError("invalid_target_path", "Target workdir is unavailable.")
     for directory in (arguments.mail_root, arguments.mail_account_dir):
         if directory is not None and directory.exists() and not directory.is_dir():
             raise OwnerAdmissionError("invalid_arguments", "Invalid project launch value.")

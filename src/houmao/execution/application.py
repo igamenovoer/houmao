@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-
-from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from time import monotonic
 from typing import cast
 
@@ -13,16 +11,21 @@ from pydantic import BaseModel, JsonValue
 
 from houmao.agents.realm_controller.errors import SessionManifestError
 from houmao.agents.realm_controller.manifest import load_registry_mode_authority
+from houmao.agents.realm_controller.models import GATEWAY_LIFECYCLE_GUIDANCE
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
 from houmao.execution.arguments import (
     CleanupArguments,
+    CreateArguments,
+    InterruptArguments,
     LaunchArguments,
     NoArguments,
     OwnerOperation,
-    InterruptArguments,
     PromptArguments,
+    RebuildArguments,
     RefreshArguments,
-    RelaunchArguments,
+    RemoveArguments,
+    RestartArguments,
+    StartArguments,
 )
 from houmao.execution.context import (
     current_execution_deadline,
@@ -48,6 +51,8 @@ def dispatch_operation(
         else request
     )
     with managed.owner_local_target_scope(), execution_read_only_scope(operation.read_only):
+        if isinstance(operation.arguments, CreateArguments):
+            return _create(operation.arguments)
         if isinstance(operation.arguments, LaunchArguments):
             return _launch(operation.arguments)
         return _control(operation.request, operation.arguments, binding)
@@ -62,6 +67,25 @@ def _json_result(value: object) -> JsonObject:
     if not isinstance(document, dict):
         return {"result": cast(JsonValue, document)}
     return cast(JsonObject, document)
+
+
+def _create(arguments: CreateArguments) -> JsonObject:
+    """Return the shared non-starting create completion directly as the protocol result."""
+
+    from houmao.srv_ctrl.commands.agents.core import ManagedTmuxPreflightError
+    from houmao.srv_ctrl.commands.project_easy import (
+        ProjectRunModePreflightError,
+        create_project_agent,
+    )
+
+    assert arguments.project_dir is not None
+    try:
+        completion = create_project_agent(arguments, project_dir=Path(arguments.project_dir))
+    except ProjectRunModePreflightError as exc:
+        raise OwnerAdmissionError("invalid_run_mode", str(exc)) from None
+    except ManagedTmuxPreflightError as exc:
+        raise OwnerAdmissionError("invalid_tmux_server", str(exc)) from None
+    return _json_result(completion.payload)
 
 
 def _launch(arguments: LaunchArguments) -> JsonObject:
@@ -83,8 +107,29 @@ def _launch(arguments: LaunchArguments) -> JsonObject:
     return _json_result(completion.payload)
 
 
+def _rebuild(arguments: RebuildArguments) -> JsonObject:
+    """Return the shared stopped-home rebuild completion directly as the protocol result."""
+
+    from houmao.srv_ctrl.commands.agents.core import ManagedTmuxPreflightError
+    from houmao.srv_ctrl.commands.project_easy import (
+        ProjectRunModePreflightError,
+        rebuild_project_agent,
+    )
+
+    assert arguments.project_dir is not None
+    try:
+        completion = rebuild_project_agent(arguments, project_dir=Path(arguments.project_dir))
+    except ProjectRunModePreflightError as exc:
+        raise OwnerAdmissionError("invalid_run_mode", str(exc)) from None
+    except ManagedTmuxPreflightError as exc:
+        raise OwnerAdmissionError("invalid_tmux_server", str(exc)) from None
+    return _json_result(completion.payload)
+
+
 def _control(
-    request: ExecutionRequestV1, arguments: NoArguments, binding: ExecutionBindingV1
+    request: ExecutionRequestV1,
+    arguments: NoArguments | RebuildArguments,
+    binding: ExecutionBindingV1,
 ) -> JsonObject:
     """Verify owner identity and generation before resolving maintained runtime control."""
 
@@ -138,23 +183,36 @@ def _control(
             "lifecycle": _json_result(record.lifecycle),
             "generation_id": record.generation_id,
         }
+    if isinstance(arguments, RebuildArguments):
+        if record.lifecycle.state != "stopped":
+            raise OwnerAdmissionError(
+                "invalid_lifecycle_state",
+                f"Cannot rebuild managed agent `{record.agent_id}` in lifecycle state "
+                f"`{record.lifecycle.state}`.",
+            )
+        return _rebuild(arguments)
+    if isinstance(arguments, RemoveArguments):
+        return _remove(record, arguments)
     if isinstance(arguments, CleanupArguments):
         return _cleanup(record, arguments)
     # Reconstruction is validation, even for a mutating operation. Only the
     # explicit operation below may repair or change runtime-owned material.
     with execution_read_only_scope():
-        target = (
-            managed.resolve_relaunch_managed_agent_target(
+        if operation == "start":
+            target = managed.resolve_start_managed_agent_target(
                 agent_id=request.agent_id, agent_name=None, port=None
             )
-            if operation == "relaunch"
-            else managed.resolve_managed_agent_target(
+        elif operation == "restart":
+            target = managed.resolve_restart_managed_agent_target(
+                agent_id=request.agent_id, agent_name=None, port=None
+            )
+        else:
+            target = managed.resolve_managed_agent_target(
                 agent_id=request.agent_id,
                 agent_name=None,
                 port=None,
                 include_inactive=operation in {"state", "inspect", "capture"},
             )
-        )
     # Recheck after reconstruction, which can race another lifecycle controller.
     current = load_managed_agent_record_by_agent_id(request.agent_id)
     if current is None:
@@ -221,12 +279,16 @@ def _control(
                 pause_reminders=arguments.pause_reminders,
             )
         )
+    if isinstance(arguments, StartArguments):
+        return _json_result(
+            managed.start_managed_agent(target, chat_session=arguments.chat_session)
+        )
     if operation == "stop":
         return _json_result(managed.stop_managed_agent(target))
-    if isinstance(arguments, RelaunchArguments):
+    if isinstance(arguments, RestartArguments):
         return _json_result(
-            managed.relaunch_managed_agent(
-                target, relaunch_chat_session=arguments.chat_session, full=arguments.full
+            managed.restart_managed_agent(
+                target, chat_session=arguments.chat_session, full=arguments.full
             )
         )
     if operation == "gateway_status":
@@ -236,29 +298,52 @@ def _control(
     raise OwnerAdmissionError("unsupported_operation", "Unsupported finite owner operation.")
 
 
+def _remove(record: ManagedAgentRegistryRecordV3, arguments: RemoveArguments) -> JsonObject:
+    """Remove the admitted owner's selected session through maintained safety checks."""
+
+    from houmao.srv_ctrl.commands.runtime_cleanup import remove_managed_agent_session
+
+    payload = remove_managed_agent_session(
+        agent_id=record.agent_id,
+        agent_name=None,
+        manifest_path=None,
+        session_root=None,
+        dry_run=arguments.dry_run,
+        force=arguments.force,
+        purge=arguments.purge,
+        expected_record=record,
+    )
+    blocked = payload.get("blocked_actions")
+    applied = payload.get("applied_actions")
+    if (
+        not arguments.dry_run
+        and isinstance(blocked, list)
+        and blocked
+        and not (isinstance(applied, list) and applied)
+    ):
+        first = blocked[0]
+        reason = (
+            str(first.get("reason"))
+            if isinstance(first, dict) and first.get("reason")
+            else "Managed agent removal was blocked."
+        )
+        raise OwnerAdmissionError("remove_blocked", reason)
+    return _json_result(payload)
+
+
 def _cleanup(record: ManagedAgentRegistryRecordV3, arguments: CleanupArguments) -> JsonObject:
-    """Clean only the admitted owner's selected session through maintained safety checks."""
+    """Clean only the admitted owner's maintenance logs or mailbox artifacts."""
 
     from houmao.srv_ctrl.commands.runtime_cleanup import (
-        cleanup_managed_session,
         cleanup_managed_session_logs,
         cleanup_managed_session_mailbox,
     )
 
-    kind = arguments.kind
-    if kind == "session":
-        return _json_result(
-            cleanup_managed_session(
-                agent_id=record.agent_id,
-                agent_name=None,
-                manifest_path=None,
-                session_root=None,
-                dry_run=arguments.dry_run,
-                purge_registry=arguments.purge_registry,
-                expected_record=record,
-            )
-        )
-    function = cleanup_managed_session_logs if kind == "logs" else cleanup_managed_session_mailbox
+    function = (
+        cleanup_managed_session_logs
+        if arguments.kind == "logs"
+        else cleanup_managed_session_mailbox
+    )
     return _json_result(
         function(
             agent_id=record.agent_id,

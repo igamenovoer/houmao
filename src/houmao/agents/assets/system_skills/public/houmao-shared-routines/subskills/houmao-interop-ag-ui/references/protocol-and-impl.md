@@ -25,7 +25,7 @@ metadata:
 
 ## Durable Identity vs Transient Gateway Coordinates
 
-`agent_id` (or an unambiguous `agent_name`) is the durable address of a managed agent. Gateway host and port values are transient transport coordinates that can change across managed agent relaunch; the Houmao AG-UI workbench binds to `agent_id`/`agent_name` and resolves current live coordinates via `houmao-passive-server`.
+`agent_id` (or an unambiguous `agent_name`) is the durable address of a managed agent. Gateway host and port values are transient transport coordinates that can change across managed agent `stop`/`start` or `restart` cycles; the Houmao AG-UI workbench binds to `agent_id`/`agent_name` and resolves current live coordinates via `houmao-passive-server`.
 
 ## Gateway Client Input Permissions (`request` vs `prompt`)
 

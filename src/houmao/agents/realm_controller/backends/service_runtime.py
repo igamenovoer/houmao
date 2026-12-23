@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,7 +21,7 @@ import time
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from houmao.execution.tmux import tmux_command as run_tmux
 
@@ -207,17 +207,36 @@ class ManagedServiceSessionState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     runtime_session_id: str
     generation_id: str
-    service_incarnation: str
-    native_session_id: str
+    service_incarnation: str = ""
+    native_session_id: str = ""
     tmux_session_name: str
-    tmux_pane_id: str
+    tmux_pane_id: str = ""
     working_directory: str
     tmux_window_id: str | None = None
+    prepared: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _validate_live_binding(self) -> ManagedServiceSessionState:
+        """Require active incarnation and native conversation identifiers unless prepared."""
+
+        if self.prepared:
+            return self
+        if not self.service_incarnation or not self.native_session_id:
+            raise ValueError(
+                "Live service session state requires service_incarnation and native_session_id"
+            )
+        return self
 
     @classmethod
     def from_payload(cls, payload: object) -> ManagedServiceSessionState:
         """Read a persisted binding without starting a provider."""
 
+        if isinstance(payload, Mapping) and payload.get("prepared") is True:
+            normalized = dict(payload)
+            for key in ("service_incarnation", "native_session_id", "tmux_pane_id"):
+                if normalized.get(key) is None:
+                    normalized[key] = ""
+            return cls.model_validate(normalized)
         return cls.model_validate(payload)
 
     def to_payload(self) -> dict[str, Any]:
@@ -1275,6 +1294,10 @@ class ManagedServiceSession:
         """Stop only the selected owner and optionally remove its exact tmux envelope."""
 
         state = self.state
+        if state.prepared is True:
+            return SessionControlResult(
+                status="ok", action="terminate", detail="Stopped prepared service session"
+            )
         try:
             descriptor = self._descriptor()
             if _dispatch_origin_birth_token(descriptor.owner_pid) == descriptor.owner_birth_token:
@@ -1329,8 +1352,13 @@ class ManagedServiceSession:
         """Explicitly start a new service incarnation with new or exact native selection."""
 
         selection = chat_session or RelaunchChatSessionSelection(mode="new")
+        previous = self.state
         if selection.mode not in {"exact", "new"} or (
-            selection.mode == "exact" and selection.session_id != self.state.native_session_id
+            selection.mode == "exact"
+            and (
+                not selection.session_id
+                or (not previous.prepared and selection.session_id != previous.native_session_id)
+            )
         ):
             return SessionControlResult(
                 status="error",
@@ -1342,15 +1370,16 @@ class ManagedServiceSession:
                 "error", "relaunch", "Standalone Hermes requires a fresh managed launch."
             )
         force_cleanup, self.m_force_cleanup = self.m_force_cleanup, False
-        previous = self.state
         try:
-            stopped = self.terminate()
-            if stopped.status != "ok":
-                return SessionControlResult(
-                    status="error", action="relaunch", detail=stopped.detail
-                )
+            if previous.prepared is not True:
+                stopped = self.terminate()
+                if stopped.status != "ok":
+                    return SessionControlResult(
+                        status="error", action="relaunch", detail=stopped.detail
+                    )
             self._start_owner(
-                tmux_session_name=previous.tmux_session_name, session_id=selection.session_id
+                tmux_session_name=previous.tmux_session_name,
+                session_id=selection.session_id if selection.mode == "exact" else None,
             )
         except (OSError, TmuxCommandError, BackendExecutionError) as error:
             return SessionControlResult(status="error", action="relaunch", detail=str(error))

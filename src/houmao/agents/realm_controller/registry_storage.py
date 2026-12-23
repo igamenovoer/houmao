@@ -541,10 +541,7 @@ def _publish_managed_agent_record_locked(
         raise SessionManifestError(
             "Authoritative agent ID already belongs to a different executor owner"
         )
-    if publish_record.lifecycle.state in {
-        "active",
-        "relaunching",
-    } and not is_managed_agent_record_fresh(
+    if publish_record.lifecycle.state == "active" and not is_managed_agent_record_fresh(
         publish_record,
         now=current_time,
     ):
@@ -892,8 +889,6 @@ def cleanup_stale_managed_agent_records(
                                 remove_reason = (
                                     "registry lease expired beyond the cleanup grace period"
                                 )
-                            elif record.lifecycle.state == "relaunching":
-                                preserve_reason = "the active generation is relaunching"
                             elif (
                                 probe_local_tmux
                                 and record.terminal.current_session_name is not None
@@ -1134,7 +1129,7 @@ def _require_current_runtime_manifest_generation(record: ManagedAgentRegistryRec
     """Fence publication and teardown after an execution-bound generation changes."""
 
     if record.mode != "web" and (
-        record.execution_binding is None or record.lifecycle.state not in {"active", "relaunching"}
+        record.execution_binding is None or record.lifecycle.state != "active"
     ):
         return
     try:
@@ -1151,9 +1146,13 @@ def _require_current_runtime_manifest_generation(record: ManagedAgentRegistryRec
         ):
             raise ValueError("Runtime execution owner changed")
         if record.mode == "web":
-            identity = payload["backend_state"]["web_identity"]
-            if (
-                identity["generation"] != record.generation_id
+            identity = payload["backend_state"].get("web_identity")
+            if identity is None:
+                if record.lifecycle.state == "active" or record.native_surface is not None:
+                    raise ValueError("Web manifest owner changed")
+            elif (
+                not isinstance(identity, dict)
+                or identity["generation"] != record.generation_id
                 or identity["agent_id"] != record.agent_id
             ):
                 raise ValueError("Web manifest owner changed")

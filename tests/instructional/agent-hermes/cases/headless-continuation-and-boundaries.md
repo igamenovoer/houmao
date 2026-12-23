@@ -63,7 +63,7 @@ pixi run python "$LAB" manager --run-dir "$RUN_HL" --allow-error -- interrupt \
   > "$CASE_EVIDENCE/negative-interrupt.json"
 
 pixi run python "$LAB" manager --run-dir "$RUN_HL" --allow-error -- \
-  relaunch --chat-session-mode tool_last_or_new \
+  restart --chat-session-mode tool_last_or_new \
   > "$CASE_EVIDENCE/negative-tool-last.json"
 
 pixi run python "$FIXTURE" prepare \
@@ -79,7 +79,7 @@ test "$BEFORE_HASH" = "$AFTER_HASH" && echo "home_unchanged=true" > "$CASE_EVIDE
 
 ```bash
 pixi run python "$LAB" manager --run-dir "$RUN_HL" -- \
-  relaunch --chat-session-mode exact --chat-session-id "$HL_SID" \
+  restart --chat-session-mode exact --chat-session-id "$HL_SID" \
   > "$CASE_EVIDENCE/relaunch-exact.json"
 
 pixi run python "$FIXTURE" prompt --run-dir "$RUN_HL" \
