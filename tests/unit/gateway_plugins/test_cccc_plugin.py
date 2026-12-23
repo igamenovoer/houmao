@@ -73,6 +73,7 @@ class Service:
         self.m_binding: dict[str, Any] = {
             "protocol_version": 2,
             "group_id": "g1",
+            "group_generation": "gg",
             "actor_id": "a1",
             "actor_generation": "gen1",
         }
@@ -257,20 +258,6 @@ class Client:
                 if not service.m_stored_events
                 else "outgoing-" + str(len(service.m_stored_events))
             )
-            outgoing["data"]["client_id"] = (
-                "external:gen1:" + operation + ":" + arguments["operation_id"]
-            )
-            outgoing["data"]["refs"] = [
-                {
-                    "source": "external_receiver",
-                    "operation_id": arguments["operation_id"],
-                    "fingerprint": sha256(
-                        json.dumps(
-                            arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                        ).encode()
-                    ).hexdigest(),
-                }
-            ]
             outgoing["data"]["to"] = arguments.get("to", ["a2"])
             outgoing["data"]["message_mode"] = arguments.get("mode", "send")
 
@@ -309,6 +296,23 @@ class Client:
             }
         if operation == "chat.retry":
             return {"deliveries": [{"state": "uncertain", "actor_id": "a2"}]}
+        if operation == "progress.status":
+            return {
+                "sender": True,
+                "rows": [
+                    {"actor_id": "a2", "actor_generation": "gen2", "native": {}, "milestones": {}}
+                ],
+                "native_available": False,
+                "vendor_complete": False,
+            }
+        if operation == "chat.reconcile":
+            operation_id = arguments["operation_id"]
+            item = service.m_chat_operations.get(
+                ("chat.send", operation_id)
+            ) or service.m_chat_operations.get(("chat.reply", operation_id))
+            if item is not None:
+                return {"status": "stored", "event_id": item["id"]}
+            return {"status": "unknown", "coverage": "complete"}
         raise AssertionError(operation)
 
     @staticmethod
@@ -386,7 +390,12 @@ def admitted(permissions: tuple[Permission, ...]) -> AuthorizationDecision:
     """Supply a pre-admitted open request in a plugin-only test gateway."""
 
     return AuthorizationDecision(
-        actor=AuthorizationActor(kind="anonymous"),
+        actor=AuthorizationActor(
+            kind="credential",
+            principal_id="caller",
+            key_id="SHA256:" + "a" * 43,
+            enrollment_id="test-enrollment",
+        ),
         target=GatewayTarget(
             owner=GatewayOwner(agent_id="owner1", context_id="context1"),
             incarnation="runtime1",
@@ -409,6 +418,7 @@ def offer(**overrides: Any) -> dict[str, Any]:
         "timestamp": "2026-01-01T00:00:00Z",
         "event_id": "event1",
         "group_id": "g1",
+        "group_generation": "gg",
         "actor_id": "a1",
         "actor_generation": "gen1",
         "lease_generation": 1,
@@ -445,8 +455,11 @@ async def harness(
     config = implementation.CcccConfiguration(
         endpoint="http://127.0.0.1:8848",
         group_id="g1",
+        group_generation="gg",
         actor_id="a1",
         actor_generation="gen1",
+        service_id="service1",
+        binding_id="binding1",
         delivery=delivery or implementation.DeliverySettings(pull_interval=0.02),
         reconnect_delay_seconds=0.05,
         renew_interval_seconds=0.01,
@@ -470,9 +483,14 @@ async def harness(
                     "agent_id": "owner1",
                     "endpoint": config.endpoint,
                     "group_id": "g1",
+                    "group_generation": "gg",
                     "actor_id": "a1",
                     "actor_generation": "gen1",
-                    "token": "synthetic-actor-token",
+                    "service_id": "service1",
+                    "binding_id": "binding1",
+                    "enrollment_id": "test-enrollment",
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 }
             )
         ),
@@ -526,7 +544,13 @@ def test_factory_stages_routes_without_resources(implementation: Any, tmp_path: 
 
     context = SimpleNamespace(credentials=Mock(), state=Mock(), workers=Mock())
     config = implementation.CcccConfiguration(
-        endpoint="http://127.0.0.1:8848", group_id="g1", actor_id="a1", actor_generation="gen1"
+        endpoint="http://127.0.0.1:8848",
+        group_id="g1",
+        group_generation="gg",
+        actor_id="a1",
+        actor_generation="gen1",
+        service_id="service1",
+        binding_id="binding1",
     )
     plugin = implementation.CcccPlugin.from_config(context, config)
     assert plugin.router.routes
@@ -801,7 +825,7 @@ def test_message_trace_verifies_only_with_its_own_permission(
             assert evidence["state"] == "verified"
             assert evidence["namespace"] == PLUGIN_ATTESTATION_NAMESPACE
             metadata = evidence["metadata"]
-            assert metadata["caller"]["kind"] == "anonymous"
+            assert metadata["caller"]["kind"] == "credential"
             assert metadata["caller"]["basis"] == "open"
             assert metadata["operation"] == "reply" and metadata["operation_id"] == "reply-op"
             assert metadata["parent_event_id"] == "old-event"
@@ -1615,9 +1639,12 @@ def test_real_host_keeps_core_health_and_protects_receipts(
         config = implementation.CcccConfiguration(
             endpoint="http://127.0.0.1:8848",
             group_id="g1",
+            group_generation="gg",
             actor_id="a1",
             actor_generation="gen1",
             reconnect_delay_seconds=0.05,
+            service_id="service1",
+            binding_id="binding1",
         )
         credentials = tmp_path / "private-actor.json"
         credentials.write_text(
@@ -1626,9 +1653,14 @@ def test_real_host_keeps_core_health_and_protects_receipts(
                     "agent_id": "wrong-owner" if condition == "wrong_owner" else "owner1",
                     "endpoint": config.endpoint,
                     "group_id": "g1",
+                    "group_generation": "gg",
                     "actor_id": "a1",
                     "actor_generation": "gen1",
-                    "token": "synthetic-grant",
+                    "service_id": "service1",
+                    "binding_id": "binding1",
+                    "enrollment_id": "test-enrollment",
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 }
             )
         )

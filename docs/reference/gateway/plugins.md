@@ -194,3 +194,11 @@ An optional wheel publishes a `houmao.managed_commands` entry point named for it
 Each operation declares its ID, command segments, target, placement, HTTP method, instance-relative path, typed parameters, effects, return class, availability, and recovery guidance. Use `plugin_route_action(primary, *additional)` on the matching FastAPI handler. The host checks path parameters, body inputs, and the full set of declared permissions before mounting the instance. The host rejects conflicts within a namespace. A second installed instance receives its own route prefix and binding. Declare a typed `result_model` when results need a bounded projection on the client.
 
 Use `houmao-mgr agents self --help` to explore the installed inventory. The verified agent's `agents self capabilities` command signs `GET /v1/capabilities` and returns the target generation, authorized commands and instance bindings. Each row includes the route, placement, return class, and observed readiness. Supply `--limit` and `--cursor` to page under the same authority. A use-time permission check applies even after successful discovery. [Managed Operation Reference](../cli/houmao-mgr.md)
+
+## CCCC Service Authority
+
+The CCCC plugin is a client of `houmao-cccc-gateway`. The service runs beside stock CCCC and privately opens its Unix socket. Only the agent gateway applies agent readiness and prompt admission. Standalone `houmao-cccc --profile NAME` clients use the same service with their own credentials and no prompt path.
+
+Each plugin instance selects an explicit service identity, binding and private enrollment credential. The service pins the owner, Group and Actor generations. An admitted host caller and the plugin's service enrollment retain separate attribution. CCCC data and control operations require a verified host caller even when general host policy grants anonymous administration. Worker leases permit only the managed notification and evidence actions provisioned for that client.
+
+Shared unread state, cursor reservations and notice outcomes belong to the CCCC gateway. Plugins access them through authenticated operations. Private plugin paths retain only their own caller traces, handles, keys and settings. Clients need no shared directory, CCCC home or native Web credential. [CCCC Deployment](cccc.md)

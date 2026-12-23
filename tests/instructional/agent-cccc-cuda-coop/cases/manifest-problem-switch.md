@@ -16,9 +16,9 @@ Set `PROBLEM_ID=fused_moe` in a fresh Bash shell. Follow Launch and Doctor to pr
 
 ## Driving it with cuda_coop_lab
 
-1. Check `jq -e '.default_problem == "gdn_prefill" and .selected_problem == "fused_moe" and .problem_override == "fused_moe"' "$EVIDENCE/manifest-resolved.json"`. Confirm `configure.json` shows the same override and four workdirs.
-2. Use `pixi run python "$LAB" run-window --run-meta "$RUN_META"` via Drive. Let each peer decide when and how to discuss optimization. At the common cutoff the helper snapshots the team submission and the four private sources and requests interrupts. [Drive](../README.md#drive)
-3. Collect per-actor histories and bounded native journals before stopping the group. For messages with multiple recipients, check each addressed peer separately. If threads occur, check their parent event IDs. Then run the independent MoE verification and record this case’s own evidence directory and verdict. [Evidence](../README.md#evidence) · [Cleanup](../README.md#cleanup)
+1. Check `jq -e '.default_problem == "gdn_prefill" and .selected_problem == "fused_moe" and .problem_override == "fused_moe"' "$EVIDENCE/cuda-evidence/manifest.json"`. Confirm the fixture run receipts shows the same override and four workdirs.
+2. Use the `stock_cuda_coop.py` launch command via Drive. Let each peer decide when and how to discuss optimization. At the common cutoff the helper snapshots the team submission and the four private sources and requests interrupts. [Drive](../README.md#launch)
+3. Collect per-actor histories and bounded native journals before stopping the group. For messages with multiple recipients, check each addressed peer separately. If threads occur, check their parent event IDs. Then run the independent MoE verification and record this case’s own evidence directory and verdict. [Evidence](../README.md#evidence) · [Cleanup](../README.md#evidence-and-grading)
 
 ## Expected Outcome
 
@@ -37,8 +37,12 @@ Explain any ambiguity in the intended audience or in matching a native message t
 
 ## Gotchas
 
-Select MoE for both `show-manifest` and `configure`. A correct MoE implementation or a successful GDN handoff cannot supply missing MoE delivery evidence. If the peers use shared filesystem access, report it separately from CCCC traffic.
+Select MoE with `stock_cuda_coop.py --problem fused_moe`. A correct MoE implementation or a successful GDN handoff cannot supply missing MoE delivery evidence. If the peers use shared filesystem access, report it separately from CCCC traffic.
 
 ## Blinding and Transcript Checks
 
 Give peers the same neutral assignment and their private system-prompt additions in the same order as GDN. Keep the previous run, scoring rules, and evidence paths out of the launch prompts. Review all four native transcripts for actual sends, receipt of messages, and any operator intervention. Verify the frozen code using the authoritative MoE fixture.
+
+## Stock Gateway Execution
+
+Use the [stock launch procedure](../README.md#launch). New runs use `stock_cuda_coop.py` and the shared authenticated service. The earlier manual receiver configuration, grant files and adapter setup are retired. Record this case's workload, model, actual timing window and directed communication evidence separately.

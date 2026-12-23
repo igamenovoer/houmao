@@ -209,12 +209,6 @@ class MessageTrace:
             "evidence_kind": evidence_kind,
             "arguments_sha256": fingerprint,
         }
-        if operation in {"send", "reply"} and arguments is not None:
-            # serde_json's default Map sorts keys and serializes literal UTF-8.
-            native = json.dumps(
-                arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            ).encode()
-            metadata["receiver_fingerprint"] = sha256(native).hexdigest()
         if arguments is not None and isinstance(body := arguments.get("text"), str):
             try:
                 metadata["content_sha256"] = sha256(body.encode("utf-8")).hexdigest()

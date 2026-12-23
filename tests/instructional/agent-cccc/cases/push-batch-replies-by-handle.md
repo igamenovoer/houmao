@@ -1,5 +1,7 @@
-# Check Push Batching and Reply Ancestry
+# Check Timed Push and Linked Replies
 
-Run [Read CCCC Chat During a Busy Turn](gateway-queue-wait-and-read.md) for a coalesced push notice and bounded reads. Run the [two-agent round trip](two-agent-chat-round-trip.md) to check that the agent selects a message, replies by its handle, and preserves its native CCCC parent.
+Use the [exchange case](two-agent-chat-round-trip.md) to verify the native parent first. For a manual timed batch, use the managed delivery settings command shown by installed help. Select push with the batch policy, a one-second quiet interval and a four-second maximum. Send several requests before the quiet interval expires. Check the pending count after the window and confirm the agent can retrieve each body through its own handle.
 
-The burst verifies the count after out-of-order acknowledgment. The round trip records one selected message’s retrieval, acknowledgment, and exact-parent reply.
+Reply to a selected request. Verify the linked parent and original author in the native conversation. Acknowledge a different request and verify that its acknowledgment adds no message. Retain the effective settings revision and the observed prompt count. A successful immediate push alone leaves this timed variant unverified.
+
+Use the [bundle instructions](../README.md) for setup and cleanup.

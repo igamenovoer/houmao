@@ -472,13 +472,13 @@ def install_managed_commands(scope: click.Group) -> None:
     chat = scope.commands.get("chat")
     if isinstance(chat, click.Group):
 
-        def direct_pull() -> None:
+        def retired_pull() -> None:
             """Give the managed inbox correction before resolving any identity."""
 
             ctx = click.get_current_context()
             correction = "houmao-mgr agents self chat inbox"
             fields = {
-                "code": "direct_profile_only",
+                "code": "retired_operation",
                 "operation": "chat.pull",
                 "dispatch_outcome": "not_sent",
                 "help_command": correction + " --help",
@@ -497,7 +497,7 @@ def install_managed_commands(scope: click.Group) -> None:
                 "pull",
                 help="Managed agents read unread previews with houmao-mgr agents self chat inbox.",
                 hidden=True,
-                callback=direct_pull,
+                callback=retired_pull,
                 context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
             )
         )

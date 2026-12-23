@@ -15,6 +15,7 @@ cccc = "houmao_cccc.managed:commands"
 
 [project.scripts]
 houmao-cccc = "houmao_cccc.cli:main"
+houmao-cccc-gateway = "houmao_cccc.server:main"
 
 [build-system]
 requires = ["hatchling"]

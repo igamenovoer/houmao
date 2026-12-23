@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import re
 from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 
-import httpx
 from fastapi import HTTPException, Request
-from houmao.gateway.plugins import PluginDispatchError, plugin_request_caller
+from houmao.gateway.plugins import plugin_request_caller
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from houmao_cccc.client import ProviderError, _bounded_body, _decode_object
-from houmao_cccc.configuration import PROGRESS_REGISTRATION_HEADER, progress_registration_digest
+from houmao_cccc.client import ProviderError
 from houmao_cccc.references import ReferenceError
 
 if TYPE_CHECKING:
@@ -43,57 +39,12 @@ def _rows(value: JsonValue) -> list[dict[str, JsonValue]]:
     return [_object(item) for item in value] if isinstance(value, list) else []
 
 
-async def _adapter_request(
+async def _service_request(
     plugin: CcccPlugin, route: str, body: dict[str, JsonValue]
 ) -> dict[str, JsonValue]:
     """Use the provisioned gateway-only adapter credential and finite transport."""
 
-    configuration = plugin._config()
-    endpoint = configuration.progress_endpoint
-    try:
-        token = plugin._context().credentials.read().get("progress_token") if endpoint else None
-    except PluginDispatchError:
-        raise ProviderError("progress_unavailable", 503, True) from None
-    if (
-        endpoint is None
-        or not isinstance(token, str)
-        or re.fullmatch(r"[!-~]{32,128}", token) is None
-    ):
-        raise ProviderError("progress_unavailable", 503, True)
-    dispatch: Literal["not_sent", "unknown"] = "not_sent" if route == "status" else "unknown"
-    try:
-        async with asyncio.timeout(configuration.request_timeout_seconds):
-            async with httpx.AsyncClient(
-                trust_env=False,
-                follow_redirects=False,
-                timeout=configuration.request_timeout_seconds,
-            ) as client:
-                async with client.stream(
-                    "POST",
-                    endpoint + "/v1/" + route,
-                    json=body,
-                    headers={
-                        "Authorization": "Bearer " + token,
-                        "Accept-Encoding": "identity",
-                        PROGRESS_REGISTRATION_HEADER: progress_registration_digest(
-                            configuration.group_id,
-                            configuration.actor_id,
-                            configuration.actor_generation,
-                        ),
-                    },
-                ) as response:
-                    if response.status_code in (403, 404, 422):
-                        code = {
-                            403: "permission_denied",
-                            404: "event_not_found",
-                            422: "invalid_args",
-                        }
-                        raise ProviderError(code[response.status_code], response.status_code)
-                    if not response.is_success:
-                        raise ProviderError("progress_unavailable", 503, True, dispatch)
-                    return _decode_object(await _bounded_body(response, 262144, dispatch))
-    except (httpx.RequestError, TimeoutError, ValueError):
-        raise ProviderError("progress_unavailable", 503, True, dispatch) from None
+    return await plugin._call("progress." + route, body, mutation=route != "status")
 
 
 async def record_processed(
@@ -133,6 +84,10 @@ async def record(
         "evidence_kind": evidence,
         "evidence_id": evidence_id,
     }
+    if evidence == "harness_observed":
+        if plugin.m_lease is None:
+            raise ProviderError("stale_lease", 409)
+        args.update(plugin._lease_arguments(plugin.m_lease))
     intent = plugin._trace_begin(
         request,
         "progress",
@@ -146,33 +101,11 @@ async def record(
             "source_count": len(source_ids) if source_ids is not None else 1,
         },
     )
-    result = await _adapter_request(plugin, "observations", args)
+    result = await _service_request(plugin, "observations", args)
     if result.get("event_id") != event_id or result.get("recorded") is not True:
         raise ProviderError("invalid_provider_response", 503, False, "unknown")
     plugin._trace_finish(intent, event_id, result)
     return result
-
-
-def _fallback_authorized(
-    plugin: CcccPlugin, event: dict[str, JsonValue], attempts: list[dict[str, JsonValue]]
-) -> tuple[bool, list[dict[str, JsonValue]]]:
-    """Restrict legacy attempts to an original sender or the same addressed registration."""
-
-    config = plugin._config()
-    client_id = _object(event.get("data")).get("client_id")
-    sender = (
-        event.get("by") == config.actor_id
-        and isinstance(client_id, str)
-        and client_id.startswith(f"external:{config.actor_generation}:chat.")
-    )
-    if not sender:
-        attempts = [
-            item
-            for item in attempts
-            if item.get("actor_id") == config.actor_id
-            and item.get("actor_generation") == config.actor_generation
-        ]
-    return sender, attempts
 
 
 async def delivery_projection(
@@ -187,47 +120,14 @@ async def delivery_projection(
     """Return authorized attempt and milestone data with independent coverage."""
 
     attempts = _rows(result.get("deliveries"))
-    status: dict[str, JsonValue] = {}
-    try:
-        status = await _adapter_request(
-            plugin, "status", {"event_id": event_id, "inspect": inspect}
-        )
-    except ProviderError as exc:
-        if inspect and exc.status_code in {403, 404}:
-            raise
-    if status:
-        sender = status.get("sender") is True
-        rows = _rows(status.get("rows"))
-        allowed = {
-            (row.get("actor_id"), row.get("actor_generation"))
-            for row in rows
-            if isinstance(row.get("actor_id"), str) and isinstance(row.get("actor_generation"), str)
-        }
-    else:
-        if inspect:
-            raise ProviderError("progress_unavailable", 503, True)
-        history = await plugin._call("chat.history", {"event_id": event_id})
-        messages = _rows(history.get("messages"))
-        sender, attempts = _fallback_authorized(plugin, messages[0] if messages else {}, attempts)
-        rows = []
-        allowed = set()
-        for item in attempts:
-            actor, generation = item.get("actor_id"), item.get("actor_generation")
-            if (
-                isinstance(actor, str)
-                and isinstance(generation, str)
-                and (actor, generation) not in allowed
-            ):
-                rows.append(
-                    {
-                        "actor_id": actor,
-                        "actor_generation": generation,
-                        "native": {},
-                        "milestones": {},
-                    }
-                )
-                allowed.add((actor, generation))
-        rows.sort(key=lambda row: str(row["actor_id"]))
+    status = await _service_request(plugin, "status", {"event_id": event_id, "inspect": inspect})
+    sender = status.get("sender") is True
+    rows = _rows(status.get("rows"))
+    allowed = {
+        (row.get("actor_id"), row.get("actor_generation"))
+        for row in rows
+        if isinstance(row.get("actor_id"), str) and isinstance(row.get("actor_generation"), str)
+    }
     scope_unavailable = not status and not sender and not rows and result.get("has_more") is True
     if not sender and not rows and not inspect and not scope_unavailable:
         raise ProviderError("event_not_found", 404)

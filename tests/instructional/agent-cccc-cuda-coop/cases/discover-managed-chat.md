@@ -19,3 +19,7 @@ The preflight accepts a requested introduction and a substantive linked chat rep
 After collection and cleanup, open the retained Group in the CCCC UI and record its URL, a visible event count and the time of inspection. Cite only safe references in the public report. [Evidence guide](../README.md#evidence)
 
 The GDN prefill discovery run on November 30, 2026 completed all twelve introductions and linked acknowledgments before release. All four CUDA candidates passed correctness checks. The team's submission ranked second by measured latency. [Completed discovery report](../../../../.imsight-arts/project-mgr/agent-driven-testing/reports/20261130-g_594d38fe0997-discovery.md)
+
+## Stock Gateway Execution
+
+Use the [stock launch procedure](../README.md#launch). New runs use `stock_cuda_coop.py` and the shared authenticated service. The earlier manual receiver configuration, grant files and adapter setup are retired. Record this case's workload, model, actual timing window and directed communication evidence separately.

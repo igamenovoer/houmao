@@ -1,10 +1,13 @@
-"""Bounded RPC and offer streaming for one CCCC receiver v2 Actor."""
+"""Signed RPC and offer streaming for a single Houmao CCCC gateway binding."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+import ssl
+import time
+from contextvars import ContextVar
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Literal
 
@@ -13,28 +16,43 @@ from houmao.gateway.plugins.recovery import recovery_fields
 from pydantic import JsonValue, ValidationError
 
 from houmao_cccc.configuration import CcccConfiguration
+from houmao_cccc.service_auth import (
+    API_PATH,
+    PROOF_PURPOSE,
+    SERVER_PURPOSE,
+    sign,
+    verify,
+    request_target,
+)
 from houmao_cccc.models import JSON_OBJECT, ProviderBinding
 
+# Version 2 describes the Houmao operation/result schema retained by the plugin.
+# The authenticated /v1/cccc transport and stock native IPC each use version 1.
 RECEIVER_PROTOCOL_VERSION = 2
-RECEIVER_API_PATH = "/api/v1/external-receiver/v2"
+RECEIVER_API_PATH = API_PATH
+request_caller: ContextVar[str | None] = ContextVar("cccc_request_caller", default=None)
+
 MAX_BATCH_MESSAGES = 64
 MAX_BATCH_BYTES = 262144
 MAX_STREAM_SECONDS = 20
 
 _OPERATIONS = frozenset(
     {
+        "mail.history",
+        "mail.handle",
+        "chat.handle",
+        "chat.reconcile",
+        "progress.status",
+        "progress.observations",
+        "mail.recover",
         "binding",
         "capabilities",
         "members",
         "lease.acquire",
         "lease.renew",
         "lease.release",
-        "lease.next",
         "lease.notice.next",
         "lease.outcome",
-        "lease.start",
-        "lease.settle",
-        "chat.ack",
         "chat.send",
         "chat.reply",
         "chat.retry",
@@ -69,9 +87,11 @@ _READ_OPERATIONS = frozenset(
         "mail.read-receipts",
     }
 )
+_READ_OPERATIONS |= frozenset(
+    {"chat.handle", "chat.reconcile", "progress.status", "mail.history", "mail.handle"}
+)
 _BOUNDED_OPERATIONS = frozenset(
     {
-        "lease.next",
         "chat.history",
         "chat.inbox.list",
         "chat.inbox.details",
@@ -81,6 +101,13 @@ _BOUNDED_OPERATIONS = frozenset(
 )
 _SAFE_CODES = frozenset(
     {
+        "unsafe_actor",
+        "mail_read_unresolved",
+        "message_handle_stale",
+        "recovery_required",
+        "native_incompatible",
+        "service_identity_mismatch",
+        "authentication_required",
         "permission_denied",
         "invalid_grant",
         "receiver_lease_lost",
@@ -319,12 +346,20 @@ class ProviderClient:
     ) -> ProviderClient:
         """Open a finite, redirect-free client using only the selected token."""
 
-        if not token or len(token) > 8192 or any(not 33 <= ord(char) <= 126 for char in token):
-            raise ValueError("Selected CCCC credential token is invalid")
+        try:
+            credential = json.loads(token)
+            if not all(
+                isinstance(credential.get(key), str) and credential[key]
+                for key in ("enrollment_id", "private_key", "server_public_key")
+            ):
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Selected CCCC signing credential is invalid") from None
         client = cls()
         client.m_configuration = configuration
         client.m_token = token
         client.m_http = httpx.AsyncClient(
+            verify=ssl.create_default_context(cafile=configuration.ca_bundle_path),
             timeout=configuration.request_timeout_seconds,
             follow_redirects=False,
             trust_env=False,
@@ -338,6 +373,71 @@ class ProviderClient:
         """Construct a client from an already validated selected credential."""
 
         return cls.from_config(configuration, token)
+
+    async def _proof(self, method: str, path: str, query: str, body: bytes) -> dict[str, str]:
+        """Verify server identity and sign one single-use request challenge."""
+
+        configuration, http = self.m_configuration, self.m_http
+        if configuration is None or http is None or self.m_token is None:
+            raise ProviderError("service_unavailable")
+        credential = json.loads(self.m_token)
+        full_path = httpx.URL(configuration.endpoint + path).path
+        target = request_target(method, full_path, query, body)
+        try:
+            async with http.stream(
+                "POST",
+                configuration.endpoint + API_PATH + "/challenge",
+                json={
+                    "enrollment_id": credential["enrollment_id"],
+                    "binding_id": configuration.binding_id,
+                    "agent_id": credential["agent_id"],
+                    "target": target,
+                },
+            ) as response:
+                if response.is_redirect:
+                    raise ProviderError("service_identity_mismatch", 401)
+                if response.status_code != 200:
+                    raise ProviderError("unauthorized", 401)
+                packet = _decode_object(await _bounded_body(response, 16384, "not_sent"))
+            value = packet["challenge"]
+            signature = packet.get("signature")
+            if not isinstance(value, dict) or not isinstance(signature, str):
+                raise ProviderError("service_identity_mismatch", 401)
+            expires_at = value.get("expires_at")
+            if type(expires_at) is not int or not isinstance(value.get("nonce"), str):
+                raise ProviderError("service_identity_mismatch", 401)
+            if (
+                not verify(
+                    credential["server_public_key"],
+                    signature,
+                    {"purpose": SERVER_PURPOSE, "challenge": value},
+                )
+                or value.get("purpose") != PROOF_PURPOSE
+                or value["service_id"] != configuration.service_id
+                or value["enrollment_id"] != credential["enrollment_id"]
+                or value.get("binding")
+                != {
+                    "agent_id": credential["agent_id"],
+                    "binding_id": configuration.binding_id,
+                    "group_id": configuration.group_id,
+                    "group_generation": configuration.group_generation,
+                    "actor_id": configuration.actor_id,
+                    "actor_generation": configuration.actor_generation,
+                }
+                or value["target"] != target
+                or not time.time() <= expires_at <= time.time() + 60
+            ):
+                raise ProviderError("service_identity_mismatch", 401)
+            return {
+                "X-Houmao-CCCC-Proof": json.dumps(
+                    {"nonce": value["nonce"], "signature": sign(credential["private_key"], value)},
+                    separators=(",", ":"),
+                )
+            }
+        except (ValueError, KeyError, TypeError):
+            raise ProviderError("service_identity_mismatch", 401) from None
+        except (httpx.RequestError, TimeoutError):
+            raise ProviderError("provider_unavailable", 503, True) from None
 
     async def aclose(self) -> None:
         """Close resources and discard the selected credential from this object."""
@@ -379,7 +479,9 @@ class ProviderClient:
             raise ProviderError("invalid_args", 422)
         try:
             payload = json.dumps(
-                {"operation": operation, "arguments": args}, allow_nan=False, separators=(",", ":")
+                {"operation": operation, "arguments": args, "caller_id": request_caller.get()},
+                allow_nan=False,
+                separators=(",", ":"),
             ).encode()
         except (TypeError, ValueError):
             raise ProviderError("invalid_args", 422) from None
@@ -389,7 +491,7 @@ class ProviderClient:
             "not_sent" if operation in _READ_OPERATIONS else "unknown"
         )
         timeout = configuration.request_timeout_seconds
-        if operation in {"lease.next", "lease.notice.next"}:
+        if operation == "lease.notice.next":
             timeout += configuration.poll_timeout_seconds
         try:
             async with asyncio.timeout(timeout):
@@ -398,7 +500,7 @@ class ProviderClient:
                     configuration.endpoint + RECEIVER_API_PATH + "/rpc",
                     content=payload,
                     headers={
-                        "Authorization": "Bearer " + token,
+                        **await self._proof("POST", RECEIVER_API_PATH + "/rpc", "", payload),
                         "Content-Type": "application/json",
                     },
                     timeout=timeout,
@@ -500,7 +602,12 @@ class ProviderClient:
                 "GET",
                 configuration.endpoint + RECEIVER_API_PATH + "/stream",
                 params=params,
-                headers={"Authorization": "Bearer " + token, "Accept": "application/x-ndjson"},
+                headers={
+                    **await self._proof(
+                        "GET", RECEIVER_API_PATH + "/stream", str(httpx.QueryParams(params)), b""
+                    ),
+                    "Accept": "application/x-ndjson",
+                },
                 timeout=timeout,
             ) as response:
                 self._check_transport_response(response, "not_sent")

@@ -1,7 +1,6 @@
 """Qualify CCCC chat with two real fixture-launched coding agents.
 
-Run with an external environment containing independently installed Houmao and
-houmao-cccc wheels. Model credentials and native output remain in private runs.
+Use the installed Houmao and houmao-cccc entry points. Model credentials and native output remain in private runs.
 """
 
 from __future__ import annotations
@@ -17,10 +16,15 @@ import shlex
 import sys
 import time
 import traceback
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+import shutil
+import socket
+import subprocess
 from typing import Any
 import uuid
-
-import httpx
 
 
 class SmokeError(RuntimeError):
@@ -32,15 +36,6 @@ def _require(value: bool, message: str) -> None:
 
     if not value:
         raise SmokeError(message)
-
-
-def _result(response: httpx.Response) -> dict[str, Any]:
-    """Extract a successful provider envelope without leaking response contents."""
-
-    _require(response.status_code == 200, f"CCCC returned HTTP {response.status_code}")
-    value = response.json()
-    _require(value.get("ok") is True, "CCCC operation failed")
-    return dict(value["result"])
 
 
 def _wait(callback: Any, timeout: float, message: str) -> Any:
@@ -56,15 +51,20 @@ def _wait(callback: Any, timeout: float, message: str) -> Any:
 
 
 def _kimi_notice(run_path: Path, *, marker: str, event_id: str, handle: str) -> dict[str, Any]:
-    """Read the exact native notice from the Kimi Web main journal."""
+    """Read the exact native notice from the selected Kimi main journal."""
 
     run = json.loads((run_path / "run.json").read_text())
     manifest = json.loads(Path(run["identity"]["manifest_path"]).read_text())
-    journal = Path(manifest["backend_state"]["evidence_path"]).resolve()
+    if run["configuration"]["mode"] == "headless":
+        matches = list((run_path / "runtime/homes").rglob("agents/main/wire.jsonl"))
+        _require(len(matches) == 1, "Expected one main fixture journal")
+        journal = matches[0].resolve()
+    else:
+        journal = Path(manifest["backend_state"]["evidence_path"]).resolve()
     _require(
         journal.is_relative_to(run_path.resolve())
         and journal.parts[-3:] == ("agents", "main", "wire.jsonl"),
-        "Kimi Web did not select the fixture's main native journal",
+        "Kimi did not select the fixture's main native journal",
     )
     notices = []
     with journal.open() as stream:
@@ -196,12 +196,28 @@ def _exchange(
     if mode == "chat":
         workdir = run_paths[1] / "workdir"
         inbox = json.loads((workdir / "cccc-inbox.json").read_text())
-        opened = json.loads((workdir / "cccc-detail.json").read_text())
-        acknowledgment = json.loads((workdir / "cccc-ack.json").read_text())
+        detail = (workdir / "cccc-detail.json").read_text()
+        ack = (workdir / "cccc-ack.json").read_text()
         event_id = observed["sent"]["id"]
         text = observed["sent"]["data"]["text"]
         checksum = md5(text.encode(), usedforsecurity=False).hexdigest()
         selected = next((row for row in inbox["messages"] if row.get("body_md5") == checksum), {})
+        opened = (
+            json.loads(detail)
+            if detail.lstrip().startswith("{")
+            else {
+                "handle": selected.get("handle"),
+                "body": detail.removesuffix("\n"),
+                "body_md5": md5(
+                    detail.removesuffix("\n").encode(), usedforsecurity=False
+                ).hexdigest(),
+            }
+        )
+        acknowledgment = (
+            json.loads(ack)
+            if ack.lstrip().startswith("{")
+            else dict(row.strip().split(None, 1) for row in ack.splitlines() if row.strip())
+        )
         _require(
             selected.get("sender") == "sender"
             and selected.get("mode") == "request_reply"
@@ -253,7 +269,7 @@ def _exchange(
             agent_authored_acknowledgment=True,
         )
         run = json.loads((run_paths[1] / "run.json").read_text())
-        if (run["configuration"]["client"], run["configuration"]["mode"]) == ("kimi", "web"):
+        if run["configuration"]["client"] == "kimi":
             result.update(
                 _kimi_notice(
                     run_paths[1], marker=marker, event_id=event_id, handle=selected["handle"]
@@ -292,237 +308,304 @@ def _exchange(
     return result
 
 
-def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
-    """Launch real bodies with installed plugins, and verify an authored reply."""
+@dataclass
+class Team:
+    """Keep test-only handles for independently launched manager fixtures."""
 
-    import houmao
-    import houmao_cccc
+    paths: list[Path]
+    clients: list[Any]
+    stock: Any
+    group: dict[str, Any]
+    cli: Path
+    timeout: float
 
-    source = arguments.source_root.resolve()
-    work = arguments.work_root.expanduser().resolve()
-    _require(not work.is_relative_to(source), "Real-agent state must be outside the checkout")
-    prefix = Path(sys.prefix).resolve()
-    for module in (houmao, houmao_cccc):
-        origin = Path(module.__file__ or "").resolve()
-        _require(origin.is_relative_to(prefix), "Require independently installed wheels")
-        _require(not origin.is_relative_to(source), "Checkout imports are forbidden")
-    _require(not work.exists(), "Select a fresh private real-agent work root")
+    def prompt(self, i: int, prompt: str) -> None:
+        """Ask a real managed agent for one turn with a finite timeout."""
+        from fixturelib.launch import prompt_run
+
+        prompt_run(self.paths[i], prompt=prompt, timeout=self.timeout)
+
+    def history(self) -> dict[str, Any]:
+        """Inspect native ancestry outside the clients."""
+        actor = self.group["actors"][0]["id"]
+        return asyncio.run(
+            self.stock.native.call(
+                "message_history",
+                dict(group_id=self.group["group_id"], actor_id=actor, by=actor, limit=100),
+            )
+        )
+
+
+@contextmanager
+def live_team(arguments: argparse.Namespace, actor_ids: list[str], role: str) -> Iterator[Team]:
+    """Provision private stock CCCC and managed agents on fresh tmux servers."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from houmao_cccc.service_auth import encode
+    from houmao_cccc.service_operator import write_private, enroll
+    from houmao_cccc.service_protocol import _FIELDS
+
+    os.umask(0o077)
+    for key in ("TMUX", "TMUX_PANE", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL_OPENAI"):
+        os.environ.pop(key, None)
+    source = Path(__file__).resolve().parents[3]
+    work = arguments.run_root.expanduser().resolve()
+    _require(
+        not work.is_relative_to(source) or work.is_relative_to(source / "tmp"),
+        "Use private test state",
+    )
     work.mkdir(parents=True, mode=0o700)
-    sys.path.insert(0, str(source / "scripts/agents/test-fixtures"))
-    from fixturelib.auth import write_json
+    sys.path[:0] = [
+        str(source / "scripts/agents/test-fixtures"),
+        str(source / "tests/integration/cccc"),
+    ]
     from fixturelib.config import resolve_config
-    from fixturelib.launch import launch_run, manager_gateway, prompt_run, stop_run
+    from fixturelib.launch import launch_run, manager_gateway, stop_run
     from fixturelib.prepare import load_run, prepare_run
+    from stock_fixture import StockProvider
 
-    cli = prefix / "bin/houmao-mgr"
+    cli = Path(sys.prefix) / "bin/houmao-mgr"
     _require(cli.is_file(), "Installed manager is missing")
+    options: dict[str, Any] = {}
+    if arguments.client == "kimi" and arguments.model == "deepseek-flash":
+        options.update(
+            context_window=1048576,
+            max_output_tokens=393216,
+            capabilities=["image_in", "thinking", "tool_use"],
+            reasoning_key="reasoning_content",
+            reasoning_effort="low",
+            support_efforts=["low", "high", "max"],
+        )
     config = resolve_config(
         case=arguments.case,
         client=arguments.client,
         mode=arguments.agent_mode,
         model=arguments.model,
         env_file=arguments.env_file.resolve(),
+        **options,
     )
-    role = work / "role.md"
-    role.write_text(
-        "You are a coding agent participating in a real CCCC integration smoke. "
-        "Perform requested local tool commands. On a CCCC unread chat notice, follow its "
-        "list, read, and reply guide using your verified managed CLI. Save the actual CLI inbox "
-        "output to cccc-inbox.json. Use the selected request_reply header's handle to open "
-        "the message and save the actual detail output to cccc-detail.json. Acknowledge its "
-        "handle using mark-read and save its receipt to cccc-ack.json. "
-        "Reply with the requested marker using the same handle. "
-        "All three output files belong in your starting workspace. Do not look for provider "
-        "credentials or use CCCC administrator/MCP interfaces. "
-        "A content-free CCCC Mail notice does not ask you to read Mail yet. Acknowledge "
-        "the notice and finish; consume Mail only when the operator explicitly asks. "
-        f"The installed CLI is {cli}.\n"
-    )
-    marker = "cccc-real-" + uuid.uuid4().hex
-    run_paths: list[Path] = []
+    root = source / "tmp/cccc-stock"
+    root.mkdir(exist_ok=True, parents=True)
+    stock = StockProvider(arguments.binary, root)
+    service = None
+    paths: list[Path] = []
     clients: list[Any] = []
-    sender_grant: dict[str, Any] | None = None
-    reports: list[dict[str, Any]] = []
-    group_id: str | None = None
-    report: dict[str, Any] = {
-        "result": "failed",
-        "kind": "two-real-coding-agent-" + arguments.mode,
-        "profile": config.summary(),
-        "houmao_version": importlib.metadata.version("houmao"),
-        "plugin_version": importlib.metadata.version("houmao-cccc"),
-        "protocol_version": 2,
-    }
-    endpoint = arguments.endpoint.rstrip("/")
-    _require(endpoint.startswith("http://127.0.0.1:"), "Select the dedicated loopback service")
-    with httpx.Client(
-        base_url=endpoint,
-        headers={"Origin": endpoint, "Referer": endpoint + "/"},
-        trust_env=False,
-        follow_redirects=False,
-        timeout=30,
-    ) as provider:
-        try:
-            group_id = _result(
-                provider.post("/api/v1/groups", json={"title": "real-agent-smoke-" + marker})
-            )["group_id"]
-            for actor_id in ("sender", "receiver"):
-                prepared = prepare_run(
-                    config, run_root=work / "runs", prompt_file=role, tmux_server="new"
+    cleanup = []
+    role_path = work / "role.md"
+    role_path.write_text(role + f"\nThe installed CLI is {cli}.\n")
+    try:
+        stock.start()
+        native = stock.native
+        group_id = asyncio.run(native.call("group_create", {"title": "Live Houmao qualification"}))[
+            "group"
+        ]["group_id"]
+        for actor in actor_ids:
+            asyncio.run(
+                native.call(
+                    "actor_add",
+                    dict(
+                        group_id=group_id,
+                        actor_id=actor,
+                        runtime="custom",
+                        enabled=False,
+                        command=[],
+                        by="user",
+                    ),
                 )
-                run_path = Path(prepared["run_dir"])
-                run_paths.append(run_path)
-                owner = "cccc-smoke-" + uuid.uuid4().hex
-                _result(
-                    provider.post(
-                        f"/api/v1/groups/{group_id}/actors",
-                        json={"actor_id": actor_id, "runtime": "custom", "command": ["/bin/true"]},
-                    )
-                )
-                grant = _result(
-                    provider.post(
-                        "/api/v1/external-receiver/v2/grants",
-                        json={"group_id": group_id, "actor_id": actor_id},
-                    )
-                )
-                if actor_id == "sender":
-                    sender_grant = grant
-                credential = run_path / "cccc-actor.json"
-                write_json(
-                    credential,
-                    {
-                        "schema_version": 1,
-                        "agent_id": owner,
-                        "endpoint": endpoint,
-                        "group_id": group_id,
-                        "actor_id": actor_id,
-                        "actor_generation": grant["actor_generation"],
-                        "token": grant["token"],
-                    },
-                )
-                selection = run_path / "plugins.json"
-                write_json(
-                    selection,
-                    {
-                        "schema_version": 1,
-                        "gateway": {
-                            "plugins": {
-                                "cccc": {
-                                    "implementation": "cccc",
-                                    "credential_ref": {"file": str(credential)},
-                                    "config": {
-                                        "endpoint": endpoint,
-                                        "group_id": group_id,
-                                        "actor_id": actor_id,
-                                        "actor_generation": grant["actor_generation"],
-                                    },
-                                }
-                            }
-                        },
-                    },
-                )
-                launch_run(run_path, agent_id=owner, plugins_config=selection)
-                run = load_run(run_path)
-                client = manager_gateway(run)
-                clients.append(client)
-
-                def connected() -> bool:
-                    """Wait for the launched receiver to acquire its current registration."""
-                    return (
-                        client.request_plugin_json("GET", "/v1/plugins/cccc/binding").get(
-                            "connection"
-                        )
-                        == "connected"
-                    )
-
-                _wait(connected, 60, "Real-agent receiver did not connect")
-                reports.append(
-                    {
-                        "agent_id": owner,
-                        "actor_id": actor_id,
-                        "client_version": run.get("client_version"),
-                    }
-                )
-            _require(reports[0]["agent_id"] != reports[1]["agent_id"], "Owners must be distinct")
-            assert sender_grant is not None
-
-            def native_history() -> dict[str, Any]:
-                """Observe the original grant's native history and parent event IDs."""
-                assert sender_grant is not None
-                return _result(
-                    provider.post(
-                        "/api/v1/external-receiver/v2/rpc",
-                        headers={"Authorization": "Bearer " + sender_grant["token"]},
-                        json={"operation": "chat.history", "arguments": {"limit": 100}},
-                    )
-                )
-
-            report.update(
-                _exchange(
-                    arguments.mode,
-                    cli,
-                    clients,
-                    native_history,
-                    run_paths,
-                    marker,
-                    arguments.timeout,
-                    prompt_run,
-                ),
-                agents=reports,
             )
-        finally:
-            cleanup = []
-            for run_path in reversed(run_paths):
-                try:
-                    cleanup.append(stop_run(run_path).get("cleanup"))
-                except Exception:
-                    cleanup.append("failed_requires_scoped_follow_up")
-            if group_id is not None:
-                deleted = provider.delete(f"/api/v1/groups/{group_id}")
-                report["group_cleanup"] = deleted.status_code == 200
-            report["agent_cleanup"] = cleanup
-            write_json(work / "qualification.json", report)
-    _require(all(c == "stopped_owned_identity" for c in cleanup), "Real-agent cleanup failed")
-    _require(report.get("group_cleanup") is True, "Owned CCCC Group cleanup failed")
+        group = asyncio.run(native.call("group_show", {"group_id": group_id}))["group"]
+        generations = {a["id"]: a["generation"] for a in group["actors"]}
+        bindings = [
+            dict(
+                binding_id=a,
+                agent_id="cccc-smoke-" + uuid.uuid4().hex,
+                group_id=group_id,
+                actor_id=a,
+                actor_generation=generations[a],
+                group_generation=group["generation"],
+            )
+            for a in actor_ids
+        ]
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{port}"
+        service_path = work / "gateway.json"
+        write_private(
+            service_path,
+            dict(
+                service_id="live",
+                port=port,
+                private_key=encode(Ed25519PrivateKey.generate().private_bytes_raw()),
+                cccc_home=str(stock.home),
+                state_dir=str(work / "state"),
+                bindings=bindings,
+                enrollments=[],
+            ),
+        )
+        for actor in actor_ids:
+            enroll(
+                service_path,
+                actor,
+                actor,
+                actor,
+                "managed",
+                [
+                    k
+                    for k in (*_FIELDS, "lease.stream")
+                    if k not in {"mail.recover", "chat.handle", "mail.handle"}
+                ],
+                endpoint,
+                work / (actor + ".json"),
+            )
+        with (work / "service.log").open("w") as output:
+            service = subprocess.Popen(
+                [str(cli.with_name("houmao-cccc-gateway")), "--config", str(service_path)],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+        for binding in bindings:
+            _require(service.poll() is None, "Private gateway exited")
+            prepared = prepare_run(
+                config,
+                run_root=work / "runs",
+                prompt_file=role_path,
+                tmux_server="new",
+                executable=shutil.which(arguments.client),
+            )
+            run = Path(prepared["run_dir"])
+            paths.append(run)
+            selection = run / "plugins.json"
+            write_private(
+                selection,
+                {
+                    "schema_version": 1,
+                    "gateway": {
+                        "plugins": {
+                            "cccc": {
+                                "implementation": "cccc",
+                                "credential_ref": {
+                                    "file": str(work / (binding["actor_id"] + ".json"))
+                                },
+                                "config": {
+                                    **{k: v for k, v in binding.items() if k != "agent_id"},
+                                    "endpoint": endpoint,
+                                    "service_id": "live",
+                                    "delivery": {"transport": "push", "push_policy": "asap"},
+                                },
+                            }
+                        }
+                    },
+                },
+            )
+            launch_run(
+                run,
+                agent_id=binding["agent_id"],
+                plugins_config=selection,
+                timeout=arguments.timeout,
+            )
+            client = manager_gateway(load_run(run))
+            clients.append(client)
+            _wait(
+                lambda: (
+                    client.request_plugin_json("GET", "/v1/plugins/cccc/binding").get("connection")
+                    == "connected"
+                ),
+                60,
+                "Plugin did not acquire its lease",
+            )
+            print("Connected " + binding["actor_id"], flush=True)
+        yield Team(paths, clients, stock, group, cli, arguments.timeout)
+    finally:
+        for run in reversed(paths):
+            try:
+                cleanup.append(stop_run(run).get("cleanup"))
+            except Exception:
+                cleanup.append("failed_requires_scoped_follow_up")
+        if service is not None:
+            service.terminate()
+            try:
+                service.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait(timeout=5)
+        stock.stop()
+        write_private(
+            work / "cleanup.json",
+            {"agents": cleanup, "daemon_stopped": True, "service_stopped": True},
+        )
+        if sys.exc_info()[0] is None:
+            _require(
+                all(c == "stopped_owned_identity" for c in cleanup), "Check owned agent cleanup"
+            )
+
+
+def qualify(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Exercise real managed clients using their own command tools."""
+    role = (
+        "You are a coding agent in a local CCCC test. Perform requested local commands. "
+        "On each unread CCCC chat notice, use houmao-mgr --print-json agents self chat --instance cccc "
+        "with a shell tool. Pass --print-json before agents in EVERY invocation. Redirect the actual inbox output to cccc-inbox.json, inspect it, then "
+        "run get-body HANDLE > cccc-detail.json and inspect it. Use mark-read HANDLE > cccc-ack.json "
+        "and reply HANDLE --text MARKER if the message requests the marker. Use the actual handle "
+        "and exact requested marker. Save these files in your starting directory. "
+        "For ordinary send messages only acknowledge them, never reply. "
+        "A CCCC Mail notice does not ask you to read Mail yet. Finish without calling tools "
+        "until explicitly asked to consume Mail. Never inspect credentials or use native CCCC."
+    )
+    report: dict[str, Any] = {
+        "model": arguments.model,
+        "client": arguments.client,
+        "plugin_version": importlib.metadata.version("houmao-cccc"),
+    }
+    with live_team(arguments, ["sender", "receiver"], role) as team:
+        from fixturelib.launch import prompt_run
+
+        for mode in ("chat", "mail"):
+            if mode == "mail":
+                _wait(
+                    lambda: all(c.status().active_execution != "running" for c in team.clients),
+                    arguments.timeout,
+                    "Agents still busy",
+                )
+            report[mode] = _exchange(
+                mode,
+                team.cli,
+                team.clients,
+                team.history,
+                team.paths,
+                "cccc-real-" + uuid.uuid4().hex,
+                arguments.timeout,
+                prompt_run,
+            )
+            print("Passed " + mode, flush=True)
+            (arguments.run_root / "qualification.json").write_text(json.dumps(report, indent=2))
     return report
 
 
-def main() -> None:
-    """Run explicit installed-wheel qualification with secret-safe diagnostics."""
+def parser() -> argparse.ArgumentParser:
+    """Require explicit fixture, stock executable and credential inputs."""
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--run-root", required=True, type=Path)
+    p.add_argument("--binary", required=True, type=Path)
+    p.add_argument("--env-file", required=True, type=Path)
+    p.add_argument("--case", choices=("cloud-api", "self-hosted"), default="cloud-api")
+    p.add_argument("--client", choices=("claude", "codex", "kimi"), default="kimi")
+    p.add_argument("--agent-mode", choices=("headless", "web"), default="headless")
+    p.add_argument("--model", required=True)
+    p.add_argument("--timeout", type=float, default=300)
+    return p
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-root", required=True, type=Path)
-    parser.add_argument("--work-root", required=True, type=Path)
-    parser.add_argument("--endpoint", required=True)
-    parser.add_argument("--env-file", required=True, type=Path)
-    parser.add_argument("--case", choices=("cloud-api", "self-hosted"), default="cloud-api")
-    parser.add_argument("--client", choices=("claude", "codex", "kimi"), default="claude")
-    parser.add_argument("--agent-mode", choices=("headless", "web"), default="headless")
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--mode", choices=("chat", "mail"), default="chat")
-    parser.add_argument("--timeout", type=float, default=300)
-    arguments = parser.parse_args()
-    if arguments.mode == "mail" and arguments.agent_mode != "headless":
-        parser.error("The Mail smoke requires headless readiness checks.")
-    os.umask(0o077)
+
+def main() -> None:
+    """Report safe qualification outcomes without credentials or native output."""
+    arguments = parser().parse_args()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts/agents/test-fixtures"))
     try:
         print(json.dumps(qualify(arguments), indent=2))
     except Exception as exc:
-        # Native diagnostics may include provider input. Keep them in private run
-        # artifacts; only the fixed error class is emitted by this driver.
-        if arguments.work_root.is_dir():
-            diagnostic = arguments.work_root / "driver-error.txt"
-            diagnostic.write_text(traceback.format_exc())
-            diagnostic.chmod(0o600)
-        print(
-            json.dumps(
-                {
-                    "result": "failed",
-                    "error_type": type(exc).__name__,
-                    "private_report": str(arguments.work_root / "qualification.json"),
-                }
-            ),
-            file=sys.stderr,
-        )
+        if arguments.run_root.is_dir() and (arguments.run_root / "cleanup.json").is_file():
+            (arguments.run_root / "driver-error.txt").write_text(traceback.format_exc())
+        print(type(exc).__name__, file=sys.stderr)
         raise SystemExit(1) from None
 
 

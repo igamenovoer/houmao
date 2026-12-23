@@ -2,92 +2,24 @@
 
 This file records the services running for Houmao development in this workspace. Run the commands below from the project root, `/data/huangzhe/code/houmao`.
 
-## CCCC Native Pixi Service
+## Stock CCCC Gateway Qualification
 
-CCCC runs directly inside this development container through the isolated [Pixi workspace](tools/cccc/pixi.toml). It does not require Docker, a nested container, or a global Rust installation. The native source build and Web UI were verified on this workspace's Linux ARM64 host.
+The stock gateway implementation uses an explicitly installed upstream daemon and a separate `houmao-cccc-gateway` service in its trusted domain. Local tests own isolated processes and homes under `tmp/cccc-stock/`. They do not change the persistent development services documented below.
 
-| Item | Current Deployment |
-| --- | --- |
-| Product | CCCC 0.4.56 |
-| Source checkout | `extern/orphan/cccc`, commit `d12732ebd6dfdbc260a59a286bd5e510d04d4832` |
-| Build/runtime environment | `tools/cccc/pixi.toml` and its lockfile |
-| Toolchain | Pixi-managed Rust 1.88 and Node.js 24; native Cargo development build |
-| Web UI | <http://127.0.0.1:8848> |
-| HTTP health | <http://127.0.0.1:8848/api/v1/health> |
-| Daemon IPC | Owner-private local Unix-domain socket under the selected `CCCC_HOME` |
-| Persistent root | `/home/huangzhe/.local/share/houmao-cccc/` |
-| `CCCC_HOME` | `/home/huangzhe/.local/share/houmao-cccc/data/` |
-| Native executable | `/home/huangzhe/.local/share/houmao-cccc/target/debug/cccc` |
-| Process descriptor | `/home/huangzhe/.local/share/houmao-cccc/runtime.json` |
-| Private output log | `/home/huangzhe/.local/share/houmao-cccc/server.log` |
-| Lifecycle | Detached user process; start manually after this workspace restarts |
-
-The Web listener binds to loopback inside this container. Forward port `8848` through the editor or SSH to open it from another machine. Native service startup needs no model API key. No Groups, actors, or existing agent-session attachments are created by the helper.
-
-### Install, Build, and Start
-
-For a fresh checkout, clone the source into `extern/orphan/cccc` first. Then run:
+The current native baseline is upstream v0.4.85 (`e18ce4ec257686f8cc64dd433abcceb3d5b05c81`). On this ARM64 machine the source checkout was built unmodified into `tmp/cccc-stock/target/debug/cccc`. Native qualification records actual `ping`, executable SHA-256 and process state alongside each disposable daemon log. The Linux x86_64 release archive could not run through the installed emulator, so its results were not substituted for the native build.
 
 ```bash
-pixi install --manifest-path tools/cccc/pixi.toml
-pixi run --manifest-path tools/cccc/pixi.toml build
-pixi run --manifest-path tools/cccc/pixi.toml start
-pixi run --manifest-path tools/cccc/pixi.toml status
+HOUMAO_CCCC_STOCK_BINARY="$PWD/tmp/cccc-stock/target/debug/cccc" \
+  pixi run pytest -q tests/integration/cccc/test_stock_native.py
 ```
 
-The source build uses upstream's `Cargo.lock` and embeds its compiled Web UI. Its first build downloads native, Rust, and frontend dependencies. Build caches and service state stay outside the project; the local source checkout remains Git-ignored.
+Follow [stock gateway setup and backup](tools/cccc/README.md#stock-daemon-for-the-shared-gateway) for service configuration, enrollment and restoration. Client accounts use authenticated local requests or verified HTTPS. The administrator controls filesystem and network access to native CCCC. The service neither repairs socket permissions nor guarantees protection from direct native callers.
 
-### Stop, Restart, and Inspect
+The following deployment records describe the earlier service builds and require independent live inspection before use.
 
-```bash
-pixi run --manifest-path tools/cccc/pixi.toml stop
-pixi run --manifest-path tools/cccc/pixi.toml start
-pixi run --manifest-path tools/cccc/pixi.toml cccc --version
-pixi run --manifest-path tools/cccc/pixi.toml cccc doctor
-pixi run --manifest-path tools/cccc/pixi.toml cccc daemon status
-pixi run --manifest-path tools/cccc/pixi.toml cccc groups
-```
+## Historical Receiver Deployment
 
-`start` reuses this helper's verified owned process. `stop` checks PID birth identity, command, and selected home before signalling it. Runtime metadata and logs are private local files, not repository artifacts. The developer's `HOME` remains unchanged.
-
-Verification covered the native version, daemon health, CLI access, empty Group listing, all 33 embedded JavaScript/CSS assets, and browser rendering without JavaScript page errors. Repeated start and immediate stop/start were exercised. Formatting, Ruff, and strict typing cover the lifecycle helper.
-
-This minimal environment runs the coordination daemon and Web UI. Optional projected-browser/Web Model actors need additional system browser/display/VNC dependencies and were not qualified. Agent credentials and session integration remain explicit later setup steps. See [the helper README](tools/cccc/README.md) for root/port/build overrides and foreground operation.
-
-## CCCC External Receiver Test Service
-
-The compatible protocol-v1 receiver service runs beside the reference service on loopback port `8849`. It uses the pinned CCCC revision above plus [the ordered chat and deferred-Mail patches](extern/tracked/cccc-receiver/upstream.json). The two services have separate daemon homes and ledgers.
-
-| Item | Current Deployment |
-| --- | --- |
-| Web UI and HTTP | <http://127.0.0.1:8849> |
-| Health | <http://127.0.0.1:8849/api/v1/health> |
-| Prepared source | `/home/huangzhe/.local/share/houmao-cccc/source-receiver-mail/` |
-| Persistent root | `/home/huangzhe/.local/share/houmao-cccc-receiver/` |
-| `CCCC_HOME` | `/home/huangzhe/.local/share/houmao-cccc-receiver/data/` |
-| Executable | `/home/huangzhe/.local/share/houmao-cccc-receiver/target/debug/cccc` |
-| Private descriptor/log | `runtime.json` and `server.log` under the persistent root |
-| Receiver protocol | Version `1`; fixed-Actor bearer RPC under `/api/v1/external-receiver/v1/` |
-| Provider extensions | Owner-bound immediate chat and explicit deferred Mail with durable ordered-read receipts |
-| Verified executable SHA256 | `1a89d73eb09f06fb463bf38ce3aba078b5ca94dd986ecbe764d4b23d92b4378b` |
-| Lifecycle | Detached user process; start manually after workspace restart |
-
-Use these explicit selections for start, status, stop, and CLI access:
-
-```bash
-export HOUMAO_CCCC_SOURCE="$HOME/.local/share/houmao-cccc/source-receiver-mail"
-export HOUMAO_CCCC_ROOT="$HOME/.local/share/houmao-cccc-receiver"
-export HOUMAO_CCCC_PORT=8849
-pixi run --manifest-path tools/cccc/pixi.toml start
-pixi run --manifest-path tools/cccc/pixi.toml status
-pixi run --manifest-path tools/cccc/pixi.toml stop
-```
-
-For fresh installation, follow [Prepare the Compatible Receiver Service](tools/cccc/README.md#prepare-the-compatible-receiver-service), including its source preparation and build commands. The service does not create agents, Groups, or grants at startup. [The gateway example](examples/cccc-gateway/README.md) explains explicit Actor provisioning and private credential export.
-
-Chat verification on 2026-11-15 passed 13 native provider tests, actual HTTP authority/lease/retry/history checks, and the installed-wheel two-real-agent chat smoke. That smoke used Claude Code 2.1.323, headless manager fixtures, and the local cloud-api DeepSeek profile (`deepseek-flash`). The peer received ordinary chat and authored a reply with native ancestry. Its agents and owned Group were cleaned up; no model key, Actor token, native agent output, or private credential file is tracked.
-
-The Mail extension's clean prepared source passed 26 native inbox tests, 18 receiver/provider tests, six actual Mail HTTP tests, and six isolated recovery tests. Build metadata verifies the executable against the two-patch source selection. [Deferred Mail setup](docs/reference/gateway/cccc-mail.md) documents explicit reads, receipt recovery, and upgrading an earlier prepared checkout. The separate [Mail acceptance map](docs/reference/gateway/cccc-mail-acceptance.md) records installed-wheel, real Stalwart fault/coexistence, and real-agent evidence; service health alone does not establish those gates.
+The earlier patched receiver deployment and its verification are retained in the [historical service record](https://github.com/igamenovoer/houmao/blob/1ed5f363626370df78748f114c8dbbc3fd1287da/SERVICES.md). Its preparation and grant tooling are retired. Current CCCC integration uses the stock daemon and authenticated shared gateway described above.
 
 ## Stalwart Mail Server
 

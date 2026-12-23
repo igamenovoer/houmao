@@ -175,48 +175,17 @@ def _build(source: Path, root: Path) -> None:
 
 
 def _source_identity(source: Path) -> dict[str, Any]:
-    """Describe the exact selected source, including maintained receiver patches."""
+    """Record the selected stock source without requiring receiver metadata."""
 
     revision = subprocess.check_output(
         ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
     ).strip()
     difference = subprocess.check_output(["git", "-C", str(source), "diff", "--binary", "HEAD"])
-    identity: dict[str, Any] = {
+    return {
         "source_revision": revision,
         "source_diff_sha256": hashlib.sha256(difference).hexdigest(),
-        "receiver_protocol_version": None,
         "binary_verified": False,
     }
-    manifest_path = (
-        Path(__file__).resolve().parents[2] / "extern/tracked/cccc-receiver/upstream.json"
-    )
-    manifest = json.loads(manifest_path.read_text())
-    patches = [manifest_path.parent / patch for patch in manifest["patches"]]
-    digest = hashlib.sha256(revision.encode())
-    for patch in patches:
-        digest.update(patch.read_bytes())
-    receipt_path = source.parent / (source.name + ".receipt.json")
-    receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
-    prepared_matches = (
-        receipt.get("selection") == digest.hexdigest()
-        and receipt.get("diff_sha256") == identity["source_diff_sha256"]
-        and receipt.get("protocol_version") == manifest["protocol_version"]
-    )
-    single_matches = (
-        len(patches) == 1
-        and hashlib.sha256(patches[0].read_bytes()).hexdigest() == identity["source_diff_sha256"]
-    )
-    if revision == manifest["revision"] and (prepared_matches or single_matches):
-        identity["receiver_protocol_version"] = manifest["protocol_version"]
-        identity["receiver_selection_sha256"] = digest.hexdigest()
-        identity["receiver_patches"] = [
-            {
-                "path": str(patch.relative_to(manifest_path.parent)),
-                "sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
-            }
-            for patch in patches
-        ]
-    return identity
 
 
 def _status(root: Path, binary: Path) -> dict[str, Any]:

@@ -4,9 +4,12 @@ gateway:
     cccc:
       implementation: cccc
       credential_ref:
-        file: /absolute/private/path/cccc-actor.json
+        file: /absolute/private/path/cccc-client.json
       config:
-        endpoint: http://127.0.0.1:8849
+        endpoint: http://127.0.0.1:8850
+        service_id: REPLACE_WITH_SERVICE_ID
+        binding_id: REPLACE_WITH_BINDING_ID
         group_id: REPLACE_WITH_GROUP_ID
+        group_generation: REPLACE_WITH_GROUP_GENERATION
         actor_id: REPLACE_WITH_ACTOR_ID
         actor_generation: REPLACE_WITH_ACTOR_GENERATION

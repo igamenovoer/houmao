@@ -1,116 +1,55 @@
 # CCCC Qualification Utilities
 
-These utilities test independent distributions and actual provider behavior. They are development tools, outside both released Python distributions. Runtime state, installed environments, model homes, and credentials must remain outside the checkout.
+Run these development tools from the project root through Pixi. Use private purpose-specific ignored `tmp/` directories for disposable services and installed environments. Keep reusable model credentials outside the checkout. Each helper owns its daemon, sockets, agent identities and cleanup. No shared CCCC or localhost tmux service is stopped.
 
-## Prepare the Provider
+## Qualify Stock Native IPC
 
-Follow [the native deployment instructions](../../../tools/cccc/README.md#prepare-the-compatible-receiver-service) to prepare the tracked patch and start the compatible service. Select the dedicated loopback instance explicitly. A stock CCCC health response does not establish receiver compatibility.
-
-```bash
-HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
-  pixi run pytest -q tests/integration/cccc/test_receiver_provider.py
-HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
-HOUMAO_CCCC_STOCK_TEST_URL=http://127.0.0.1:8848 \
-  pixi run pytest -q tests/integration/cccc/test_email_coexistence.py
-```
-
-Run the native-status qualification with independent operator-local daemon sockets. Stock CCCC supplies native delivery and linked reply status through `ledger_statuses`. It accepts the opaque Houmao vendor namespace through `event_append` and recovers it through `ledger_search`. The receiver build adds managed count notices and inbox operations, direct singleton claims and settlement, and deferred Mail.
+Select an unmodified binary explicitly. The native fixture records the executable SHA-256 and actual `ping` beside its daemon log under `tmp/cccc-stock/stock-*`. The baseline is v0.4.85 at `e18ce4ec257686f8cc64dd433abcceb3d5b05c81`. On ARM64, build that unmodified revision with its supported native Rust toolchain and record the resulting digest.
 
 ```bash
-HOUMAO_CCCC_STOCK_TEST_URL=http://127.0.0.1:8848 \
-HOUMAO_CCCC_STOCK_TEST_SOCKET=/path/to/stock/daemon/ccccd.sock \
-HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
-HOUMAO_CCCC_TEST_SOCKET=/path/to/receiver/daemon/ccccd.sock \
-  pixi run pytest -q tests/integration/cccc/test_native_progress.py
+HOUMAO_CCCC_STOCK_BINARY=/absolute/path/to/cccc \
+  pixi run pytest -q tests/integration/cccc/test_stock_native.py
 ```
 
-Compare the deployed receiver build receipt with `extern/tracked/cccc-receiver/upstream.json` and the SHA-256 digests of its patch list. The messaging change qualification used revision `d12732ebd6dfdbc260a59a286bd5e510d04d4832` and patch 0005 digest `3e937446d4459c6c4aba552593b1c0b6535caf928f1a6a6f1b6d835b9a279380`. The prepared receiver passed the native status, receiver, and deferred Mail provider suites together.
-
-Crash recovery starts and kills only owned disposable instances. It requires the compatible binary and an external scratch parent:
-
-```bash
-HOUMAO_CCCC_TEST_BINARY="$HOME/.local/share/houmao-cccc-receiver/target/debug/cccc" \
-HOUMAO_CCCC_RECOVERY_ROOT=/tmp/houmao-cccc-recovery \
-  pixi run pytest -q tests/integration/cccc/test_receiver_recovery.py
-```
-
-The lease-expiry case waits for the actual 45-second expiry. The recovery parent must be short enough for CCCC's native Unix-domain socket path. Each instance has a private disposable home. No shared development daemon is stopped. Missing explicit prerequisites fail setup.
+This suite verifies passive Actors, exact native messaging and replies, live streams, Mail cursors, lifecycle and recreation, plus 99 independent ACKs and processing reports. The broadcast case restores service state and verifies one native linked reply with no extra chat. Native checks establish daemon behavior. HTTP authentication has its own integration tests.
 
 ## Qualify Independent Wheels
 
-Preparation builds core, plugin, and stand-in fixture wheels and downloads binary dependency wheels. The run installs offline into a fresh external virtual environment, copies the utility runner outside the checkout, and uses only the installed product imports:
+The runner builds core and optional wheels, then exercises them in containers with independently installed dependencies. Docker must be available. The daemon and gateway run on the trusted host. The client containers receive no native socket or daemon installation.
 
 ```bash
 pixi run python scripts/qualification/cccc/installed.py prepare \
-  --wheelhouse /external/private/cccc-wheelhouse
-pixi run python scripts/qualification/cccc/installed.py run --interfaces \
-  --wheelhouse /external/private/cccc-wheelhouse \
-  --work-root /external/private/cccc-installed-run \
-  --endpoint http://127.0.0.1:8849
+  --wheelhouse "$PWD/tmp/cccc-installed/wheelhouse"
+pixi run python scripts/qualification/cccc/installed.py run \
+  --wheelhouse "$PWD/tmp/cccc-installed/wheelhouse" \
+  --binary /absolute/path/to/cccc
 ```
 
-Each run requires a fresh work root. Its retained `venv/bin/python` and `venv/bin/houmao-cccc` can run the real-agent smoke. Stand-in fixtures exercise both supported gateway process modes and deterministic failures. They do not satisfy the separate real-agent acceptance gate.
-
-The interface qualification launches independent sender and recipient gateways in each process mode. It checks signed manager operations and explicit direct Actor history against real receiver state. It independently compares exact UTF-8 body bytes and the full-body MD5 in plain, fancy, JSON and shell-redirection modes. Reconciliation recovers a committed write from native evidence. An inbox continuation opened before an acknowledgment and a new send preserves its original watermark. The deferred Mail checks verify ordered consumption, cursor movement and receipt lookup.
-
-The 100-Actor qualification needs the same receiver's private native daemon socket. It provisions a fresh Group and checks a request-reply broadcast, explicit recipient acknowledgments, count notice suppression, silent processed marks and one linked substantive reply.
+Run the combined suite with the same installed artifacts and native executable.
 
 ```bash
-/external/private/cccc-installed-run/venv/bin/python -I \
-  scripts/qualification/cccc/broadcast.py \
-  --endpoint http://127.0.0.1:8849 --daemon-socket /path/to/daemon/ccccd.sock
+unset TMUX TMUX_PANE
+HOUMAO_CCCC_WHEELHOUSE="$PWD/tmp/cccc-installed/wheelhouse" \
+HOUMAO_CCCC_STOCK_BINARY=/absolute/path/to/cccc \
+  pixi run pytest -q tests/integration/cccc
 ```
 
-## Run Two Real Coding Agents
+The deployment checks cover distinct OS accounts and private native storage, authenticated remote HTTPS, profile send/read/reply/ACK/Mail, service outages and restored receipts. The managed plugin checks exercise both ordinary client behavior and supervised notice outcomes. An unavailable Docker daemon or missing prerequisite is an unexecuted gate.
 
-Use the supported fixture configuration and select a real client and model. The example uses Kimi Web and self-hosted Qwen 3.8. Keep the endpoint and credentials in a private environment file outside the checkout. [Agent fixture configuration](../../agents/test-fixtures/README.md)
+## Qualify Real Managed Agents
+
+Use an explicit fixture model and external private environment. The driver provisions one stock daemon and shared service, enrolls separate managed clients and launches the selected real coding agents through the maintained fixture. It records private native journals and safe outcome summaries and stops only captured test identities.
 
 ```bash
-/external/private/cccc-installed-run/venv/bin/python -I \
-  scripts/qualification/cccc/real_agents.py \
-  --source-root "$PWD" \
-  --work-root "$HOME/.local/state/houmao/cccc-real-chat" \
-  --endpoint http://127.0.0.1:8849 \
-  --env-file "$HOME/.config/houmao/cccc-self-hosted.env" \
-  --case self-hosted --client kimi --agent-mode web --model Qwen/Qwen3.8-27B-FP8
+pixi run python scripts/qualification/cccc/real_agents.py \
+  --binary /absolute/path/to/cccc \
+  --run-root "$PWD/tmp/cccc-real/fresh-run" \
+  --env-file /absolute/private/model.env \
+  --case cloud-api --client kimi --model MODEL_KEY --timeout 300
 ```
 
-Keep the normal developer `PATH` so the supported launcher captures the actual client and real tmux. Invoke the installed Python by absolute path. The stand-in environment's `bin/` directory also contains a test-only tmux wrapper. The driver imports fixture utilities from the checkout and Houmao and the CCCC plugin from the installed environment. It creates distinct managed owners and Actor grants, selects each gateway plugin at launch, and asks one agent to send chat. The receiver follows the count notice guide. The driver verifies its saved list, explicit read and acknowledgment results, provider notice outcome, and native reply ancestry. With Kimi Web it also records the prompt ID and byte length from the recipient's main native journal. Cleanup targets only captured agent identities and the owned Group.
+Both chat and deferred Mail require actual agent-authored exchanges. A count prompt establishes notification only. Explicit retrieval, ACK, native reply ancestry, Mail mode and cursor movement require their own evidence. Model service failures and missed runtime prerequisites leave acceptance pending. A short model smoke does not establish the complete [timed CUDA cooperation case](../../../tests/instructional/agent-cccc-cuda-coop/README.md).
 
-The driver prints a sanitized result. Native agent output and detailed failure traces remain in the private work root. A failed real-client or model request is an unresolved gate, even when stand-in tests pass.
+## Historical Receiver Evidence
 
-See [the scenario acceptance map](../../../docs/reference/gateway/cccc-acceptance.md) for the distinction between unit, provider, installed, and real-agent evidence.
-
-## Qualify Deferred Mail
-
-The compatible receiver v2 service includes the Mail cursor and read-receipt contract. Native journal tests and the actual provider suites exercise non-consuming inspection, explicit reads, durable empty decisions, native-reader races, crash recovery, and ledger archival.
-
-```bash
-HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
-  pixi run pytest -q tests/integration/cccc/test_mail_provider.py
-HOUMAO_CCCC_TEST_BINARY="$HOME/.local/share/houmao-cccc-receiver/target/debug/cccc" \
-HOUMAO_CCCC_RECOVERY_ROOT=/tmp/houmao-cccc-mail-recovery \
-  pixi run pytest -q tests/integration/cccc/test_mail_recovery.py
-```
-
-Use a fresh wheelhouse containing the current core, CCCC plugin, and fixture wheels with their dependencies. The Mail run uses those wheels throughout. It restarts both gateway modes while their agent bodies remain live, then checks ordered consumption, credential refresh, and exact receipt recovery after a discarded response and another gateway restart.
-
-```bash
-pixi run python scripts/qualification/cccc/installed.py run-mail \
-  --wheelhouse /external/private/cccc-mail-wheelhouse \
-  --work-root /external/private/cccc-mail-installed-run \
-  --endpoint http://127.0.0.1:8849
-```
-
-The runner records artifact digests, installed versions, and per-mode results in the private work root's `qualification.json`. The same root retains a sanitized stage trace in `operations.log`. Run the real-agent driver with `--mode mail` using the selected installed environment. The Mail smoke asks one real agent to send, then asks its peer to read one batch and author a Mail reply. It verifies native deferred mode, the authoritative read receipt and cursor, reply ancestry, and cleanup.
-
-The actual Stalwart coexistence test additionally requires explicit normal-account references. Set `HOUMAO_CCCC_STALWART_URL` to the selected discovery URL. Supply `HOUMAO_CCCC_STALWART_LOGIN`, `HOUMAO_CCCC_STALWART_ADDRESS`, and `HOUMAO_CCCC_STALWART_CREDENTIAL_FILE`, plus corresponding `HOUMAO_CCCC_STALWART_PEER_LOGIN`, `HOUMAO_CCCC_STALWART_PEER_ADDRESS`, and `HOUMAO_CCCC_STALWART_PEER_CREDENTIAL_FILE` for the second account. Credential files must be private and outside the checkout. No password appears in these environment references.
-
-```bash
-HOUMAO_CCCC_TEST_URL=http://127.0.0.1:8849 \
-  pixi run pytest -q tests/integration/cccc/test_mail_email_coexistence.py
-```
-
-That test sends only uniquely identified owned fixtures to the selected normal accounts. A private fault proxy drops a response after a real successful email submission, then models an outage without stopping Stalwart. It verifies no CCCC mirroring/fallback, explicit CCCC send/read/reply during the fault, unchanged email identity/compaction state, and two eligible reminder cycles per channel per agent after real observation backoff. It archives its own email fixtures during cleanup. Email turn completion is deterministic; this does not substitute for the separate two-real-agent Mail smoke.
-
-See [the Mail acceptance map](../../../docs/reference/gateway/cccc-mail-acceptance.md) for exact source identities, journal interruption scope, and executed/unexecuted gates.
+Earlier receiver grants, direct batch claims and raw progress appends belong to the patched v0.4.56 deployment. Their semantics and original qualification remain available in the [historical protocol](https://github.com/igamenovoer/houmao/blob/1ed5f363626370df78748f114c8dbbc3fd1287da/extern/tracked/cccc-receiver/PROTOCOL.md) and the [chat](../../../docs/reference/gateway/cccc-acceptance.md) and [Mail](../../../docs/reference/gateway/cccc-mail-acceptance.md) acceptance maps. They do not establish compatibility with the new service.

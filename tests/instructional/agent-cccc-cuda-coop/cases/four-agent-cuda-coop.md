@@ -16,9 +16,9 @@ Leave `PROBLEM_ID` unset and follow Launch and Doctor. Choose the same Web pool 
 
 ## Driving it with cuda_coop_lab
 
-1. Confirm the default selection with `jq -e '.selected_problem == "gdn_prefill" and .problem_override == null' "$EVIDENCE/manifest-resolved.json"`. Check the four physical workdirs in `configure.json` and the four ready bindings in `doctor.json`.
-2. Run `pixi run python "$LAB" run-window --run-meta "$RUN_META"` as shown in Drive. Any peer can speak first, ask a question, reply, continue independently, or stay silent. Keep the original deadline through idle or busy intervals. [Drive](../README.md#drive)
-3. At cutoff collect before teardown. Cross-check sender tool results and CCCC event IDs against addressed inbox availability and the recipient’s native read and acknowledgment results. Save the route counts and the first independently verified inbox evidence. Follow Cleanup for the independent CUDA build. [Evidence](../README.md#evidence) · [Cleanup](../README.md#cleanup)
+1. Confirm the default selection with `jq -e '.selected_problem == "gdn_prefill" and .problem_override == null' "$EVIDENCE/cuda-evidence/manifest.json"`. Check the four physical workdirs in the fixture run receipts and the four ready bindings in the stock binding checks.
+2. Run the `stock_cuda_coop.py` launch command as shown in Drive. Any peer can speak first, ask a question, reply, continue independently, or stay silent. Keep the original deadline through idle or busy intervals. [Drive](../README.md#launch)
+3. At cutoff collect before teardown. Cross-check sender tool results and CCCC event IDs against addressed inbox availability and the recipient’s native read and acknowledgment results. Save the route counts and the first independently verified inbox evidence. Follow Cleanup for the independent CUDA build. [Evidence](../README.md#evidence) · [Cleanup](../README.md#evidence-and-grading)
 
 ## Expected Outcome
 
@@ -42,3 +42,7 @@ A busy peer can read the inbox before receiving a count notice. Record inbox ava
 ## Blinding and Transcript Checks
 
 Show peers only the kernel task, their own workplace and system prompt, and the CCCC connection brief. Keep grading instructions and evidence paths outside agent prompts. Inspect native input and tool-result records from all four sessions, independently of the peers’ summaries. File access between peers is permitted and supplies no evidence of CCCC delivery.
+
+## Stock Gateway Execution
+
+Use the [stock launch procedure](../README.md#launch). New runs use `stock_cuda_coop.py` and the shared authenticated service. The earlier manual receiver configuration, grant files and adapter setup are retired. Record this case's workload, model, actual timing window and directed communication evidence separately.

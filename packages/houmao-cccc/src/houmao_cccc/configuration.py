@@ -60,7 +60,7 @@ def normalize_endpoint(value: str, *, loopback_only: bool = False) -> str:
     try:
         local = ipaddress.ip_address(host).is_loopback
     except ValueError:
-        local = host.lower() == "localhost"
+        local = False
     if loopback_only and not local:
         raise ValueError("Gateway URL must use a loopback address")
     if not local and parsed.scheme != "https":
@@ -76,6 +76,10 @@ class CcccConfiguration(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
 
+    service_id: str = Field(min_length=1, max_length=256)
+    binding_id: str = Field(min_length=1, max_length=256)
+    group_generation: str = Field(min_length=1, max_length=256)
+    ca_bundle_path: str | None = None
     endpoint: str = Field(min_length=1, max_length=2048)
     group_id: str = Field(min_length=1, max_length=_MAX_DESCRIPTOR_LENGTH)
     actor_id: str = Field(min_length=1, max_length=_MAX_DESCRIPTOR_LENGTH)
@@ -91,7 +95,6 @@ class CcccConfiguration(BaseModel):
     mail_limit: int = Field(default=MAIL_DEFAULT_LIMIT, ge=1, le=MAIL_MAX_LIMIT)
     mail_max_bytes: int = Field(default=MAIL_DEFAULT_BYTES, ge=1024, le=MAIL_MAX_BYTES)
     delivery: DeliverySettings = Field(default_factory=DeliverySettings)
-    progress_endpoint: str | None = Field(default=None, min_length=1, max_length=2048)
 
     @field_validator("endpoint")
     @classmethod
@@ -99,13 +102,6 @@ class CcccConfiguration(BaseModel):
         """Reject credentials, redirects, and insecure remote endpoints."""
 
         return normalize_endpoint(value)
-
-    @field_validator("progress_endpoint")
-    @classmethod
-    def _progress_endpoint(cls, value: str | None) -> str | None:
-        """Require secure transport to a remote progress adapter."""
-
-        return normalize_endpoint(value) if value is not None else None
 
     @field_validator("group_id", "actor_id", "actor_generation")
     @classmethod
@@ -122,7 +118,9 @@ def binding_identity(configuration: CcccConfiguration) -> str:
 
     return json.dumps(
         [
-            "cccc-v2",
+            "houmao-cccc-gateway-v1",
+            configuration.service_id,
+            configuration.binding_id,
             configuration.endpoint,
             configuration.group_id,
             configuration.actor_id,
@@ -158,9 +156,20 @@ def validate_credentials(
     }
     if any(document.get(key) != value for key, value in required.items()):
         raise ValueError("Selected CCCC credentials do not match the owner binding")
-    token = document.get("token")
-    if not isinstance(token, str) or not token or len(token) > 8192:
-        raise ValueError("Selected CCCC credential token is invalid")
-    if any(char.isspace() or ord(char) < 33 or ord(char) > 126 for char in token):
-        raise ValueError("Selected CCCC credential token is invalid")
-    return token
+    from houmao_cccc.service_auth import public_key, decode
+
+    for name in ("service_id", "binding_id"):
+        if not getattr(configuration, name) or document.get(name) != getattr(configuration, name):
+            raise ValueError("Selected CCCC gateway identity does not match")
+    if (
+        configuration.group_generation
+        and document.get("group_generation") != configuration.group_generation
+    ):
+        raise ValueError("Selected CCCC group generation does not match")
+    for name in ("enrollment_id", "private_key", "server_public_key"):
+        if not isinstance(document.get(name), str) or not document[name]:
+            raise ValueError("Selected CCCC signing credential is invalid")
+    public_key(str(document["private_key"]))
+    if len(decode(str(document["server_public_key"]))) != 32:
+        raise ValueError("Selected CCCC server public key is invalid")
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))

@@ -338,7 +338,7 @@ class ChatInbox:
         if position:
             args["before_event_id"] = position
         try:
-            result = await plugin._call("chat.history", args)
+            result = await plugin._call("mail.history" if deferred else "chat.history", args)
         except ProviderError as exc:
             if exc.code == "content_limit":
                 raise ProviderError("history_event_unenumerable", 422) from None

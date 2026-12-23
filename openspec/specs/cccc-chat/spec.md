@@ -8,7 +8,7 @@ Define owner-bound CCCC chat operations and delivery observations exposed to an 
 
 ### Requirement: Chat Operations Use the Selected Plugin Namespace
 
-The optional package SHALL contribute ordinary managed chat to `houmao-mgr agents self chat` and the selected `/v1/plugins/{instance}/chat` namespace. The host SHALL resolve verified managed self and retain provider credentials. Direct Actor operations SHALL require the separate explicit provider profile.
+The optional package SHALL contribute ordinary managed chat to `houmao-mgr agents self chat` and the selected `/v1/plugins/{instance}/chat` namespace. The host SHALL verify managed self and its configured owner. Standalone callers SHALL select an enrolled profile explicitly. Both paths SHALL use the shared CCCC gateway.
 
 #### Scenario: Agent Sends Through Its Local Gateway
 
@@ -22,9 +22,9 @@ The optional package SHALL contribute ordinary managed chat to `houmao-mgr agent
 
 #### Scenario: Agent Sends Directly Without a Running Gateway
 
-- **WHEN** an agent invokes a qualified common chat operation using an explicitly selected direct profile
-- **THEN** the client makes the operation against the exact CCCC origin and Actor configured in that profile
-- **AND THEN** the result uses the common operation's delivery and reconciliation semantics
+- **WHEN** an agent without an agent gateway sends under a valid standalone profile
+- **THEN** the CCCC gateway authenticates the profile and submits the authorized native send
+- **AND** the manager continues to require a live agent gateway and never switches to that profile
 
 ### Requirement: Chat Recipients and Modes Are Explicit
 
@@ -47,7 +47,7 @@ Managed send SHALL require an explicit CCCC Actor audience and text. Omission of
 
 ### Requirement: Sender Identity Is Never Caller-Selected
 
-Send, reply, and redelivery SHALL use the authenticated Actor of the selected binding. The managed harness SHALL resolve connection fences and signing privately, allocate and durably record a fresh operation ID for a new send or reply, and reject stale bindings. Replies SHALL select one path handle. Direct operations SHALL use the explicitly selected Actor profile.
+The CCCC gateway SHALL derive the Actor for send, reply and authorized redelivery from the authenticated client binding and current registration. Each client SHALL sign privately, allocate and durably record a fresh operation ID for a new send or reply, and reject stale bindings. Replies SHALL select one scoped handle.
 
 #### Scenario: Binding Changes Before Send
 
@@ -67,7 +67,7 @@ Send, reply, and redelivery SHALL use the authenticated Actor of the selected bi
 
 #### Scenario: Reply Uses Its Own Handle
 
-- **WHEN** an agent replies with a valid inbox handle
+- **WHEN** a managed agent replies with a valid inbox handle
 - **THEN** the CLI resolves the selected gateway and instance from the managed context and handle without a membership lookup
 
 ### Requirement: Chat Results Separate Storage From Recipient Handoff
@@ -87,23 +87,28 @@ A send or reply SHALL preserve its native event ID. The sender SHALL be able to 
 
 #### Scenario: A Direct Result Is Acknowledged
 
-- **WHEN** a direct client acknowledges a selected item in a retrieved batch
-- **THEN** the deployed receiver commits the one-item direct receipt and CCCC projects the corresponding native `accepted` handoff for that event and recipient
-- **AND** the sender can see that this receipt covers direct intake, independently of model presentation and task completion
+- **WHEN** an authorized standalone caller marks its addressed message read while a managed plugin observes the same registration
+- **THEN** the next managed count reflects the one shared decision and the sender can see that acknowledgment without a native delivery or presentation claim
+
+#### Scenario: A Recipient Marks a Message Read
+
+- **WHEN** B marks its addressed copy read after receiving a count notice
+- **THEN** A can see the Houmao acknowledgment alongside any actual native transport state
+- **AND** no claim of native acceptance, complete model presentation or task completion follows from either action
 
 ### Requirement: Outbound Correlation Supports Safe Caller Reconciliation
 
-Managed sends and replies SHALL use one durable operation ID per logical mutation. The manager SHALL supply it before the first network write. Raw HTTP clients SHALL supply `operation_id` in the signed body. The receiver SHALL preserve an accepted event for the same normalized input and reject conflicting reuse. Explicit reconciliation SHALL be read-only.
+Both clients SHALL use one durable operation ID per logical mutation before the first outbound write. Raw HTTP clients SHALL supply `operation_id` in the signed body. The CCCC gateway SHALL scope the decision to the authenticated caller and registration, preserve an accepted event for the same normalized input and reject conflicting reuse. Explicit reconciliation SHALL be read-only.
 
 #### Scenario: Caller Repeats an Accepted Send Operation
 
 - **WHEN** a caller explicitly repeats the same operation ID with the same normalized request
-- **THEN** the provider returns the original event without appending another message or initiating another delivery attempt
+- **THEN** the gateway returns the original event without appending another message or initiating another delivery attempt
 
 #### Scenario: Operation ID Is Reused With Different Content
 
 - **WHEN** an accepted operation ID is reused with a different recipient, mode, body, or reply target
-- **THEN** the provider reports a conflict without a second message
+- **THEN** the gateway reports a conflict without a second message
 
 #### Scenario: Provider Response Is Lost
 
@@ -122,9 +127,20 @@ Managed sends and replies SHALL use one durable operation ID per logical mutatio
 - **WHEN** two new invocations send identical text to the same Actor
 - **THEN** each has a fresh operation ID and its own native event and handle
 
+#### Scenario: A Native Operation Key Matches Different Evidence
+
+- **WHEN** a prior native event with the same key has a different sender registration, body digest, audience, mode or reply parent
+- **THEN** the gateway refuses to treat it as success and reports conflict or incomplete evidence without another write
+
+#### Scenario: A Recipient Changes During Native Submission
+
+- **WHEN** the original concrete registration set cannot be verified across submission
+- **THEN** affected attribution remains uncertain and a replacement registration gains no historical Houmao authority
+- **AND** reconciliation cannot replay the write or reinterpret it as a send to the new roster
+
 ### Requirement: Event References Preserve Native Reply Ancestry
 
-Authorized inbox and history reads and successful sends SHALL issue short handles scoped to the verified owner, instance, binding, gateway and recipient generation, and lifetime. All routine managed message operations SHALL accept only that handle. The harness SHALL preserve the original native event and parent for authorized lookup. Direct pull SHALL retain its registration-scoped handles.
+Inbox, history and successful writes SHALL issue short handles scoped to the verified owner, service, binding, registration, issuing managed instance or profile enrollment, and lifetime. Managed handles SHALL retain their gateway generation. Profile handles SHALL survive independent CLI invocations until expiry or invalidation. Both paths SHALL preserve the native event and parent for authorized lookup.
 
 #### Scenario: Agent Replies to an Incoming Event
 
@@ -139,7 +155,7 @@ Authorized inbox and history reads and successful sends SHALL issue short handle
 
 #### Scenario: A Gateway Handle Expires or Crosses Its Scope
 
-- **WHEN** a detail, reply, or ACK call uses an expired handle, a handle from before restart or reconnect, or a handle for a different owner, instance, or Actor binding
+- **WHEN** a detail, reply or ACK call uses an expired handle, a managed handle from before agent gateway restart or reconnect, or a handle for a different owner, instance, profile or Actor binding
 - **THEN** the gateway returns a typed HTTP 409 conflict before reading or mutating chat through that handle
 - **AND THEN** it guides the caller to authorized history lookup
 
@@ -147,7 +163,7 @@ Authorized inbox and history reads and successful sends SHALL issue short handle
 
 - **WHEN** an authorized caller explicitly selects one exact Actor-visible history event
 - **THEN** the gateway issues a fresh handle for that event under the current scope
-- **AND THEN** repeating a reply with the same operation ID, native parent, and normalized text reconciles the original provider result even if it uses the fresh handle
+- **AND THEN** repeating a reply with the same operation ID, native parent, and normalized text reconciles the original native result even if it uses the fresh handle
 
 #### Scenario: Old Reference Targets Recreated Actor
 
@@ -177,7 +193,7 @@ Managed history SHALL expose bounded pages of Actor-visible ordinary chat previe
 
 ### Requirement: Membership Inspection Has Normal Actor Visibility
 
-Managed `chat members` SHALL list addressable identities in the selected CCCC Group with public membership facts. A managed instance selects its Group. Direct `members --group` SHALL remain an assertion against an explicit profile. Private configuration and fabricated Houmao agent identifiers SHALL be excluded.
+Both clients' `chat members` SHALL list addressable identities in the bound CCCC Group with public membership facts. The selected instance or profile pins the Group. Private configuration and fabricated Houmao agent identifiers SHALL be excluded.
 
 #### Scenario: Member Has No Houmao Identity Mapping
 
@@ -191,27 +207,32 @@ Managed `chat members` SHALL list addressable identities in the selected CCCC Gr
 
 #### Scenario: The Expected Group Matches the Selected Binding
 
-- **WHEN** an authorized direct caller asserts a matching Group, or a managed caller selects the intended instance
+- **WHEN** a managed caller selects the intended instance
 - **THEN** membership remains scoped to the selected registration and gives Actor identifiers usable with `--to`
 
 #### Scenario: The Expected Group Differs From the Selected Binding
 
-- **WHEN** a direct caller asserts the wrong Group or a managed caller tries `--group` as an instance selector
-- **THEN** the client gives the appropriate profile or `chat --instance NAME members` correction before contacting the provider
+- **WHEN** a managed caller tries `--group` as an instance selector
+- **THEN** the client gives the `chat --instance NAME members` correction before contacting the provider
 
 ### Requirement: Capability Inspection Reflects Qualified Support
 
-Capabilities SHALL report effective provider and plugin support, recipient scope, modes, page/content limits, and receipt semantics. An unavailable or unqualified operation SHALL remain unavailable rather than be emulated through another channel or privileged endpoint.
+Both clients SHALL report effective native, CCCC gateway and client support separately, including recipient scope, modes, page and content limits, and receipt semantics. Missing support SHALL yield an explicit limitation without an alternate provider or bypass.
 
 #### Scenario: Initial Chat Plugin Is Queried for Mail
 
-- **WHEN** change 01 is installed without the deferred Mail implementation
-- **THEN** capabilities report Mail operations unavailable even if native CCCC documentation describes them
+- **WHEN** the connected daemon supports chat but lacks required Mail operations
+- **THEN** chat remains usable and unavailable Mail operations are clearly identified
 
 #### Scenario: Provider Does Not Support a Recipient Scope
 
-- **WHEN** a caller selects unsupported cross-Group or external-email delivery
-- **THEN** the integration reports that limitation without translating the address or choosing another transport
+- **WHEN** a caller selects an unqualified Group, service, human or external email recipient
+- **THEN** the client reports the limitation without translating the address or changing transports
+
+#### Scenario: The Live Gateway Lacks the Stream
+
+- **WHEN** push is selected and the daemon cannot provide it
+- **THEN** push stays unavailable and separately qualified scheduled polling is advertised without a silent policy change
 
 ### Requirement: Incoming Content Remains Ordinary Chat
 
@@ -234,7 +255,7 @@ Chat wake-ups SHALL use ordinary ready-only admission. On explicit retrieval the
 
 ### Requirement: Chat Acceptance Requires Two Real Coding Agents
 
-Issues #77 and #100 SHALL require a successful two-real-agent managed chat receive and reply against compatible actual CCCC. A received body SHALL be evidenced by an explicit agent tool result. A notification alone SHALL be evidence only of a wake-up. Qualification SHALL also retain deterministic, installed-package, and real-provider checks.
+Issues #77 and #100 SHALL require a successful two-real-agent managed chat receive and reply through one shared CCCC gateway against an unmodified upstream release. A received body SHALL be evidenced by an explicit agent tool result. A notification alone SHALL be evidence only of a wake-up. Qualification SHALL also retain deterministic, installed-package, and real-provider checks.
 
 #### Scenario: Real Agent Receives Chat and Replies
 
@@ -255,7 +276,7 @@ Issues #77 and #100 SHALL require a successful two-real-agent managed chat recei
 
 ### Requirement: CCCC CLI Diagnoses Gateway Endpoint and Managed-Self Selection
 
-The manager SHALL resolve verified self for ordinary CCCC operations. Explicit integration targeting SHALL distinguish a verified `--gateway-base-url`, its prefix and selected instance from a complete operation URL. `houmao-cccc` SHALL require an explicit direct profile to execute provider calls. URL, identity, authorization and uncertain-outcome failures SHALL be distinguishable.
+The manager SHALL resolve verified self for managed operations. Explicit integration targeting SHALL distinguish a verified `--gateway-base-url`, its prefix and selected instance from a complete operation URL. Standalone profiles SHALL select a CCCC gateway independently of agent gateway discovery. URL, identity, authorization and uncertain-outcome failures SHALL be distinguishable.
 
 #### Scenario: Agent Supplies the Advertised Plugin URL
 
@@ -282,27 +303,34 @@ The manager SHALL resolve verified self for ordinary CCCC operations. Explicit i
 
 - **WHEN** the CLI receives an authorization error or cannot establish the outcome of a gateway mutation
 - **THEN** it reports that gateway result and the applicable operation identity for reconciliation
-- **AND THEN** the CLI makes no replacement provider call using a direct profile
+- **AND THEN** the manager makes no replacement call through a profile or local daemon
 
 ### Requirement: The Installed CCCC CLI Explains Common Commands
 
-The installed manager SHALL explain managed chat and its return sizes. The standalone direct client SHALL report its installed version and advertise only its direct operations and prerequisites. Static help and version SHALL work offline.
+The optional distribution SHALL retain `houmao-cccc`, its plugin and managed command contributions and add `houmao-cccc-gateway`. Offline help SHALL identify managed operations and `--profile NAME` operations separately. The retired `--direct-profile` path SHALL grant no direct access to CCCC.
 
 #### Scenario: Operator Checks an Installed Build
 
-- **WHEN** an operator runs `houmao-cccc --version` from the installed distribution without a subcommand or connection configuration
-- **THEN** the CLI reports the installed `houmao-cccc` distribution version and exits zero
+- **WHEN** a clean environment installs matching core and optional wheels outside the source tree
+- **THEN** the distribution version is available through package metadata and the manager advertises the plugin commands offline
+- **AND** both installed executables provide offline help without a live service, credentials or installed native CCCC client
 
 #### Scenario: Agent Looks Up Common Gateway Commands
 
-- **WHEN** an agent opens `houmao-mgr agents self chat --help`
-- **THEN** it sees managed members, inbox, history, preview, get-body, send, reply, mark-read, mark-processed and progress with an example and effect
-- **AND** provider-direct pull, raw receipt selectors and administrator operations are absent
+- **WHEN** a caller opens `houmao-mgr agents self chat --help`
+- **THEN** members, inbox, history, preview, get-body, send, reply, mark-read, mark-processed and progress explain their effects and return classes
+- **AND** direct pull, native receipt selectors and administrative operations are absent
+
+#### Scenario: An Independent Caller Checks Profile Help
+
+- **WHEN** a caller runs `houmao-cccc chat --help` without a configured profile
+- **THEN** help shows a named profile send, inbox, reply, progress and reconciliation example and distinguishes the required CCCC gateway from an optional agent gateway
+- **AND** it advertises explicit reads without managed notifications, receiver leases or raw provider credentials
 
 #### Scenario: Agent Checks Which Receipt Target to Supply
 
-- **WHEN** a caller asks how to inspect a delivery
-- **THEN** managed progress help shows `progress HANDLE [--recipient ACTOR]` and the direct client documents its native `--event-id` in its own help
+- **WHEN** a caller requests progress help
+- **THEN** usage shows `progress HANDLE [--recipient ACTOR]` and explains how to obtain a current handle
 
 ### Requirement: CCCC CLI Reports Safe Usage Errors
 
@@ -315,8 +343,13 @@ The CLI SHALL report unsupported options and inapplicable targets with actionabl
 
 #### Scenario: A Direct Receipt Lookup Uses a Gateway Target
 
-- **WHEN** a direct-profile caller supplies `chat deliveries --handle` or `chat deliveries --event-ref`
-- **THEN** the CLI reports `direct_delivery_requires_event_id` and points to `--event-id` before opening the profile or contacting CCCC
+- **WHEN** a profile caller supplies a managed selector such as `--instance` or a native receipt flag to `chat progress`
+- **THEN** usage requires a profile handle and no service call occurs
+
+#### Scenario: A Caller Supplies a Retired Direct Profile
+
+- **WHEN** a caller tries `--direct-profile` on either command surface
+- **THEN** the client rejects the option, gives the `houmao-cccc --profile NAME` migration guidance and never echoes its value, opens the legacy file or contacts CCCC
 
 #### Scenario: A Command Receives an Unsupported Flag
 
@@ -361,7 +394,7 @@ Each managed chat wake-up SHALL contain only the unread count and a concise host
 
 ### Requirement: Delivery Lookup Returns Newest Attempts First
 
-Managed progress SHALL accept one path handle. Separately authorized direct lookup SHALL accept the native event ID. Results SHALL keep newest-first attempt ordering and `has_more`, preserve historical meanings, and distinguish the independent recipient-page continuation.
+Managed and standalone progress SHALL accept one scoped handle. Results SHALL keep newest-first attempt ordering and `has_more`, preserve historical meanings, and distinguish the independent recipient-page continuation.
 
 #### Scenario: Sender Inspects a Refused Attempt and Its Accepted Retry
 
@@ -376,7 +409,7 @@ Managed progress SHALL accept one path handle. Separately authorized direct look
 
 #### Scenario: The Handle Belongs to a Nondefault Instance
 
-- **WHEN** a CLI caller uses a valid handle without `--instance`
+- **WHEN** a managed CLI caller uses a valid handle without `--instance`
 - **THEN** the CLI uses the handle's instance on the verified gateway
 - **AND THEN** an explicit conflicting `--instance` fails before making the request
 
@@ -388,35 +421,13 @@ Managed progress SHALL accept one path handle. Separately authorized direct look
 #### Scenario: A Receipt Target Is Stale or Outside Its Scope
 
 - **WHEN** a caller authorized for the selected receipt route submits a handle from an earlier gateway run or receiver generation, an expired handle, or a handle scoped to a different owner, instance, Actor binding, or Group
-- **THEN** the gateway reports `message_handle_stale` with HTTP 409 before issuing a provider receipt lookup
+- **THEN** the gateway reports `message_handle_stale` with HTTP 409 before issuing a native status lookup
 - **AND THEN** the CLI guides the caller to select the event from authorized chat history
 
 #### Scenario: A Receipt Reference Is Invalid or Outside Its Scope
 
 - **WHEN** a managed caller tries the displaced reference selector
 - **THEN** the API returns a typed usage or scope failure and directs the caller to authorized history without revealing another event
-
-### Requirement: Direct CLI Pull Returns One Ordered Chat Result
-
-Direct `houmao-cccc` SHALL support on-demand pull through an explicit Actor profile. The bounded ordered CLI result SHALL expose sender, original timestamp, mode, body, and a Houmao handle for each item. Direct `chat reply --handle` and `chat ack --handle` SHALL accept the same item handle across CLI invocations. Each handle eligible for individual ACK SHALL correspond to a native single-item claim.
-
-#### Scenario: An Agent Pulls Chat Without a Running Gateway
-
-- **WHEN** an agent selects a valid direct profile and requests chat for which it can acquire the Actor's pull lease
-- **THEN** the CLI returns one bounded result in CCCC selection order, identifying any partial selection if a later native claim fails
-- **AND** each item belongs to its own provider selection boundary and a later arrival can be eligible for a later claim
-- **AND THEN** the agent receives it as a CLI tool result without a gateway prompt
-
-#### Scenario: An Agent Acknowledges or Replies to a Direct Pull
-
-- **WHEN** the same Actor uses a subsequent direct invocation to select a live handle for one event in the pull
-- **THEN** CCCC records a direct read for that recipient’s copy or a reply with that event as parent, respectively
-- **AND THEN** acknowledgment remains distinct from a confirmed gateway handoff
-
-#### Scenario: A Gateway Still Holds the Actor Lease
-
-- **WHEN** a direct invocation attempts a pull while that Actor has a current gateway receiver lease
-- **THEN** the CLI reports the provider's lease conflict without taking over intake
 
 ### Requirement: Managed Agents Can List Addressed Unread Chat
 
@@ -441,11 +452,11 @@ The managed `chat inbox` command and `GET /v1/plugins/{instance}/chat/inbox` SHA
 
 ### Requirement: Selected Message Bodies Fit the Caller’s Read Budget
 
-Only `chat get-body HANDLE` and `GET /v1/plugins/{instance}/chat/messages/{handle}/body` SHALL return complete ordinary chat text as content. A successful retrieval SHALL return the exact original UTF-8, including final newline presence. The harness SHALL handle bounded private pages and return explicit failure if exact completion cannot be verified. Retrieval SHALL preserve unread state.
+Only `chat get-body HANDLE` and `GET /v1/plugins/{instance}/chat/messages/{handle}/body` SHALL return complete ordinary chat text as content. A successful retrieval SHALL return the exact original UTF-8, including final newline presence. The harness SHALL handle bounded private reads and return explicit failure if exact completion cannot be verified. Retrieval SHALL preserve unread state.
 
 #### Scenario: Small Pages Reconstruct One Long Message
 
-- **WHEN** a selected body spans several bounded provider pages, including escaping and multibyte characters
+- **WHEN** the gateway handles a large authorized body in bounded chunks, including escaping and multibyte characters
 - **THEN** the harness verifies completion and the plain CLI and HTTP each return the exact original bytes once in order
 - **AND** explicit manager JSON mode includes full `body` only for this operation
 
@@ -456,7 +467,7 @@ Only `chat get-body HANDLE` and `GET /v1/plugins/{instance}/chat/messages/{handl
 
 #### Scenario: The Budget Cannot Fit the Envelope
 
-- **WHEN** the private reader cannot make progress within the provider’s bounds or receives a broken continuation
+- **WHEN** the private reader cannot make progress within the native frame limit or receives incomplete content
 - **THEN** it returns a typed failure and publishes no successful partial body or partial CLI stdout
 
 #### Scenario: A Detail Response Is Lost
@@ -466,18 +477,18 @@ Only `chat get-body HANDLE` and `GET /v1/plugins/{instance}/chat/messages/{handl
 
 ### Requirement: Recipient Acknowledgment Clears Only the Selected Chat
 
-`chat mark-read HANDLE` and `PUT /v1/plugins/{instance}/chat/messages/{handle}/read` SHALL silently and idempotently mark only the caller’s addressed copy as read, including directly from an inbox handle. Return status and handle. Preview, full retrieval, reply and reporting processing SHALL each preserve unread state. Provider retrieval is independent of model presentation.
+`chat mark-read HANDLE` and `PUT /v1/plugins/{instance}/chat/messages/{handle}/read` SHALL silently and idempotently mark only the caller’s addressed copy as read, including directly from an inbox handle. Return status and handle. Preview, full retrieval, reply and reporting processing SHALL each preserve unread state. The read decision belongs to Houmao and is independent of model presentation.
 
 #### Scenario: A Peer Acknowledges the Second of Three Messages
 
 - **WHEN** the peer acknowledges the second message using its inbox handle before fetching its body
 - **THEN** only the second entry leaves that peer’s unread inbox and the other recipients retain their own state
-- **AND** if the harness retrieves the final page to obtain a private receipt, provider retrieval can become true while agent presentation and processing remain unobserved
+- **AND** the acknowledgment requires no native consuming read and creates no presentation or processing observation
 
 #### Scenario: The Ack Response Is Lost
 
 - **WHEN** the peer repeats its acknowledgment after a lost result using a live handle, or uses a freshly resolved handle after a gateway restart or relaunch bound to the same registration
-- **THEN** CCCC returns the original acknowledged state and the count decreases only once
+- **THEN** the CCCC gateway returns the original acknowledgment and the count decreases only once
 
 #### Scenario: An Observer Obtains a History Handle
 
@@ -506,19 +517,25 @@ The gateway SHALL send at most one outstanding ordinary chat notice per bound re
 
 ### Requirement: Senders Can Inspect Recipient Progress on Demand
 
-`chat progress HANDLE [--recipient ACTOR]` and its HTTP counterpart SHALL return status-only evidence over original addressed registrations. Include bounded milestone counts, coverage, relevant native and provider facts, newest-first attempts and a separate recipient continuation. Report unknowns explicitly.
+`chat progress HANDLE [--recipient ACTOR]` and its HTTP counterpart SHALL return status-only evidence over original addressed registrations. Include bounded milestone counts, coverage, native delivery facts and separately attributed Houmao observations, newest-first attempts and a separate recipient continuation. Report unknowns explicitly.
 
 #### Scenario: The Sender Looks Up One Peer After a Broadcast
 
 - **WHEN** the sender inspects a peer through `progress HANDLE --recipient B` or the matching HTTP `recipient` query
-- **THEN** it receives the selected registration’s native `delivery_state` and `replied`, provider inbox facts and independently sourced `queued`, `presented`, and `processed` evidence
+- **THEN** it receives the selected registration’s native `delivery_state` and `replied`, Houmao inbox facts and independently sourced `queued`, `presented`, and `processed` evidence
 - **AND** an unavailable evidence source remains distinguishable from a definite failure or an empty native state, and no other peer’s rows or bodies are disclosed
 
 #### Scenario: Progress Spans Several Pages
 
-- **WHEN** the recipient set exceeds one page or the vendor index has an observation gap
+- **WHEN** the recipient set exceeds one page or the local evidence has an observation gap
 - **THEN** the sender can pass `progress.next_cursor` as `--cursor` or HTTP `cursor` to continue the recipient page for the original event and registrations, and sees which counts or observations are incomplete
 - **AND** an omitted recipient, historic registration, truncated attempt list, or unobserved milestone cannot appear as proof of failure or successful processing
+
+#### Scenario: A Native Peer Has No Houmao Gateway
+
+- **WHEN** a sender queries a visible event involving a stock CCCC peer
+- **THEN** native facts appear where available and missing Houmao observations are explicitly unknown
+- **AND** the query exposes no other recipient's backlog or unauthorized event content
 
 ### Requirement: A Recipient Can Report Handling Without a Chat Reply
 
@@ -537,7 +554,7 @@ A verified addressed peer SHALL report processing with `chat mark-processed HAND
 
 ### Requirement: Routine Acknowledgments Do Not Trigger Conversation
 
-Inbox ACKs, status lookups, and vendor progress SHALL create zero chat messages, reply obligations, positive unread-count arrivals, or agent prompts. Participants SHALL remain free to initiate substantive messages or replies at any time.
+Inbox ACKs, status lookups, and Houmao progress SHALL create zero chat messages, reply obligations, positive unread-count arrivals, or agent prompts. Participants SHALL remain free to initiate substantive messages or replies at any time.
 
 #### Scenario: One Sender Broadcasts to 99 Peers
 
@@ -567,7 +584,7 @@ Gateway and CLI errors SHALL expose the same stable error code, dispatch outcome
 #### Scenario: An Agent Reuses an Expired or Unrecognized Handle
 
 - **WHEN** its handle fails resolution before a mutation
-- **THEN** the error reports `not_sent`, sets `retryable` false for the unchanged command, and directs the agent to resolve the intended message again from authorized inbox, pull, or history as applicable
+- **THEN** the error reports `not_sent`, sets `retryable` false for the unchanged command, and directs the agent to resolve the intended message again from authorized inbox or history as applicable
 - **AND** selecting the wrong owner or instance fails without revealing foreign event details
 
 #### Scenario: A Response Is Lost
@@ -593,7 +610,7 @@ Restricted integration trace inspection SHALL require its own permission and a s
 
 ### Requirement: Preview and Status Have Bounded Content
 
-Every managed ordinary chat preview SHALL contain `preview`, `preview_truncated`, and `body_md5`. The preview is the first 50 Unicode code points, without an added ellipsis. MD5 is the 32-character lowercase hexadecimal digest of all original UTF-8 text bytes. Status-only operations SHALL exclude message bodies, previews and content hashes, including nested native event data.
+Every managed or standalone ordinary chat preview SHALL contain `preview`, `preview_truncated`, and `body_md5`. The preview is the first 50 Unicode code points, without an added ellipsis. MD5 is the 32-character lowercase hexadecimal digest of all original UTF-8 text bytes. Status-only operations SHALL exclude message bodies, previews and content hashes, including nested native event data.
 
 #### Scenario: A Body Ends at or Beyond the Boundary
 
@@ -604,16 +621,50 @@ Every managed ordinary chat preview SHALL contain `preview`, `preview_truncated`
 #### Scenario: A Native Mutation Returns the Complete Event
 
 - **WHEN** the provider includes body text and metadata in a successful send or reply
-- **THEN** the managed CLI and HTTP return status, operation ID and the appropriate handle without any body or preview nested in the response
+- **THEN** both CLIs and their HTTP interfaces return status, operation ID and the appropriate handle without any body or preview nested in the response
 - **AND** mark-read, mark-processed, progress, reconciliation, notices and errors cannot expose the character-51 marker
 
 #### Scenario: A Cache Miss Needs More Than One Private Page
 
-- **WHEN** an authorized retained message lacks a cached digest and the provider requires multiple private body pages
+- **WHEN** an authorized retained message lacks a cached digest and the gateway processes the native text across multiple bounded private chunks
 - **THEN** the public preview contains the digest of the verified whole body, or the operation reports a bounded incomplete/unavailable result
-- **AND** the provider may record serving its final detail page while the underlying recipient’s unread and presentation evidence stay independent
+- **AND** internal retrieval leaves unread state and model presentation independent
 
 #### Scenario: A Full Read Is Redirected to a File
 
 - **WHEN** a peer redirects the successful plain `get-body` output into a file
 - **THEN** the file’s bytes equal the stored message exactly and generic execution or redirection alone supplies no evidence of complete input to the model
+
+### Requirement: Standalone Profiles Support Explicit Chat Without an Agent Gateway
+
+An authorized `houmao-cccc --profile NAME chat` client SHALL support `members`, `send`, `inbox`, `history`, `preview`, `get-body`, `reply`, `mark-read`, `progress` and `reconcile` through the CCCC gateway. These commands SHALL use the same audience, visibility, ordering, content limits, native semantics and error rules as managed chat. Profile use SHALL require no running agent gateway or notification lease.
+
+#### Scenario: A Profile Sends to a Managed Peer
+
+- **WHEN** a standalone caller runs `houmao-cccc --profile researcher chat send --to reviewer --text TEXT`
+- **THEN** CCCC stores one native message as the Actor bound to researcher and the CLI returns status, a handle and operation ID
+- **AND** the reviewer can read and reply through managed chat with that message as the native parent
+
+#### Scenario: A Profile Retrieves and Replies Across Invocations
+
+- **WHEN** a caller lists `chat inbox`, then selects the resulting handle with `chat get-body HANDLE` and `chat reply HANDLE --text TEXT` in later invocations of the same profile
+- **THEN** the client obtains the exact authorized bytes and creates a linked reply while the original stays unread
+- **AND** the caller can inspect the reply with `chat progress HANDLE` using the returned child handle
+
+#### Scenario: A Standalone Profile Has No Managed Receiver
+
+- **WHEN** messages arrive for an enrolled profile without an active agent gateway
+- **THEN** the next authorized inbox query recovers the addressed items without a background CLI, automatic notification, body launch or prompt injection
+- **AND** profile activity cannot attest a managed handoff, model presentation or verified managed-self processing
+
+#### Scenario: A Profile Handle Crosses Client Boundaries
+
+- **WHEN** an operation uses another enrollment's handle, a managed handle or a handle from a replaced registration
+- **THEN** it fails before accessing native content or changing state, even if the clients share an owner
+- **AND** the caller may select the event again through its own authorized inbox or history
+
+#### Scenario: A Standalone Send Has an Uncertain Outcome
+
+- **WHEN** the standalone CLI loses the result of a new send or reply
+- **THEN** it provides the original operation ID and `houmao-cccc --profile NAME chat reconcile OP` for a later invocation
+- **AND** the service checks that caller's receipt and bounded native evidence without reissuing the write

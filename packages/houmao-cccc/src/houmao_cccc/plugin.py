@@ -37,6 +37,7 @@ from pydantic import (
 )
 
 from houmao_cccc.client import ProviderClient, ProviderError
+from houmao_cccc.client import request_caller
 from houmao_cccc.configuration import CcccConfiguration, valid_group_assertion, validate_credentials
 from houmao_cccc.delivery import DeliverySettings
 from houmao_cccc.inbox import ChatInbox, InboxPage
@@ -263,7 +264,7 @@ class CcccPlugin:
         self.m_want_connected = True
         context.workers.start_soon("cccc-receiver", self._connection_worker)
         observe = getattr(context.events, "observe_model_input", None)
-        if self._config().progress_endpoint is not None and callable(observe):
+        if callable(observe):
             try:
                 evidence = MessageEvidence(context.state.path("message-evidence.sqlite3"), observe)
             except (OSError, sqlite3.Error):
@@ -1074,6 +1075,20 @@ class CcccPlugin:
     def _queries(request: Request, allowed: set[str]) -> None:
         """Reject unsupported ordinary query inputs rather than accepting overrides."""
 
+        caller = plugin_request_caller(request)
+        if caller is None or caller.kind == "anonymous":
+            raise HTTPException(401, detail={"error_code": "proof_required"})
+        request_caller.set(
+            json.dumps(
+                {
+                    "principal": caller.principal_id,
+                    "enrollment": caller.enrollment_id,
+                    "generation": caller.generation_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
         if set(request.query_params) - allowed:
             raise HTTPException(422, detail=recovery_fields("unsupported_query", False))
 
@@ -1300,62 +1315,14 @@ class CcccPlugin:
             ):
                 raise ProviderError("registration_changed", 409)
             if event_id is None:
-                before = None
-                unknown["coverage"] = "incomplete"
-                for _ in range(64):
-                    args: dict[str, JsonValue] = {
-                        "limit": 1,
-                        "max_bytes": self._limits()["max_response_bytes"],
-                    }
-                    if before:
-                        args["before_event_id"] = before
-                    try:
-                        history = await self._call("chat.history", args)
-                    except ProviderError as exc:
-                        if exc.code == "content_limit":
-                            break
-                        raise
-                    events = history.get("messages")
-                    if (
-                        not isinstance(events, list)
-                        or len(events) > 1
-                        or not isinstance(history.get("has_more"), bool)
-                    ):
-                        raise ProviderError("invalid_provider_response")
-                    if not events:
-                        if history["has_more"]:
-                            raise ProviderError("invalid_provider_response")
-                        unknown["coverage"] = "complete"
-                        break
-                    event = _object(events[0])
-                    data = _object(event.get("data"))
-                    cursor = _string(event.get("id"))
-                    refs = data.get("refs")
-                    if (
-                        event.get("by") == config.actor_id
-                        and event.get("kind") == "chat.message"
-                        and data.get("client_id")
-                        == f"external:{config.actor_generation}:chat.{facts['operation']}:{operation_id}"
-                        and data.get("reply_to") == facts.get("parent_event_id")
-                        and isinstance(refs, list)
-                        and any(
-                            isinstance(ref, dict)
-                            and ref.get("source") == "external_receiver"
-                            and ref.get("operation_id") == operation_id
-                            and isinstance(ref.get("fingerprint"), str)
-                            and ref["fingerprint"] == facts.get("receiver_fingerprint")
-                            for ref in refs
-                        )
-                    ):
-                        event_id = cursor
-                        self._trace_finish(intent, event_id, {"stored": True, "event_id": event_id})
-                        break
-                    if not history["has_more"]:
-                        unknown["coverage"] = "complete"
-                        break
-                    if cursor == before:
-                        raise ProviderError("invalid_provider_response")
-                    before = cursor
+                result = await self._call("chat.reconcile", {"operation_id": operation_id})
+                coverage = result.get("coverage")
+                if isinstance(coverage, str):
+                    unknown["coverage"] = coverage
+                candidate = result.get("event_id")
+                if result.get("status") == "stored" and isinstance(candidate, str):
+                    event_id = candidate
+                    self._trace_finish(intent, event_id, {"stored": True, "event_id": event_id})
             if event_id is None:
                 return unknown
             self._trace_store().sign_committed(intent)
@@ -1655,9 +1622,12 @@ class CcccPlugin:
         self._queries(request, set())
         return self._delivery_state()
 
-    async def update_delivery(self, update: DeliveryUpdate) -> dict[str, JsonValue]:
+    async def update_delivery(
+        self, request: Request, update: DeliveryUpdate
+    ) -> dict[str, JsonValue]:
         """Apply a same-lease policy edit or request an orderly transport switch."""
 
+        self._queries(request, set())
         async with self.m_transition:
             if update.revision != self.m_delivery_revision:
                 raise HTTPException(409, detail={"error_code": "delivery_revision_conflict"})
@@ -1704,27 +1674,33 @@ class CcccPlugin:
             self.m_change.set()
         return {"binding_id": self._context().binding_id, "connection": self.m_phase}
 
-    async def connect(self, body: BindingRequest) -> dict[str, JsonValue]:
+    async def connect(self, request: Request, body: BindingRequest) -> dict[str, JsonValue]:
         """Connect only the configured owner/Actor using the selected source."""
 
+        self._queries(request, set())
         self._expect_binding(body.expected_binding_id)
         if self.m_want_connected and self.m_phase == "connected":
             return {"binding_id": self._context().binding_id, "connection": self.m_phase}
         return await self._change_connection(body, True)
 
-    async def disconnect(self, body: BindingRequest) -> dict[str, JsonValue]:
+    async def disconnect(self, request: Request, body: BindingRequest) -> dict[str, JsonValue]:
         """Retire intake and live operations while preserving immutable selection."""
 
+        self._queries(request, set())
         return await self._change_connection(body, False)
 
-    async def reconnect(self, body: BindingRequest) -> dict[str, JsonValue]:
+    async def reconnect(self, request: Request, body: BindingRequest) -> dict[str, JsonValue]:
         """Reconnect the same Actor without lease takeover or payload replay."""
 
+        self._queries(request, set())
         return await self._change_connection(body, True)
 
-    async def refresh_credentials(self, body: BindingRequest) -> dict[str, JsonValue]:
+    async def refresh_credentials(
+        self, request: Request, body: BindingRequest
+    ) -> dict[str, JsonValue]:
         """Reread only the selected source after validating identical owner scope."""
 
+        self._queries(request, set())
         return await self._change_connection(body, True)
 
     async def send(self, request: Request, body: SendRequest) -> dict[str, JsonValue]:
@@ -1914,7 +1890,14 @@ class CcccPlugin:
             assert event_ref is not None
             event_id = self._event_id(event_ref)
         try:
-            result = await self._call("chat.deliveries", {"event_id": event_id, "limit": limit})
+            result = await self._call(
+                "chat.deliveries",
+                {
+                    "event_id": event_id,
+                    "limit": limit,
+                    "inspect": request.url.path.endswith("/inspect"),
+                },
+            )
             projected = await delivery_projection(
                 self,
                 event_id,

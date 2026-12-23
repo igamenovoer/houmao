@@ -603,10 +603,11 @@ class MailService:
             projected.append(self._plugin()._decorate_event(event))
         return projected
 
-    async def send(self, body: MailSendRequest) -> dict[str, JsonValue]:
+    async def send(self, request: Request, body: MailSendRequest) -> dict[str, JsonValue]:
         """Create deferred correspondence with fixed Actor authority and no direct dispatch."""
 
         plugin = self._plugin()
+        plugin._queries(request, set())
         plugin._expect_binding(body.expected_binding_id)
         self._require()
         if len({value.lstrip("@") for value in body.to}) != len(body.to) or any(
@@ -619,10 +620,11 @@ class MailService:
             "mail.send", body.operation_id, {"to": list(body.to), "text": body.text}
         )
 
-    async def reply(self, body: MailReplyRequest) -> dict[str, JsonValue]:
+    async def reply(self, request: Request, body: MailReplyRequest) -> dict[str, JsonValue]:
         """Preserve native reply ancestry while leaving pending consumption unchanged."""
 
         plugin = self._plugin()
+        plugin._queries(request, set())
         plugin._expect_binding(body.expected_binding_id)
         self._require()
         event_id = plugin._event_id(body.event_ref)
@@ -665,10 +667,11 @@ class MailService:
         except ProviderError as error:
             raise self._error(error, operation_id) from None
 
-    async def read(self, body: MailReadRequest) -> dict[str, JsonValue]:
+    async def read(self, request: Request, body: MailReadRequest) -> dict[str, JsonValue]:
         """Make one consuming call whose provider reserves the complete returned envelope."""
 
         plugin = self._plugin()
+        plugin._queries(request, set())
         plugin._expect_binding(body.expected_binding_id)
         expected_cursor = self._decode("mail-cursor", body.expected_cursor)
         count, budget = self._budgets(body.limit, body.max_bytes)
@@ -749,6 +752,18 @@ class MailService:
                 "consumed": False,
                 "outcome": "unknown",
             }
+            if not result["found"] and result.get("recovery") in ("review_required", "released"):
+                response.update(
+                    {
+                        k: result[k]
+                        for k in (
+                            "expected_cursor",
+                            "selected_through",
+                            "current_cursor",
+                            "recovery",
+                        )
+                    }
+                )
             if result["found"] is True:
                 receipt = MailReadReceipt.model_validate(result.get("receipt"))
                 response["receipt"] = self._receipt_result(receipt, operation_id)

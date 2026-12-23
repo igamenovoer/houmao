@@ -8,28 +8,38 @@ Define explicit CCCC deferred Mail operations and authoritative ordered-batch co
 
 ### Requirement: Mail Extends the Qualified CCCC Binding
 
-Deferred Mail SHALL reuse the owner, Actor registration, credentials, and scoped references established by the CCCC integration. The selected gateway or direct CLI SHALL enable Mail only when it and the provider advertise the qualified Mail operations, limits, cursor, and read-reconciliation contract.
+Deferred Mail SHALL use the same shared CCCC gateway, enrolled owner and native registration as chat. Both managed and profile clients SHALL qualify non-consuming inspection and consuming reads separately. Only the CCCC gateway SHALL perform native operations and record read decisions. Clients SHALL NOT switch authority on failure.
 
 #### Scenario: Chat Works but Provider Lacks Read Reconciliation
 
-- **WHEN** a compatible chat service lacks the required consuming-read receipts
-- **THEN** chat remains available and Mail read is reported unsupported
-- **AND THEN** the integration does not fall back to unsafe native consuming reads
+- **WHEN** a stock daemon supports Mail reads but has no caller receipt operation
+- **THEN** chat stays available and both clients require working service journaling and qualified native cursor inspection to consume Mail
+- **AND** otherwise consuming reads remain unavailable
+
+#### Scenario: Chat Works but a Mail Operation Is Missing
+
+- **WHEN** a daemon has qualified chat and history but cannot provide the selected Mail read operation
+- **THEN** the gateway advertises only supported operations without consuming Mail as a probe
 
 #### Scenario: Mail Package Upgrade Preserves Owner
 
-- **WHEN** an operator upgrades the plugin and restarts only the gateway with the same binding
-- **THEN** the agent ID, Actor, body PID, and conversation remain unchanged
+- **WHEN** a gateway recovers a verified binding after a plugin upgrade
+- **THEN** agent identity, native body, conversation and registration remain unchanged
 
 #### Scenario: An Agent Reads Mail Without a Running Gateway
 
-- **WHEN** an agent selects its private Actor profile with direct `houmao-cccc` and performs an explicit qualified Mail read
-- **THEN** CCCC applies the same cursor precondition, bounded consumption, and caller operation ID semantics as a gateway-mediated read
-- **AND THEN** the agent can reconcile the authoritative receipt through a later direct invocation
+- **WHEN** a standalone caller runs `houmao-cccc --profile NAME mail consume` without a running agent gateway
+- **THEN** the shared CCCC gateway verifies the profile's permission, expected cursor and operation ID under the same limits as managed consumption
+- **AND** a subsequent invocation of `houmao-cccc --profile NAME mail receipt OP` under that enrollment can reconcile the decision without consuming again
+
+#### Scenario: A Managed Caller Has No Live Agent Gateway
+
+- **WHEN** a managed Mail operation cannot reach its agent gateway
+- **THEN** the manager fails without reading a local profile or contacting a native provider
 
 ### Requirement: CCCC Mail Is Explicitly Selected Outside Email Slots
 
-Managed deferred Mail SHALL use `houmao-mgr agents self cccc-mail` on one verified instance. Explicit direct Mail SHALL use its selected Actor profile. Ordinary `email --channel offline|online` and CCCC chat SHALL keep independent identity, binding and storage.
+Managed clients SHALL use `houmao-mgr agents self cccc-mail` on one verified instance. Standalone clients SHALL use `houmao-cccc --profile NAME mail`. Both SHALL support authorized status, peek, cursor, history, send, reply, consume and receipt operations at the CCCC gateway. Neither client SHALL use ordinary chat for deferred delivery or change `email --channel offline|online` identity, binding or storage.
 
 #### Scenario: All Communication Systems Coexist
 
@@ -48,7 +58,7 @@ Managed deferred Mail SHALL use `houmao-mgr agents self cccc-mail` on one verifi
 
 ### Requirement: Mail Recipients Are Qualified CCCC Actors
 
-Mail send SHALL require explicit recipients in the binding's advertised Actor scope and derive the sender from the owner grant. Human-user audiences, arbitrary email addresses, offline principals, and unsupported cross-Group recipients SHALL fail before mutation without address translation.
+Mail send SHALL require explicit recipients in the binding's advertised Actor scope and derive the sender from the verified gateway binding. Human-user audiences, arbitrary email addresses, offline principals, and unsupported cross-Group recipients SHALL fail before mutation without address translation.
 
 #### Scenario: Sender Uses an Actor Recipient
 
@@ -62,7 +72,7 @@ Mail send SHALL require explicit recipients in the binding's advertised Actor sc
 
 ### Requirement: Mail Send and Reply Remain Deferred
 
-The Mail send and reply operations SHALL use native `mail` mode, preserve event IDs and structured reply ancestry, and use scoped caller operation IDs. They SHALL report storage acceptance separately from consumption or task completion and SHALL NOT promote correspondence into direct chat delivery.
+The Mail send and reply operations SHALL use native `mail` mode, preserve event IDs and structured reply ancestry, and use scoped operation IDs recorded before native I/O. They SHALL report storage acceptance separately from consumption or task completion and SHALL NOT promote correspondence into direct chat delivery.
 
 #### Scenario: Agent Replies Through the Mail Surface
 
@@ -74,7 +84,7 @@ The Mail send and reply operations SHALL use native `mail` mode, preserve event 
 
 - **WHEN** CCCC may have committed a Mail send or reply before the response is lost
 - **THEN** the result is uncertain and exposes its operation identity for explicit reconciliation
-- **AND THEN** the plugin does not automatically resend or switch providers
+- **AND THEN** neither client nor the CCCC gateway resends automatically or switches providers
 
 ### Requirement: Inspection Does Not Consume Mail
 
@@ -92,7 +102,7 @@ Mail status, peek, cursor inspection, receipt lookup, and chat history SHALL NOT
 
 ### Requirement: Read Consumes the Next Ordered Batch
 
-`cccc-mail consume` and `POST /v1/plugins/{instance}/mail/consume` SHALL advance only the next Actor-visible deferred batch in append order. The harness SHALL pin the expected cursor and operation ID and honor the selected count and byte limits. Direct Mail SHALL preserve its existing receipt and cursor contract.
+Managed `cccc-mail consume`, `POST /v1/plugins/{instance}/mail/consume` and profile `mail consume` SHALL select the next Actor-visible deferred batch in append order. Each client SHALL pin the expected cursor and operation ID before submission. The CCCC gateway SHALL honor count and byte limits and verify the exact selected prefix against the native result before reporting success.
 
 #### Scenario: Inbox Contains Interleaved Chat and Mail
 
@@ -111,81 +121,108 @@ Mail status, peek, cursor inspection, receipt lookup, and chat history SHALL NOT
 
 ### Requirement: Limits Are Applied Before Cursor Advancement
 
-The provider SHALL choose a complete leading batch within negotiated count and byte budgets before committing a read. It SHALL NOT consume messages later omitted or silently truncated by the plugin. If the first eligible message cannot fit, read SHALL fail visibly without advancing its cursor.
+Before requesting native consumption, the CCCC gateway SHALL select a complete leading Mail prefix within the caller's count and encoded byte budgets. It SHALL limit the native read to that exact count, avoid a consuming call for an empty or oversized first entry, and report possible advancement if a conflicting native read changes the returned prefix.
 
 #### Scenario: Count Limit Splits a Batch
 
-- **WHEN** the caller requests fewer messages than are pending
-- **THEN** only that leading subset is consumed and later messages remain pending
+- **WHEN** only a leading subset fits the selected count and byte budgets
+- **THEN** the gateway asks for only that many messages and returns the complete verified subset with its boundary
 
 #### Scenario: First Message Exceeds the Supported Byte Limit
 
-- **WHEN** the first eligible message cannot fit the allowed complete-read budget
-- **THEN** the operation reports an explicit content-limit error without skipping or consuming it
+- **WHEN** no complete message fits or the preview cannot be bounded
+- **THEN** the gateway reports a size or inspection failure without issuing a consuming read
+
+#### Scenario: An External Consumer Changes the Prefix
+
+- **WHEN** another native reader advances the cursor after selection and the returned batch differs or exceeds the budget
+- **THEN** the gateway reports possible consumption and an uncertain operation with the available cursor evidence
+- **AND** it returns no truncated success and never asks for another batch to compensate
 
 ### Requirement: Cursor Preconditions Serialize Consumption
 
-Mail consumption SHALL compare the expected authoritative cursor while serializing the Actor's read mutation. Competing reads from the same cursor SHALL not independently consume successive batches. A mismatched cursor SHALL return a conflict without changing consumption state.
+A consuming operation SHALL compare its expected cursor under exclusive Houmao authority for the Actor and reject a known mismatch before native consumption. The CCCC gateway SHALL serialize both managed and standalone clients across hosts and credentials for that registration. Other native clients can change the same cursor outside that authority.
 
 #### Scenario: Two Callers Read From the Same Cursor
 
-- **WHEN** two distinct read operations race using one expected cursor
-- **THEN** at most one consumes a batch and the other receives a cursor conflict
+- **WHEN** a managed client and an authorized profile for the same registration race from the same cursor and a nonempty prefix is available
+- **THEN** at most one consumes that prefix and the other receives a conflict or unresolved-operation result without consuming the next prefix
 
 #### Scenario: Gateway Has an Old Cursor After Reconnect
 
-- **WHEN** a read presents a cursor superseded by another confirmed consumer
-- **THEN** it fails without consuming the next batch and the caller can inspect the current cursor explicitly
+- **WHEN** the fresh native cursor differs from the caller's expected cursor
+- **THEN** the gateway returns `cursor_conflict` without consuming and exposes non-consuming cursor inspection
+
+#### Scenario: A Prior Read Is Still Unresolved
+
+- **WHEN** a new operation from either client would overlap a read whose native completion remains possible
+- **THEN** the gateway blocks further consumption until reconciliation or explicit operator recovery establishes a safe boundary
+- **AND** history and cursor inspection remain available
+
+#### Scenario: An Operator Releases an Unresolved Read
+
+- **WHEN** an operator with separate recovery permission confirms that the prior request can no longer execute and supplies its operation ID, original registration and verified current cursor
+- **THEN** the gateway verifies the matching reservation and current boundary before allowing future reads with fresh IDs
+- **AND** it records the decision without consuming Mail, advancing the cursor, changing the original unknown outcome or authorizing reuse of that ID
+- **AND** a changed cursor, stale registration or unauthorized actor leaves the reservation in place
 
 ### Requirement: Read Operation Receipts Are Authoritative and Durable
 
-The provider SHALL commit a read operation identity and its exact before/after boundary, bounded event references, and outcome with consumption. Matching reuse SHALL resolve that original operation without consuming another batch; conflicting reuse SHALL fail. Empty reads SHALL also retain a stable completed outcome.
+The CCCC gateway SHALL reserve a durable read identity scoped to the original caller and Actor registration before consumption. A confirmed receipt SHALL preserve the request fingerprint, before and after boundaries, exact selected event references and decision without content. Matching retries SHALL retrieve the decision. Conflicting reuse SHALL fail.
 
 #### Scenario: Matching Read Operation Is Repeated
 
-- **WHEN** a caller explicitly repeats a completed read operation with the same request
-- **THEN** it receives the original operation receipt without consuming later Mail
-- **AND THEN** an already-completed result is distinguishable from a newly read empty inbox
+- **WHEN** a completed operation ID and normalized request recur after a gateway restart
+- **THEN** the gateway returns the original receipt without another native read
+
+#### Scenario: A Different Caller Requests a Receipt
+
+- **WHEN** a profile presents a managed operation ID or another enrollment's receipt for the same Actor
+- **THEN** the service refuses to disclose that caller's receipt or replay the read, even when both clients can inspect the current cursor
 
 #### Scenario: New Mail Arrives After an Empty Read
 
-- **WHEN** an empty read completed and new Mail arrives before its operation ID is repeated
-- **THEN** repeating that operation remains an empty completed result and leaves the new Mail pending
+- **WHEN** an empty result is recorded and later Mail arrives
+- **THEN** repeating the original operation still returns its empty decision and the new Mail stays unread
 
 #### Scenario: Read ID Is Reused With Another Request
 
-- **WHEN** a read operation ID is reused with another cursor, count, or byte limit
-- **THEN** the provider returns a conflict without another consumption
+- **WHEN** a read ID is reused with different limits or a different cursor
+- **THEN** the gateway reports conflict before consumption
 
 ### Requirement: Lost Read Responses Have Explicit Reconciliation
 
-A lost or interrupted consuming-read response SHALL be reported as uncertain without automatic mutation retry. The caller SHALL be able to inspect its scoped operation receipt and current cursor without consumption, then retrieve consumed event content through non-consuming history. Reconciliation SHALL NOT infer a failed read merely from a missing response.
+A lost or interrupted response SHALL trigger read-only reconciliation by the original caller and operation ID. The CCCC gateway SHALL distinguish a confirmed service receipt, proof that no request was sent, and uncertainty. Native cursor movement alone SHALL NOT prove which caller consumed the batch.
 
 #### Scenario: Response Is Lost After Commit
 
-- **WHEN** a consuming write commits but its batch response is lost
-- **THEN** the scoped receipt identifies consumed events and the committed boundary
-- **AND** the authorized `cccc-mail history` operation retrieves previously consumed deferred events without consuming another batch or exposing their bodies in ordinary chat history
+- **WHEN** the caller loses the gateway response after the verified decision commits
+- **THEN** receipt lookup recovers the original boundaries and exact references and Mail history recovers authorized content without advancing the cursor
 
 #### Scenario: Provider Outcome Cannot Yet Be Established
 
-- **WHEN** a read times out and reconciliation cannot determine whether it committed
-- **THEN** the caller receives an unknown outcome rather than a fabricated failure or new read
+- **WHEN** the daemon may have committed but the gateway lacks definitive result evidence
+- **THEN** receipt lookup reports unknown with the original operation ID, known boundaries and a safe recovery action
+- **AND** neither reconnect nor an explicit retry of that ID issues another consuming call
+
+#### Scenario: An Independent Reader Advances the Cursor
+
+- **WHEN** reconciliation observes the expected target cursor but cannot attribute the read to the original operation
+- **THEN** the gateway reports uncertainty without manufacturing a confirmed receipt
 
 ### Requirement: Provider Restart Preserves Read Decisions
 
-Provider crash recovery SHALL preserve committed read receipts and their effective cursor boundary, including interruption between the read fact and cursor persistence. Receipt retention or archival SHALL NOT silently make a completed operation ID eligible to consume again within the same Actor registration.
+After daemon, service or client restart, the CCCC gateway SHALL respect the native Mail cursor, restore its own read decisions and preserve unresolved operations. An archived or expired operation identity SHALL NOT become a new read within its registration.
 
 #### Scenario: CCCC Restarts Between Read Fact and Cursor Save
 
-- **WHEN** CCCC restarts after committing a read fact but before publishing its cursor file
-- **THEN** recovery exposes the committed boundary and receipt without returning that batch as unread
+- **WHEN** CCCC restarts between recording a native read and updating its cursor before the gateway can establish its own receipt
+- **THEN** the gateway observes the recovered native boundary and keeps missing attribution unknown without rewriting CCCC storage
 
 #### Scenario: Old Read Receipt Was Archived
 
-- **WHEN** a caller repeats a previously completed operation whose receipt was archived or aged out of an active index
-- **THEN** the provider resolves its original receipt or explicitly rejects it as expired
-- **AND THEN** it never treats the operation ID as a fresh consuming read
+- **WHEN** a caller repeats a read identity whose receipt was archived
+- **THEN** the gateway resolves the existing decision or reports it expired without a new read
 
 ### Requirement: Mail References Are Owner and Generation Scoped
 
@@ -217,7 +254,7 @@ Capabilities SHALL expose deferred-batch consumption and its supported native op
 
 ### Requirement: Mail Notices Remain Deferred and Ordinary
 
-CCCC Mail notices SHALL retain their qualified content-free, immediate ordinary-admission policy. The gateway SHALL process them independently of chat inbox notification timing, unread state, and receipts. Only an explicit consuming Mail read SHALL advance its cursor. Refused Mail notices SHALL follow the native Mail policy independently of chat recovery.
+The CCCC gateway SHALL derive content-free Mail notices from verified native arrivals for a managed subscriber only. The agent gateway SHALL apply immediate ordinary admission independently of chat timing and receipts. A standalone profile SHALL have no automatic Mail notification path. Only an explicit consuming Mail read SHALL advance the cursor.
 
 #### Scenario: Notice Arrives While Body Is Busy
 
@@ -238,8 +275,13 @@ CCCC Mail notices SHALL retain their qualified content-free, immediate ordinary-
 
 #### Scenario: A Direct Client Pulls Ordinary Chat
 
-- **WHEN** the agent uses direct `houmao-cccc` to pull chat while deferred Mail exists for the same Actor
-- **THEN** the direct pull returns only eligible chat and leaves deferred Mail available for a separate explicit Mail read
+- **WHEN** a standalone profile lists and explicitly reads ordinary chat while the Actor has pending Mail
+- **THEN** the profile neither receives Mail in chat nor consumes Mail, starts a worker or issues a prompt
+
+#### Scenario: A Gateway Polls Ordinary Chat
+
+- **WHEN** the gateway polls for chat while deferred Mail exists
+- **THEN** it neither includes Mail in the ordinary chat count nor advances the Mail cursor
 
 #### Scenario: The Same Actor Has Pending Chat and Mail
 
@@ -259,11 +301,11 @@ CCCC Mail SHALL preserve offline and online email reminder intervals, eligibilit
 
 ### Requirement: Mail Qualification Covers Actual Cursor and Outage Boundaries
 
-Qualification SHALL exercise the compatible provider's real consuming-read, receipt, and crash-recovery interfaces through independently installed plugin and Houmao packages. Evidence SHALL distinguish executed runtime checks from model smoke tests and unexecuted workloads, and SHALL exclude private credentials and message content by default.
+Qualification SHALL exercise both client types, native consuming reads, service receipts, external cursor races and crash recovery against unmodified CCCC through independently installed packages. Evidence SHALL distinguish executed runtime checks from model smoke tests and unexecuted workloads, and SHALL exclude private credentials and message content by default.
 
 #### Scenario: Two Actors Exchange Deferred Mail During Email Failure
 
-- **WHEN** two qualified gateways exchange and consume CCCC Mail while their Stalwart endpoint is unavailable
+- **WHEN** two qualified clients exchange and consume CCCC Mail through one shared service while their Stalwart endpoint is unavailable
 - **THEN** native event IDs, ordered cursor advancement, reply ancestry, and independent canonical email identities are verified
 
 #### Scenario: Qualification Uses Only a Fake Consuming Read
@@ -273,13 +315,13 @@ Qualification SHALL exercise the compatible provider's real consuming-read, rece
 
 ### Requirement: Mail Acceptance Requires Two Real Coding Agents
 
-Issue #78 acceptance SHALL require a successful deferred Mail send/read/reply smoke with two real managed coding agents using distinct gateways and Actors against compatible actual CCCC. It SHALL supplement deterministic stand-in and provider tests. A passed chat smoke alone SHALL NOT satisfy this gate; missing model credentials or unsuccessful execution SHALL leave Mail acceptance pending.
+Issue #78 acceptance SHALL require a successful deferred Mail send/read/reply smoke with two real managed coding agents using separate agent gateways and Actors through one CCCC gateway backed by a stock daemon. It SHALL supplement deterministic stand-in and provider tests. Chat evidence alone SHALL NOT satisfy this gate. Missing model credentials or unsuccessful execution SHALL leave Mail acceptance pending.
 
 #### Scenario: Real Agents Exchange and Consume Deferred Mail
 
 - **WHEN** one real managed coding agent sends deferred Mail and the other explicitly reads its next batch and replies through Mail
 - **THEN** evidence verifies deferred mode, committed cursor advancement, and native reply ancestry under their distinct bindings
-- **AND THEN** client/profile/result evidence excludes credentials and identifies the actual agent workflow
+- **AND THEN** client and result evidence excludes credentials and identifies the actual agent workflow
 
 #### Scenario: Chat Smoke Passes but Real-Agent Mail Smoke Does Not
 

@@ -281,6 +281,10 @@ class ReceiptLookup(DeferredIdentity):
     consumed: Literal[False]
     outcome: Literal["unknown", "consumed", "empty"]
     receipt: DeferredReceipt | None = None
+    expected_cursor: str | None = None
+    selected_through: str | None = None
+    current_cursor: str | None = None
+    recovery: Literal["review_required", "released"] | None = None
 
 
 class DeferredContent(Projection):

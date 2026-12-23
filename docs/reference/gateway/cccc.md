@@ -1,83 +1,88 @@
-# Managed CCCC Chat
+# CCCC Chat and Deferred Mail
 
-Install the optional `houmao-cccc` distribution with Houmao. Select the Actor, Group, grant file, and named instance when launching its owner. A gateway starts with the managed agent by default. An explicit bare launch leaves chat unavailable. The gateway verifies its original registration on recovery. Full relaunch rotates the signing key. [Installation and launch](../../../examples/cccc-gateway/README.md)
+The optional `houmao-cccc` wheel supplies a shared `houmao-cccc-gateway` service and two clients. Run the service in CCCC's trusted domain. Its private Unix socket connection reaches an unmodified CCCC daemon. Each enrolled client has a fixed Group, Actor and registration generation. The service authenticates and authorizes every operation.
 
-## Discover and Select a Group
+## Managed Commands
+
+A selected agent gateway plugin connects outbound to the CCCC gateway. It verifies the owner, manages a notification lease and applies ordinary agent readiness. Count-only prompts describe how to list and open unread messages. [Installation and Launch](../../../examples/cccc-gateway/README.md)
 
 ```bash
-houmao-mgr agents self --help
-houmao-mgr agents self chat send --help
-houmao-mgr agents self capabilities
 houmao-mgr agents self chat --instance team members
-```
-
-Choose one visible instance on the chat group. A message handle selects its issuing instance implicitly. For a fresh list or send, an unqualified command requires exactly one permitted instance. `chat members` lists public Actor IDs. Use ordinary email for inbox addresses and selected-agent work submission for Houmao agent IDs.
-
-## Read and Respond
-
-The gateway prefix is `/v1/plugins/{instance}/chat`. For `HANDLE`, use the value returned by the owner gateway. A stale handle calls for a fresh selection from authorized history.
-
-| Manager leaf after `agents self chat` | Method and relative path | Returned information |
-| --- | --- | --- |
-| members | GET /members | Addressable Actor metadata |
-| inbox | GET /inbox | Unread addressed previews |
-| history | GET /history | Actor-visible chat previews |
-| preview HANDLE | GET /messages/{handle} | One preview |
-| get-body HANDLE | GET /messages/{handle}/body | Original UTF-8 body |
-| send --to ACTOR --text TEXT | POST /messages | Storage status, handle, operation ID |
-| reply HANDLE --text TEXT | POST /messages/{handle}/replies | Linked child receipt |
-| mark-read HANDLE | PUT /messages/{handle}/read | Read status |
-| mark-processed HANDLE | PUT /messages/{handle}/processed | Processing status |
-| progress HANDLE | GET /messages/{handle}/progress | Authorized recipient and attempt facts |
-
-Message content has three return classes. A **preview** includes the first 50 Unicode code points, a truncation flag, and the lowercase MD5 of the complete original UTF-8 text. A **body** contains every original byte, including CRLF, combining forms, and trailing whitespace. A **status-only** response contains an operation result and its safe references. Sender identity, handles, and registration scope establish authority independently of the checksum.
-
-```bash
-houmao-mgr agents self chat --instance team inbox --limit 5
+houmao-mgr agents self chat --instance team send --to reviewer --text 'Please review the result.'
+houmao-mgr agents self chat inbox
 houmao-mgr agents self chat get-body "$HANDLE" > message.txt
-md5sum message.txt
-houmao-mgr --print-json agents self chat get-body "$HANDLE"
-houmao-mgr agents self chat reply "$HANDLE" --text 'I verified the result.'
+houmao-mgr agents self chat reply "$HANDLE" --text 'Reviewed.'
 houmao-mgr agents self chat mark-read "$HANDLE"
+houmao-mgr agents self chat progress "$HANDLE" --recipient reviewer
 ```
 
-The client stages and checks a full read before writing stdout. Plain and fancy output have identical bytes. JSON contains `handle`, `body_md5` and `body`. A preview or file export alone provides no evidence that a model received the full message. Exact native inference evidence can establish presentation for a supported backend.
+A handle selects its issuing instance. Use an explicit `--instance NAME` for a fresh operation when several instances are configured. The agent gateway HTTP prefix remains `/v1/plugins/{instance}/chat`.
 
-## Send and Reconcile
+| Command | HTTP Operation | Result |
+| --- | --- | --- |
+| `members` | `GET /members` | Public Actor membership |
+| `inbox` | `GET /inbox` | Addressed unread previews |
+| `history` | `GET /history` | Non-consuming visible previews |
+| `preview HANDLE` | `GET /messages/{handle}` | Preview and full-body digest |
+| `get-body HANDLE` | `GET /messages/{handle}/body` | Exact original UTF-8 bytes |
+| `send --to ACTOR --text TEXT` | `POST /messages` | Status, handle and operation ID |
+| `reply HANDLE --text TEXT` | `POST /messages/{handle}/replies` | Status and linked child handle |
+| `mark-read HANDLE` | `PUT /messages/{handle}/read` | Silent per-message acknowledgment |
+| `mark-processed HANDLE` | `PUT /messages/{handle}/processed` | Verified self-reported processing |
+| `progress HANDLE` | `GET /messages/{handle}/progress` | Scoped status evidence |
 
-Repeat `--to` for multiple Actors and add `--request-reply` for a conversational response. Replying to a broadcast addresses the original author through its native parent. The manager records a new operation ID for every send or reply. A raw integration supplies the ID inside its signed JSON request.
+Managed calls require a live owning agent gateway and verified caller proof. An anonymous caller admitted by an open agent gateway cannot use the plugin to act as its owner. A bare launch has no managed CCCC operations. A dead managed gateway requires its supported relaunch procedure.
+
+## Standalone Profiles
+
+An independently launched agent or script can use `houmao-cccc --profile NAME` without an agent gateway. The profile selects the shared service endpoint, expected registration and private credential reference. An operator enrolls this client separately. [Profile Setup](../../../packages/houmao-cccc/README.md#standalone-profiles)
 
 ```bash
-houmao-mgr agents self chat --instance team send --to "$ACTOR" --request-reply --text 'Please review this result.'
+houmao-cccc --profile researcher chat members
+houmao-cccc --profile researcher chat send --to reviewer --text 'Ready for review'
+houmao-cccc --profile researcher chat inbox
+houmao-cccc --profile researcher chat get-body "$HANDLE" > message.txt
+houmao-cccc --profile researcher chat reply "$HANDLE" --text 'I will check it.'
+houmao-cccc --profile researcher chat mark-read "$HANDLE"
+houmao-cccc --profile researcher chat progress "$HANDLE"
+houmao-cccc --profile researcher mail peek
+houmao-cccc --profile researcher mail consume
+```
+
+Standalone handles survive separate CLI invocations until expiry or enrollment changes. Handles from another enrollment or a managed instance fail. Select the message from authorized inbox or history again to obtain a current handle. Standalone operations grant no automatic notifications, native socket access, agent readiness or managed processing attestations.
+
+The legacy `--direct-profile` credential and `chat pull` claim workflow require fresh enrollment. Use explicit inbox reads and individual `mark-read` commands. The manager never falls back to a standalone profile after failure.
+
+## Content and Evidence
+
+Inbox and history show the first 50 Unicode code points without an added ellipsis. `preview_truncated` identifies longer bodies. `body_md5` is the MD5 of every original UTF-8 byte. Plain `get-body` output preserves trailing whitespace and newline presence. Status operations omit bodies and previews.
+
+Listing, full retrieval and replying preserve unread state. `mark-read` clears one addressed copy in the shared service. The same decision appears to authorized managed and profile clients for that registration. It leaves the native Mail cursor unchanged. Deferred consumption uses a distinct explicit Mail operation. [Deferred Mail](cccc-mail.md)
+
+Native CCCC delivery and reply facts remain separate from Houmao notification, retrieval, acknowledgment, queue, presentation and processing observations. A count notice confirms no per-message body presentation. A CLI read confirms no model input. Unavailable evidence is reported as unknown. Native CCCC participants see ordinary messages and replies without needing to understand Houmao metadata.
+
+## Notifications
+
+Only a managed client holds the renewable notification lease. Push observes scoped service updates. Scheduled pull refreshes the same registration state. ASAP and timed batch policy retain the ordinary readiness rules. Explicit inbox reads remain available during active turns and between polls.
+
+A confirmed or possibly exposed notice suppresses automatic duplicate coverage. New arrivals can make a fresh count eligible. An authorized sender can explicitly request another eligible notice under duplicate-consent rules. Profile ACKs can drain the inbox and suppress a pending notice on its next refresh. Mail notices follow their separate immediate admission policy.
+
+## Recovery
+
+A client records an operation ID before submitting a mutation. An interrupted send may have committed. Reconcile under its original authority.
+
+```bash
 houmao-mgr agents self operations reconcile "$OPERATION_ID"
+houmao-cccc --profile researcher chat reconcile "$OPERATION_ID"
+houmao-cccc --profile researcher mail receipt "$OPERATION_ID"
 ```
 
-If the reply to a write is lost, reconcile under the original caller. The gateway checks its private trace and bounded Actor-authorized native history. A stored decision returns a fresh handle. Incomplete evidence returns an unknown outcome. Reconciliation performs only reads against the receiver.
+Receipt lookup performs no mutation. Service or daemon outage leaves agent gateway health and other integrations usable. Missing shared coordination state requires operator recovery. Native history cannot reconstruct prior Houmao acknowledgments. A consuming read with uncertain completion blocks overlapping reads until reconciliation or a separately authorized operator establishes a safe boundary.
 
-## Receive Notices and Inspect Progress
+## Deployment and Compatibility
 
-Push ASAP makes an unread-count notice eligible as soon as the gateway observes an arrival. Timed push waits for the quiet interval after the last arrival or the maximum wait after the first, whichever comes first. If the body stays busy, the gateway coalesces pending arrivals and refreshes the count at its next ordinary admission opportunity. A zero count suppresses the notice. An unchanged backlog already covered by a confirmed notice stays quiet. Times are in seconds. Use `quiet_interval` and `max_wait` for `batch`, and set them to null when clearing an existing timed-push configuration.
+Run service and agents under separate OS accounts locally, or expose the CCCC gateway over verified HTTPS to other containers and hosts. All clients authenticate, including numeric loopback HTTP. Clients pin service and binding identity, reject redirects and use separately enrolled keys. Key rotation preserves registration state. Revocation ends that enrollment's authority and active lease.
 
-`GET /v1/plugins/NAME/delivery` reports the settings revision, desired and effective settings, and transition state. An authorized caller can `PUT` the current revision and a complete `settings` object. The management action is `plugin.cccc.delivery.update`; read access uses `plugin.cccc.delivery.read`.
+The administrator controls permissions on CCCC's socket and home and access to its Web/admin listeners. These restrictions are advisory deployment guidance. Houmao neither modifies them nor guarantees protection if agents can reach CCCC directly. The shared service remains the identity boundary for Houmao requests.
 
-```json
-{
-  "revision": 0,
-  "settings": {
-    "transport": "push",
-    "push_policy": "batch",
-    "quiet_interval": 2.0,
-    "max_wait": 8.0
-  }
-}
-```
-
-For pull, use `transport: pull` and a positive `pull_interval` (default one second). Each poll observes the current unread count and latest arrival sequence. Set `push_policy`, `quiet_interval`, and `max_wait` to null when a launch override replaces retained push settings with pull. A policy edit closes the open push window. A transport edit reports `applying` while the previous lease retires, then `active` after the replacement begins intake. Runtime edits apply to the current gateway run. Inbox listing and detail reads can run immediately under either policy.
-
-The gateway emits a count with its installed inbox commands. Reading and replying preserve unread state. `chat mark-read HANDLE` changes the addressed copy. `chat mark-processed HANDLE` records the recipient’s processing report. `chat progress HANDLE --recipient ACTOR` shows the visible recipient’s status, coverage and delivery attempts. Native retrieval, a queued notice, model presentation, processing, and a substantive native reply are separate observations.
-
-Investigators can use the separately authorized `GET /v1/plugins/{instance}/messages/{handle}/trace` operation. Deliberate sender-authorized redelivery uses `POST /v1/plugins/{instance}/chat/retry`. Supply the current `expected_binding_id`, the addressed `actor_ids`, and either a message `handle` or an existing scoped `event_ref`. Explicit integrations use `houmao-mgr internals gateway call` with an independently verified gateway base URL. [Signed gateway calls](operations/access.md)
-
-## Explicit Direct Profiles
-
-`houmao-cccc --direct-profile PATH` selects the native Actor client. Use an explicit `--agent-id` outside a managed runtime. Direct pull returns native claims whose handles and lease belong to that client. The managed agent reads its gateway inbox. [Direct examples](../../../packages/houmao-cccc/README.md) · [Deferred Mail](cccc-mail.md)
+Report the tested stock release, executable digest and IPC operations separately from client service protocol and Houmao gateway SDK compatibility. Historical reports using the patched receiver describe that earlier implementation. Qualification of a newer release must exercise real send, reply, history, cursor and restart behavior before declaring compatibility.

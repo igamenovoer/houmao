@@ -1,26 +1,26 @@
-"""Run common CCCC commands through an explicitly selected private Actor profile."""
+"""Use the authenticated CCCC gateway from an explicitly selected profile."""
 
 from __future__ import annotations
 
-import asyncio
 import json
+from hashlib import sha256
+import os
+import re
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import unquote
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 
 from houmao.gateway.access import read_private_access_file
-from houmao_cccc.client import MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, ProviderClient, ProviderError
+from houmao_cccc.client import ProviderClient, ProviderError
 from houmao_cccc.configuration import (
     MAIL_DEFAULT_BYTES,
     MAIL_MAX_LIMIT,
     CcccConfiguration,
-    valid_group_assertion,
     validate_credentials,
 )
-from houmao_cccc.direct_handles import DirectClaim, DirectHandles
 from houmao_cccc.mail import (
     MailBatch,
     MailCursor,
@@ -30,79 +30,55 @@ from houmao_cccc.mail import (
     validate_mail_read,
     validate_mail_receipt,
 )
-from houmao_cccc.models import JSON_OBJECT, ReceiverLease
+from houmao_cccc.models import JSON_OBJECT
+from houmao_cccc.inbox import InboxDetail, InboxPage
+from houmao_cccc.projection import Preview
 
 
-class _DirectChatOffer(BaseModel):
-    """Project one exact provider offer into an ordered direct-tool result."""
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    kind: Literal["chat"] = "chat"
-    group_id: str
-    actor_id: str
-    actor_generation: str
-    lease_generation: int
-    sequence: int = Field(gt=0)
-    event_id: str = Field(min_length=1, max_length=512)
-    attempt_id: str = Field(min_length=1, max_length=512)
-    sender: str = Field(min_length=1, max_length=256)
-    timestamp: str = Field(min_length=1, max_length=128)
-    message_mode: Literal["send", "request_reply"]
-    text: str = Field(min_length=1, max_length=65536)
-    event_ref: str = Field(min_length=1, max_length=16384)
-    reply_to: str | None = Field(default=None, max_length=512)
-
-    def message(self, handle: str) -> dict[str, JsonValue]:
-        """Expose native metadata and a short alias for a later invocation."""
-
-        return {
-            "event_id": self.event_id,
-            "sender": self.sender,
-            "timestamp": self.timestamp,
-            "mode": self.message_mode,
-            "text": self.text,
-            "reply_to": self.reply_to,
-            "handle": handle,
-        }
-
-
-def load_direct_profile(
-    source: Path, *, agent_id: str, timeout_seconds: float
-) -> tuple[CcccConfiguration, str]:
-    """Read one owner-only profile and verify its local owner and fixed descriptors."""
-
-    try:
-        profile = JSON_OBJECT.validate_python(json.loads(read_private_access_file(source)))
-        if type(profile.get("schema_version")) is not int or profile.get("schema_version") != 1:
-            raise ValueError("Invalid profile schema")
-        configuration = CcccConfiguration.model_validate(
-            {
-                **{
-                    key: profile.get(key)
-                    for key in ("endpoint", "group_id", "actor_id", "actor_generation")
-                },
-                "request_timeout_seconds": min(timeout_seconds, 60),
-            }
+def load_profile(name: str, timeout_seconds: float) -> tuple[CcccConfiguration, str, Path]:
+    """Read a named private profile without depending on a managed runtime."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) is None:
+        raise ValueError("Invalid profile name")
+    root = Path(
+        os.environ.get(
+            "HOUMAO_CCCC_PROFILE_DIR",
+            str(
+                Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+                / "houmao/cccc/profiles"
+            ),
         )
-        return configuration, validate_credentials(configuration, agent_id, profile)
-    except (OSError, ValueError, ValidationError):
-        raise ValueError("The selected private CCCC profile is unavailable or invalid.") from None
-
-
-def _require_operations(capabilities: dict[str, JsonValue], *operations: str) -> None:
-    """Fail before a provider operation unless the Actor can use every required call."""
-
-    advertised = capabilities.get("operations")
-    if not isinstance(advertised, list) or any(
-        operation not in advertised for operation in operations
-    ):
-        raise ProviderError("unsupported_operation", 422)
+    )
+    source = root / (name + ".json")
+    profile = JSON_OBJECT.validate_python(json.loads(read_private_access_file(source)))
+    if profile.get("schema_version") != 2 or not isinstance(profile.get("agent_id"), str):
+        raise ValueError("Invalid profile")
+    keys = (
+        "endpoint",
+        "service_id",
+        "binding_id",
+        "group_id",
+        "group_generation",
+        "actor_id",
+        "actor_generation",
+    )
+    config = CcccConfiguration.model_validate(
+        {
+            **{key: profile.get(key) for key in keys},
+            "request_timeout_seconds": min(timeout_seconds, 60),
+            "ca_bundle_path": profile.get("ca_bundle_path"),
+        }
+    )
+    credential_ref = profile.get("credential_ref")
+    if not isinstance(credential_ref, str) or not Path(credential_ref).is_absolute():
+        raise ValueError("Invalid credential reference")
+    credential = JSON_OBJECT.validate_python(
+        json.loads(read_private_access_file(Path(credential_ref)))
+    )
+    return config, validate_credentials(config, cast(str, profile["agent_id"]), credential), source
 
 
 def _provider_limit(limits: JsonValue, key: str) -> int:
-    """Read one positive negotiated bound without accepting a bool or coercion."""
-
+    """Validate a negotiated positive bound."""
     value = limits.get(key) if isinstance(limits, dict) else None
     if type(value) is not int or value <= 0:
         raise ProviderError("receiver_incompatible")
@@ -110,179 +86,12 @@ def _provider_limit(limits: JsonValue, key: str) -> int:
 
 
 def _bounded_selection(requested: JsonValue, default: int, maximum: int) -> int:
-    """Select a default within the negotiated limit and reject an excessive request."""
-
+    """Select a requested bound within the negotiated maximum."""
     if requested is None:
         return min(default, maximum)
     if type(requested) is not int or not 1 <= requested <= maximum:
         raise ProviderError("content_limit", 422)
     return requested
-
-
-async def _pull(
-    client: ProviderClient,
-    configuration: CcccConfiguration,
-    capabilities: dict[str, JsonValue],
-    body: dict[str, JsonValue],
-    handles: DirectHandles,
-) -> dict[str, JsonValue]:
-    """Assemble one ordered result from independently acknowledgeable claims."""
-
-    _require_operations(capabilities, "lease.acquire", "lease.next", "lease.release", "chat.ack")
-    features = capabilities.get("features")
-    if not isinstance(features, dict) or features.get("chat_direct_pull") is not True:
-        raise ProviderError("receiver_incompatible")
-    limits = capabilities.get("limits")
-    maximum = min(MAX_BATCH_MESSAGES, _provider_limit(limits, "max_batch_messages"))
-    max_bytes = min(
-        MAX_BATCH_BYTES,
-        configuration.max_response_bytes,
-        _provider_limit(limits, "max_batch_bytes"),
-    )
-    count = _bounded_selection(body.get("limit"), maximum, maximum)
-    budget = _bounded_selection(body.get("max_bytes"), max_bytes, max_bytes)
-    messages: list[JsonValue] = []
-    # Reserve the longest selection status so an interruption can always be reported.
-    result: dict[str, JsonValue] = {"messages": messages, "selection": "interrupted"}
-    if _size(result) > budget:
-        raise ProviderError("content_limit", 422, minimum_bytes=_size(result))
-    handles.prepare()
-    try:
-        lease = ReceiverLease.model_validate(
-            await client.request("lease.acquire", {"transport": "pull", "receiver": "direct"})
-        )
-    except ValidationError:
-        raise ProviderError("invalid_provider_response", outcome="unknown") from None
-    scope: dict[str, JsonValue] = {
-        "lease_id": lease.lease_id,
-        "lease_generation": lease.lease_generation,
-    }
-    deadline = asyncio.get_running_loop().time() + min(
-        lease.expires_in_seconds, configuration.request_timeout_seconds
-    )
-    sequence = 0
-    result["selection"] = "limit"
-    try:
-        for _ in range(count):
-            remaining = budget - _size({**result, "selection": "interrupted"})
-            if remaining < _size({"ok": True, "result": {"offers": [], "receipt": None}}):
-                result["selection"] = "budget"
-                break
-            try:
-                async with asyncio.timeout_at(deadline):
-                    raw = await client.request(
-                        "lease.next", {**scope, "limit": 1, "max_bytes": remaining}
-                    )
-                claimed = _singleton(raw, configuration, lease, sequence)
-                if claimed is None:
-                    result["selection"] = "no_offer"
-                    break
-                sequence, message = _retain_claim(
-                    handles, configuration, *claimed, max_bytes=remaining
-                )
-            except (ProviderError, TimeoutError) as exc:
-                if not messages:
-                    if isinstance(exc, TimeoutError):
-                        raise ProviderError(
-                            "provider_unavailable", 503, True, outcome="unknown"
-                        ) from None
-                    raise
-                result["selection"] = "interrupted"
-                break
-            messages.append(message)
-        return result
-    finally:
-        try:
-            await client.request("lease.release", scope)
-        except ProviderError:
-            # The provider lease expires independently of its direct-read receipt.
-            pass
-
-
-def _size(value: dict[str, JsonValue]) -> int:
-    """Measure the UTF-8 compact JSON printed for a pull."""
-
-    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
-
-
-def _singleton(
-    result: dict[str, JsonValue],
-    configuration: CcccConfiguration,
-    lease: ReceiverLease,
-    previous_sequence: int,
-) -> tuple[_DirectChatOffer, str] | None:
-    """Validate a provider selection and reject historical multi-item envelopes."""
-
-    offers, receipt = result.get("offers"), result.get("receipt")
-    if (
-        not isinstance(offers, list)
-        or len(offers) > 1
-        or (not offers and receipt is not None)
-        or (offers and (not isinstance(receipt, str) or not 1 <= len(receipt) <= 16384))
-    ):
-        raise ProviderError("invalid_provider_response", outcome="unknown")
-    if not offers:
-        return None
-    try:
-        offer = _DirectChatOffer.model_validate(offers[0])
-        if (
-            offer.sequence <= previous_sequence
-            or offer.group_id != configuration.group_id
-            or offer.actor_id != configuration.actor_id
-            or offer.actor_generation != configuration.actor_generation
-            or offer.lease_generation != lease.lease_generation
-        ):
-            raise ValueError("Direct pull offer is out of sequence or scope")
-    except (ValueError, ValidationError):
-        raise ProviderError("invalid_provider_response", outcome="unknown") from None
-    return offer, cast(str, receipt)
-
-
-def _retain_claim(
-    handles: DirectHandles,
-    configuration: CcccConfiguration,
-    offer: _DirectChatOffer,
-    receipt: str,
-    *,
-    max_bytes: int,
-) -> tuple[int, dict[str, JsonValue]]:
-    """Store the private claim before rendering the exact bounded public item."""
-
-    sample = offer.message("msg_direct." + "x" * 16)
-    # One delimiter may be needed after the previous message in the array.
-    try:
-        projected_bytes = _size(sample) + 1
-    except UnicodeEncodeError:
-        raise ProviderError("invalid_provider_response", outcome="unknown") from None
-    if projected_bytes > max_bytes:
-        raise ProviderError("invalid_provider_response", outcome="unknown")
-    handle = handles.store(
-        DirectClaim(
-            owner=handles.owner,
-            endpoint=configuration.endpoint,
-            group_id=configuration.group_id,
-            actor_id=configuration.actor_id,
-            actor_generation=configuration.actor_generation,
-            event_id=offer.event_id,
-            event_ref=offer.event_ref,
-            receipt=receipt,
-            attempt_ids=[offer.attempt_id],
-        )
-    )
-    return offer.sequence, offer.message(handle)
-
-
-async def _acknowledge(client: ProviderClient, claim: DirectClaim) -> dict[str, JsonValue]:
-    """Settle one singleton receipt and keep the provider's receipt and ID private."""
-
-    result = await client.request("chat.ack", {"receipt": claim.receipt})
-    if (
-        result.get("receipt") != claim.receipt
-        or result.get("acknowledged") is not True
-        or result.get("attempt_ids") != claim.attempt_ids
-    ):
-        raise ProviderError("invalid_provider_response", outcome="unknown")
-    return {"event_id": claim.event_id, "acknowledged": True}
 
 
 async def _mail(
@@ -315,6 +124,13 @@ async def _mail(
             "consumed": False,
             "outcome": "unknown",
         }
+        if not result["found"] and result.get("recovery") in ("review_required", "released"):
+            projection.update(
+                {
+                    k: result[k]
+                    for k in ("expected_cursor", "selected_through", "current_cursor", "recovery")
+                }
+            )
         if result["found"]:
             try:
                 receipt = MailReadReceipt.model_validate(result.get("receipt"))
@@ -323,8 +139,29 @@ async def _mail(
                 raise ProviderError("invalid_provider_response") from None
             projection.update(receipt=receipt.model_dump(mode="json"), outcome=receipt.outcome)
         return projection
+    if route == "read" and "expected_cursor" not in body:
+        cursor = (await client.request("mail.cursor", {})).get("cursor")
+        body["expected_cursor"] = MailCursor.model_validate(cursor).event_id
+    if route == "history":
+        history = await client.request("mail.history", body)
+        messages = history.get("messages")
+        if not isinstance(messages, list):
+            raise ProviderError("invalid_provider_response")
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("id"), str):
+                raise ProviderError("invalid_provider_response")
+            message["event_ref"] = (
+                await client.request("mail.handle", {"event_id": message["id"]})
+            ).get("handle")
+        return history
     if route in {"peek", "read"}:
         return await _mail_batch(client, configuration, capabilities, route, body)
+    if route == "reply":
+        event_ref = body.pop("event_ref", None)
+        resolved = await client.request("mail.handle", {"handle": event_ref})
+        if not isinstance(resolved.get("event_id"), str):
+            raise ProviderError("reference_scope_error", 409)
+        body["event_id"] = resolved["event_id"]
     result = await client.request("mail." + route, body)
     try:
         if route == "cursor":
@@ -337,6 +174,16 @@ async def _mail(
     except (ValueError, ValidationError):
         outcome: Literal["not_sent", "unknown"] = "not_sent" if route == "cursor" else "unknown"
         raise ProviderError("invalid_provider_response", outcome=outcome) from None
+    if route in {"send", "reply"}:
+        event = result["event"]
+        assert isinstance(event, dict)
+        return {
+            "status": "stored",
+            "operation_id": body["operation_id"],
+            "event_ref": (await client.request("mail.handle", {"event_id": event["id"]})).get(
+                "handle"
+            ),
+        }
     return result
 
 
@@ -360,7 +207,11 @@ async def _mail_batch(
         MAIL_DEFAULT_BYTES,
         min(configuration.mail_max_bytes, _provider_limit(limits, "max_mail_response_bytes")),
     )
-    result = await client.request("mail." + route, {**body, "limit": count, "max_bytes": budget})
+    # Reserve the complete profile projection before consuming a prefix.
+    result = await client.request(
+        "mail." + route,
+        {**body, "limit": count, "max_bytes": budget, "per_event_overhead_bytes": 64},
+    )
     try:
         batch = MailBatch.model_validate(result)
         if route == "read":
@@ -384,62 +235,247 @@ async def _mail_batch(
     except (ValueError, ValidationError):
         outcome: Literal["not_sent", "unknown"] = "unknown" if route == "read" else "not_sent"
         raise ProviderError("invalid_provider_response", outcome=outcome) from None
+    for event in batch.messages:
+        event["event_ref"] = (
+            await client.request("mail.handle", {"event_id": mail_event_id(event)})
+        ).get("handle")
+    result["messages"] = [dict(event) for event in batch.messages]
     return result
 
 
-async def invoke_direct(
-    configuration: CcccConfiguration,
-    token: str,
+async def _handle(client: ProviderClient, event_id: str) -> str:
+    """Mint a service-scoped handle for an authorized event."""
+    value = (await client.request("chat.handle", {"event_id": event_id})).get("handle")
+    if not isinstance(value, str):
+        raise ProviderError("invalid_provider_response")
+    return value
+
+
+async def _body(
+    client: ProviderClient, event_id: str, budget: int
+) -> tuple[str, dict[str, JsonValue]]:
+    """Verify all original pages before exposing a complete message."""
+    chunks: list[str] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    first: InboxDetail | None = None
+    for _ in range(4096):
+        args: dict[str, JsonValue] = {"event_id": event_id, "max_bytes": budget}
+        if cursor is not None:
+            args["cursor"] = cursor
+        page = InboxDetail.model_validate(await client.request("chat.inbox.details", args))
+        if first is None:
+            first = page
+        if page.event_id != event_id or page.model_dump(
+            exclude={"text", "cursor", "complete", "receipt"}
+        ) != first.model_dump(exclude={"text", "cursor", "complete", "receipt"}):
+            raise ProviderError("invalid_provider_response")
+        chunks.append(page.text)
+        if sum(len(t.encode("utf-8")) for t in chunks) > first.body_bytes:
+            raise ProviderError("invalid_provider_response")
+        if page.complete:
+            text = "".join(chunks)
+            if len(text.encode("utf-8")) != first.body_bytes:
+                raise ProviderError("invalid_provider_response")
+            return text, {
+                "sender": first.sender,
+                "timestamp": first.timestamp,
+                "mode": first.mode,
+                **Preview.from_text(text).fields(),
+            }
+        cursor = page.cursor
+        if cursor is None or cursor in seen:
+            raise ProviderError("invalid_provider_response")
+        seen.add(cursor)
+    raise ProviderError("preview_fill_incomplete", 503)
+
+
+async def invoke_profile(
+    config: CcccConfiguration,
+    credential: str,
     route: str,
-    body: dict[str, JsonValue],
+    args: dict[str, JsonValue],
     *,
-    handles: DirectHandles,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, JsonValue]:
-    """Verify the selected Actor then invoke exactly one common provider operation."""
-
-    client = ProviderClient.from_config(configuration, token, transport=transport)
+    """Run one authorized operation through the shared service without a notice lease."""
+    client = ProviderClient.from_config(config, credential, transport=transport)
     try:
         binding = await client.verify_binding()
-        if route == "/binding":
+        if route == "binding":
             return binding.model_dump(mode="json")
-        if route == "/members" and "expected_group_id" in body:
-            expected_group_id = body["expected_group_id"]
-            if not valid_group_assertion(expected_group_id):
-                raise ProviderError("invalid_group_assertion", 422)
-            if expected_group_id != binding.group_id:
-                raise ProviderError("group_conflict", 409)
-            body = {key: value for key, value in body.items() if key != "expected_group_id"}
         capabilities = await client.capabilities()
-        if route == "/capabilities":
-            return capabilities
-        if route == "/discovery":
-            return {
-                **binding.model_dump(mode="json"),
-                "endpoint": configuration.endpoint,
-                "operations": capabilities["operations"],
-            }
-        if route == "/chat/pull":
-            return await _pull(client, configuration, capabilities, body, handles)
-        if route.startswith("/mail/"):
-            return await _mail(
-                client, configuration, capabilities, route.removeprefix("/mail/"), body
+        if route in {"capabilities", "discovery"}:
+            return (
+                capabilities
+                if route == "capabilities"
+                else {
+                    **binding.model_dump(mode="json"),
+                    "endpoint": config.endpoint,
+                    "operations": capabilities.get("operations", []),
+                }
             )
-        operation = route.lstrip("/").replace("/", ".")
-        _require_operations(capabilities, operation)
-        if operation in {"chat.ack", "chat.reply"}:
-            claim = handles.resolve(cast(str, body["handle"]), configuration)
-            if operation == "chat.ack":
-                return await _acknowledge(client, claim)
-            body = {**body, "event_ref": claim.event_ref}
-            del body["handle"]
-        result = await client.request(operation, body)
-        if operation == "chat.deliveries":
-            result["coverage"] = {
-                "receipts": "receiver",
-                "native_status": "unavailable",
-                "vendor_progress": "unavailable",
+        grants = capabilities.get("operations")
+        if not isinstance(grants, list):
+            raise ProviderError("invalid_provider_response")
+        # A missing handle grant must never be discovered after committing a write.
+        if (route in {"chat.send", "chat.reply"} and "chat.handle" not in grants) or (
+            route in {"mail.send", "mail.read", "mail.reply"} and "mail.handle" not in grants
+        ):
+            raise ProviderError("permission_denied", 403)
+        if route.startswith("mail."):
+            return await _mail(
+                client, config, capabilities, route[5:].replace("receipt/", "reads/"), args
+            )
+        if route == "members":
+            return await client.request("members", {})
+        handle = args.pop("handle", None)
+        if handle is not None:
+            resolved = await client.request("chat.handle", {"handle": handle})
+            event_id = resolved.get("event_id")
+            if not isinstance(event_id, str):
+                raise ProviderError("message_handle_stale", 409)
+            args["event_id"] = event_id
+        if route in {"chat.get-body", "chat.preview"}:
+            text, preview = await _body(
+                client, cast(str, args["event_id"]), config.max_response_bytes
+            )
+            return {"body": text} if route == "chat.get-body" else {"handle": handle, **preview}
+        if route == "chat.mark-read":
+            await client.request("chat.inbox.ack", args)
+            return {"status": "read", "handle": handle}
+        if route == "chat.progress":
+            recipient = args.pop("recipient", None)
+            cursor = args.pop("cursor", None)
+            status = await client.request("progress.status", {**args, "inspect": False})
+            rows = status.get("rows")
+            if not isinstance(rows, list):
+                raise ProviderError("invalid_provider_response")
+            if recipient is not None:
+                rows = [
+                    row
+                    for row in rows
+                    if isinstance(row, dict) and row.get("actor_id") == recipient
+                ]
+                if not rows:
+                    raise ProviderError("event_not_found", 404)
+            identity = sha256(
+                json.dumps([handle, recipient, rows], sort_keys=True).encode()
+            ).hexdigest()
+            offset = 0
+            if cursor is not None:
+                if not isinstance(cursor, str) or not re.fullmatch(
+                    r"[a-f0-9]{64}:[0-9]{1,6}", cursor
+                ):
+                    raise ProviderError("cursor_stale", 409)
+                scope, raw_offset = cursor.split(":")
+                offset = int(raw_offset)
+                if scope != identity or not 0 < offset < len(rows):
+                    raise ProviderError("cursor_stale", 409)
+            deliveries = await client.request("chat.deliveries", args)
+            from houmao_cccc.plugin import CcccPlugin
+
+            raw_attempts = deliveries.get("deliveries", [])
+            if not isinstance(raw_attempts, list):
+                raise ProviderError("invalid_provider_response")
+            attempts = [
+                CcccPlugin._project_delivery(item)
+                for item in raw_attempts
+                if isinstance(item, dict)
+                and (recipient is None or item.get("actor_id") == recipient)
+            ]
+            counts = {
+                stage: sum(
+                    isinstance(row, dict)
+                    and isinstance(row.get("milestones"), dict)
+                    and stage in cast(dict[str, JsonValue], row["milestones"])
+                    for row in rows
+                )
+                for stage in ("queued", "presented", "processed")
             }
-        return result
+            visible = rows[offset : offset + 20]
+            next_offset = offset + len(visible)
+            return {
+                "handle": handle,
+                "progress": {
+                    "recipient_count": len(rows),
+                    "counts": dict(counts),
+                    "recipients": visible,
+                    "next_cursor": identity + ":" + str(next_offset)
+                    if next_offset < len(rows)
+                    else None,
+                    "coverage": {
+                        "native": "available"
+                        if status.get("native_available") is True
+                        else "unavailable",
+                        "vendor": "complete"
+                        if status.get("vendor_complete") is True
+                        else "incomplete",
+                    },
+                },
+                "deliveries": list(attempts),
+                "has_more": None
+                if recipient is not None and deliveries.get("has_more")
+                else deliveries.get("has_more", False),
+            }
+        if route in {"chat.send", "chat.reply"}:
+            result = await client.request(route, args)
+            event = result.get("event")
+            if (
+                not isinstance(event, dict)
+                or not isinstance(event.get("id"), str)
+                or result.get("stored") is not True
+            ):
+                raise ProviderError("invalid_provider_response", outcome="unknown")
+            return {
+                "status": "stored",
+                "handle": await _handle(client, cast(str, event["id"])),
+                "operation_id": args["operation_id"],
+            }
+        if route == "chat.reconcile":
+            result = await client.request(route, args)
+            event_id = result.pop("event_id", None)
+            if isinstance(event_id, str):
+                result["handle"] = await _handle(client, event_id)
+            return result
+        if route in {"chat.inbox", "chat.history"}:
+            message_rows: list[JsonValue] = []
+            if route == "chat.inbox":
+                page = InboxPage.model_validate(await client.request("chat.inbox.list", args))
+                events: list[tuple[str, str]] = [(m.event_id, m.mode) for m in page.messages]
+                cursor = page.cursor
+            else:
+                if "cursor" in args:
+                    args["before_event_id"] = args.pop("cursor")
+                result = await client.request("chat.history", args)
+                messages = result.get("messages", [])
+                if not isinstance(messages, list):
+                    raise ProviderError("invalid_provider_response")
+                events = []
+                for message in messages:
+                    if not isinstance(message, dict):
+                        raise ProviderError("invalid_provider_response")
+                    data = message.get("data")
+                    event_id = message.get("id")
+                    if not isinstance(data, dict) or not isinstance(event_id, str):
+                        raise ProviderError("invalid_provider_response")
+                    events.append((event_id, str(data.get("message_mode", "send"))))
+                cursor = events[-1][0] if events and result.get("has_more") else None
+            for event_id, mode in events:
+                if mode == "mail":
+                    continue
+                _, preview = await _body(client, event_id, config.max_response_bytes)
+                message_rows.append({"handle": await _handle(client, event_id), **preview})
+            output: dict[str, JsonValue] = {"messages": message_rows, "next_cursor": cursor}
+            if route == "chat.inbox":
+                output["unread_count"] = page.unread_count
+            budget = args.get("max_bytes", config.max_response_bytes)
+            if (
+                type(budget) is not int
+                or len(json.dumps(output, ensure_ascii=False).encode()) > budget
+            ):
+                raise ProviderError("content_limit", 422)
+            return output
+        raise ProviderError("unsupported_operation", 422)
     finally:
         await client.aclose()

@@ -1,152 +1,102 @@
-"""Verify reproducible receiver preparation and private grant-export boundaries."""
+"""Verify stock-source identity and private read-only gateway preparation."""
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import ModuleType
+from typing import Any
 
-import httpx
 import pytest
 
 
 def _module(name: str) -> ModuleType:
-    """Load utility source for focused tooling tests without packaging it."""
-
+    """Load development utility source without putting it in the product wheel."""
     path = Path(__file__).resolve().parents[3] / "tools/cccc" / (name + ".py")
     spec = importlib.util.spec_from_file_location("cccc_tool_" + name, path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _git(root: Path, *arguments: str) -> str:
-    """Execute Git only against this test's disposable repository."""
-
-    return subprocess.check_output(["git", "-C", str(root), *arguments], text=True)
-
-
-def test_preparation_pins_patch_and_detects_tampering(tmp_path: Path) -> None:
-    """Reproduce new-file patches and reject reuse after source modification."""
-
-    module = _module("prepare_receiver")
-    repository = tmp_path / "upstream"
-    repository.mkdir()
-    _git(repository, "init", "-q")
-    (repository / "main.txt").write_text("original\n")
-    _git(repository, "add", ".")
-    _git(
-        repository,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.test",
-        "commit",
-        "-qm",
-        "fixture",
+def test_stock_source_identity_needs_no_receiver_manifest(tmp_path: Path) -> None:
+    """A stock checkout records its actual revision and local difference."""
+    module = _module("manage")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "stock.txt").write_text("stock source\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        check=True,
     )
-    revision = _git(repository, "rev-parse", "HEAD").strip()
-    (repository / "new.txt").write_text("new receiver\n")
-    _git(repository, "add", "new.txt")
-    patch = tmp_path / "receiver.patch"
-    patch.write_text(_git(repository, "diff", "--cached", "--binary"))
-    manifest = tmp_path / "upstream.json"
-    manifest.write_text(
-        json.dumps({"repository": str(repository), "revision": revision, "patches": [patch.name]})
-    )
-    output = tmp_path / "prepared"
-    report = module.prepare(output, manifest_path=manifest)
-    assert (output / "new.txt").read_text() == "new receiver\n"
-    assert module.prepare(output, manifest_path=manifest) == report
-    (output / "new.txt").write_text("tampered\n")
-    with pytest.raises(ValueError, match="Source or patch selection changed"):
-        module.prepare(output, manifest_path=manifest)
+    before = module._source_identity(tmp_path)
+    (tmp_path / "stock.txt").write_text("changed\n")
+    after = module._source_identity(tmp_path)
+    assert before["source_revision"] == after["source_revision"]
+    assert before["source_diff_sha256"] != after["source_diff_sha256"]
+    assert not any("receiver" in key for key in before)
 
 
-def test_preparation_rejects_checkout_output(tmp_path: Path) -> None:
-    """Keep prepared dependencies outside tracked source even for valid manifests."""
-
-    module = _module("prepare_receiver")
-    manifest = tmp_path / "upstream.json"
-    manifest.write_text(json.dumps({"repository": "unused", "revision": "a" * 40, "patches": []}))
-    with pytest.raises(ValueError, match="outside"):
-        module.prepare(module.PROJECT / "tmp/invalid-prepared", manifest_path=manifest)
-
-
-def test_export_is_private_and_contains_only_selected_binding(
+def test_stock_setup_reads_only_and_writes_private_new_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Export synthetic credentials privately and refuse accidental replacement."""
+    """Preparing an enrollment never provisions or changes native membership."""
+    module = _module("stock_setup")
+    calls: list[str] = []
 
-    module = _module("provision")
-    client_type = httpx.Client
-    calls = []
+    class Native:
+        """Expose only existing native Group and Actor inspection."""
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        """Return an explicitly selected synthetic Actor grant."""
+        def __init__(self, home: Path) -> None:
+            self.m_home: Path = home
 
-        assert request.url.path == "/api/v1/external-receiver/v2/grants"
-        calls.append(request)
-        return httpx.Response(
-            200,
-            json={
-                "ok": True,
-                "result": {
-                    "token": "synthetic-token",
-                    "group_id": "group",
-                    "actor_id": "actor",
-                    "actor_generation": "generation",
-                    "grant_id": "grant",
-                    "protocol_version": 2,
-                },
-            },
-        )
+        async def call(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+            calls.append(op)
+            return {
+                "group_show": {"group": {"generation": "gg"}},
+                "actor_list": {"actors": [{"id": "peer", "generation": "ag"}]},
+            }[op]
 
-    monkeypatch.setattr(
-        module.httpx,
-        "Client",
-        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
+        async def verify(self, *args: Any) -> None:
+            calls.append("verify")
+
+    monkeypatch.setattr(module, "NativeDaemon", Native)
+    output = tmp_path / "private" / "service.json"
+    args = argparse.Namespace(
+        cccc_home=tmp_path / "native",
+        state_dir=tmp_path / "state",
+        group="g",
+        actor=["owner=peer"],
+        output=output,
+        host="127.0.0.1",
+        port=8850,
     )
-    output = tmp_path / "grant.json"
-    result = module.provision("http://127.0.0.1:8849", "group", "actor", "owner", output)
-    assert "token" not in result
-    assert output.stat().st_mode & 0o777 == 0o600
+    asyncio.run(module.prepare(args))
+    document = json.loads(output.read_text())
     assert output.stat().st_uid == os.getuid()
-    assert json.loads(output.read_text())["agent_id"] == "owner"
-    with pytest.raises(ValueError, match="fresh private"):
-        module.provision("http://127.0.0.1:8849", "group", "actor", "owner", output)
-    assert len(calls) == 1
-
-
-def test_stock_grant_route_returns_compatibility_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Diagnose a stock service before publishing a private profile."""
-
-    module = _module("provision")
-    client_type = httpx.Client
-    monkeypatch.setattr(
-        module.httpx,
-        "Client",
-        lambda **kw: client_type(
-            transport=httpx.MockTransport(lambda _: httpx.Response(404)), **kw
-        ),
-    )
-    output = tmp_path / "grant.json"
-    with pytest.raises(module.IncompatibleReceiverError, match="external receiver v2"):
-        module.provision("http://127.0.0.1:8849", "group", "actor", "owner", output)
-    assert not output.exists()
-
-
-def test_remote_export_requires_explicit_operator_credential(tmp_path: Path) -> None:
-    """Never discover ambient remote administrative authentication."""
-
-    module = _module("provision")
-    with pytest.raises(ValueError, match="explicit operator"):
-        module.provision(
-            "https://cccc.example.test", "group", "actor", "owner", tmp_path / "grant.json"
-        )
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert document["bindings"][0]["agent_id"] == "owner"
+    assert document["bindings"][0]["actor_generation"] == "ag"
+    assert document["enrollments"] == []
+    assert calls == ["group_show", "actor_list", "verify"]
+    with pytest.raises(FileExistsError):
+        asyncio.run(module.prepare(args))
