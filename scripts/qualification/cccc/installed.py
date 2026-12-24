@@ -1,4 +1,4 @@
-"""Build and qualify independent wheels against an explicit stock CCCC binary."""
+"""Build and qualify the installed Houmao wheel against an explicit stock CCCC binary."""
 
 from __future__ import annotations
 
@@ -23,20 +23,19 @@ def main() -> int:
     try:
         if args.action == "prepare":
             wheelhouse.mkdir(parents=True, exist_ok=True)
-            for source in (project, project / "packages/houmao-cccc"):
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "build",
-                        "--wheel",
-                        "--outdir",
-                        str(wheelhouse),
-                        str(source),
-                    ],
-                    check=True,
-                    stdout=sys.stderr,
-                )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "build",
+                    "--wheel",
+                    "--outdir",
+                    str(wheelhouse),
+                    str(project),
+                ],
+                check=True,
+                stdout=sys.stderr,
+            )
             print(
                 json.dumps(
                     {
@@ -47,9 +46,8 @@ def main() -> int:
                 )
             )
             return 0
-        for pattern in ("houmao-*.whl", "houmao_cccc-*.whl"):
-            if len(list(wheelhouse.glob(pattern))) != 1:
-                raise ValueError("Setup requires exactly one wheel for each distribution")
+        if len(list(wheelhouse.glob("houmao-*.whl"))) != 1:
+            raise ValueError("Setup requires exactly one built Houmao wheel")
         if args.binary is None or not args.binary.is_file():
             raise ValueError("Select an existing unmodified stock CCCC binary")
         if subprocess.run(["docker", "info"], capture_output=True).returncode:

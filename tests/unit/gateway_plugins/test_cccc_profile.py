@@ -3,20 +3,18 @@
 import asyncio
 import json
 from importlib import import_module
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 
 @pytest.fixture
-def profile_modules(monkeypatch):
-    """Load the optional distribution without requiring installed metadata."""
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src")
-    )
+def profile_modules():
+    """Import the bundled CCCC standalone profile modules."""
+
     return SimpleNamespace(
-        direct=import_module("houmao_cccc.direct"), cli=import_module("houmao_cccc.cli")
+        direct=import_module("houmao_cccc.direct"),
+        cli=import_module("houmao_cccc.cli"),
     )
 
 

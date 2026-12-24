@@ -25,7 +25,7 @@ Generated lite Markdown contracts and skills own loop-local workflow semantics; 
 - Authorized `workspace`, `memory`, `skills`, and `mcp` mount reads, patches, and `publish`: `houmao-shared-routines->houmao-agent-files`.
 - Offline mailbox setup/repair/cleanup/export and `mailbox online` Stalwart JMAP bindings: `houmao-shared-routines->houmao-mailbox-mgr`.
 - Ordinary mail `status`/`list`/`read`/`peek`/`send`/`post`/`reply`/`mark`/`move`/`archive` and bounded notifier rounds: `houmao-shared-routines->houmao-agent-email-comms` and `houmao-shared-routines->houmao-process-emails-via-gateway`.
-- Gateway lifecycle, notifier/reminder services, web-entry, and optional plugins (`houmao-cccc`): `houmao-shared-routines->houmao-agent-gateway`.
+- Gateway lifecycle, notifier/reminder services, web-entry, and gateway plugins (`houmao-cccc`): `houmao-shared-routines->houmao-agent-gateway`.
 - Live peer/self `request`, `prompt`, `interrupt`, and mailbox handoff: `houmao-shared-routines->houmao-agent-messaging`.
 - Birth-time memo seeds and live `pages/` memory updates: `houmao-shared-routines->houmao-memory-mgr`.
 - Read-only liveness, `state`, logs, usage records, artifacts, and socket-qualified `tmux -S` inspection: `houmao-shared-routines->houmao-agent-inspect`.

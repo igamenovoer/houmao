@@ -364,9 +364,6 @@ def test_owned_web_cccc_offer_uses_the_same_owner_bound_native_conversation(
     endpoint, requests = controlled_messages_server
     runtime, backend = _runtime(tmp_path, dsh_executable, endpoint, monkeypatch, isolated_tmux)
     native_id = backend.state.web_identity["native_session_id"]
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[5] / "packages/houmao-cccc/src")
-    )
     implementation = importlib.import_module("houmao_cccc.plugin")
     plugin_root = tmp_path / "cccc-state"
     plugin_root.mkdir()

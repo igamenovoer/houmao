@@ -46,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
         description="Explicit chat and Mail through houmao-cccc-gateway. No agent gateway is required. Profiles provide no automatic notifications.",
         epilog="Example: houmao-cccc --profile researcher chat send --to reviewer --text 'Ready for review'",
     )
-    parser.add_argument("--version", action="version", version=version("houmao-cccc"))
+    parser.add_argument("--version", action="version", version=version("Houmao"))
     parser.add_argument("--profile", help="Enrolled private profile name")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument(

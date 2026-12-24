@@ -322,8 +322,6 @@ def test_cccc_owner_bound_offer_reaches_the_same_native_dsh_agent(
     runtime, backend = _gateway_runtime(
         tmp_path, dsh_executable, endpoint, monkeypatch, isolated_tmux
     )
-    source = Path(__file__).resolve().parents[4] / "packages/houmao-cccc/src"
-    monkeypatch.syspath_prepend(str(source))
     implementation = importlib.import_module("houmao_cccc.plugin")
     plugin_root = tmp_path / "cccc-state"
     plugin_root.mkdir()

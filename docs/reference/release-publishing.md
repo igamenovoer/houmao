@@ -109,6 +109,7 @@ Release artifacts are intentionally constrained to the package release surface.
 The wheel and sdist are expected to include:
 
 - `src/houmao`
+- `src/houmao_cccc`
 - `README.md`
 - `LICENSE`
 - `NOTICE`

@@ -35,11 +35,9 @@ from houmao.gateway.plugins import (
 
 
 @pytest.fixture
-def implementation(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Import optional source only within the focused unit-test fixture."""
+def implementation() -> Any:
+    """Import the bundled CCCC plugin implementation for unit tests."""
 
-    source = Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src"
-    monkeypatch.syspath_prepend(str(source))
     return importlib.import_module("houmao_cccc.plugin")
 
 

@@ -22,11 +22,8 @@ from houmao.srv_ctrl.commands.main import cli
 
 @pytest.fixture
 def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Load optional metadata in the actual CLI and supply two independently scoped endpoints."""
+    """Load bundled CCCC command metadata in the CLI with two independently scoped endpoints."""
 
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src")
-    )
     contribution = import_module("houmao_cccc.managed").commands
     inventory = SimpleNamespace(contributions={"cccc": contribution})
     monkeypatch.setattr(plugin_commands, "installed_commands", lambda _: inventory)

@@ -4,11 +4,12 @@
 Classify every new file by purpose before placing it: `distro` (part of the released product), `CI` (quality control for production code), `utility` (development, testing, migration, or operational tooling), or `temp` (disposable state for a one-off test or experiment). Place it in the matching location below; this map is the single reference for path-to-purpose decisions.
 
 - `src/houmao/` (`distro`): core runtime code — CLI entrypoints, launch/runtime logic, and CAO integration, plus stable reusable infrastructure maintained as supported package code.
+- `src/houmao_cccc/` (`distro`): bundled CCCC integration (`houmao-cccc`, `houmao-cccc-gateway`, and the `cccc` gateway plugin and managed command entry points), packaged inside the core `Houmao` wheel and sdist. It imports only supported public `houmao.gateway` interfaces, and `src/houmao/` must never import `houmao_cccc` directly.
 - `tests/` (`CI`): the pytest suite, split by intent — `tests/unit/` fast hermetic tests, `tests/integration/` multi-component or external dependency tests, `tests/workflow/` end-to-end workflow suites, `tests/manual/` non-CI manual scripts, `tests/instructional/` agent-driven live verification bundles organized under `tests/instructional/<case-slug>/` (indexed by `tests/instructional/README.md`), and `tests/fixtures/` shared fixtures and auth bundles. Production modules must remain independent of test-only trees.
 - `scripts/` (`utility`): automation and helper CLIs, grouped in purpose-specific subdirectories (`agents/`, `demo/`, `explore/`, `openspec/`, `parity/`, `qualification/`).
 - `tools/` (`utility`): development and operational tooling such as `tools/terminal_record/`.
 - `apps/` (standalone, not packaged): developer applications outside the Houmao Python package (for example `apps/ag-ui-workbench/`); each app owns its JavaScript dependencies, lockfile, build scripts, and tests. Do not add `apps/` to Python package include rules or runtime imports.
-- `packages/` (`distro`): independently installed optional distributions, including `packages/houmao-cccc/`. Each owns its package metadata and imports only supported public Houmao interfaces. Core wheel/sdist inventories continue to include only `src/houmao/`.
+- `packages/` (`distro`): reserved for independently installed optional third-party-style distributions when present; each owns its package metadata and imports only supported public Houmao interfaces. Core wheel/sdist inventories include `src/houmao/` and `src/houmao_cccc/`.
 - `docs/`: reference and migration documentation.
 - `openspec/`: spec-driven change artifacts (`specs/`, `changes/`).
 - `examples/`: example deployments such as `examples/writer-team/`.

@@ -21,7 +21,7 @@ metadata:
 3. **Execute the matching CLI or HTTP surface**:
    - Use `control prompt` or `control interrupt` for native control. Use `gateway send-keys` and `gateway tui {state|history|watch|note-prompt}` for specialized terminal operations.
    - **Mode-specific control HTTP** (see [../references/http-surface.md](../references/http-surface.md)): `headless` (`/v1/control/headless/{state,next-prompt-session}`), `service` (`/v1/control/service/{state,requests/{request_id}}`), `web` (`/v1/control/web/{state,history}`), and `tui` (`/v1/control/tui/{state,history,note-prompt}`).
-   - With the optional wheel installed, use `houmao-mgr agents self chat` for ordinary conversation and `agents self cccc-mail` for deferred correspondence. Choose a Group with `--instance NAME` on either group.
+   - With a configured CCCC gateway instance, use `houmao-mgr agents self chat` for ordinary conversation and `agents self cccc-mail` for deferred correspondence (bundled in the core `Houmao` package alongside `houmao-cccc` and `houmao-cccc-gateway`). Choose a Group with `--instance NAME` on either group.
 4. **Route signed custom JSON calls or mounts** to `houmao-shared-routines->houmao-agent-access->request()` and `houmao-shared-routines->houmao-agent-files`, and `/v1/email/*` to `houmao-shared-routines->houmao-agent-email-comms`.
 
 If the request does not map cleanly to these steps, use the native planning tool to build a step-by-step plan from [../references/http-surface.md](../references/http-surface.md) and the user request, then execute the plan.

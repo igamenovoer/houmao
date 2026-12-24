@@ -1,6 +1,6 @@
 # Deploy the Stock CCCC Gateway
 
-Run the service under the trusted CCCC account. Select an absolute native home and a new private state directory. Startup accepts CLI settings alone or a strict YAML mapping. Explicit CLI fields override YAML fields. Repeated `--admin-key` arguments replace the YAML `admin_keys` list.
+Install `houmao` (`uv tool install houmao`) to obtain `houmao-cccc-gateway`, `houmao-cccc`, and the bundled `cccc` agent gateway plugin in one environment. Run the service under the trusted CCCC account. Select an absolute native home and a new private state directory. Startup accepts CLI settings alone or a strict YAML mapping. Explicit CLI fields override YAML fields. Repeated `--admin-key` arguments replace the YAML `admin_keys` list.
 
 ```yaml
 cccc_home: /absolute/private/cccc
@@ -31,7 +31,7 @@ A restart preserves the recorded roster. Repeated seeds never restore removed ke
 
 The generated `<state_dir>/service.json` contains effective settings and public service identity. Distribute the intended endpoint, service ID and public signing key through a trusted channel. The snapshot is output only. Editing it has no live effect. SQLite retains the private signer, access records and coordination history. Keep the state directory, SQLite sidecars and backups private.
 
-Use the [remote administration guide](../../packages/houmao-cccc/README.md) to create bindings for existing passive Actors, enroll client public keys and import descriptors with matching local signers. Each mutation requires the current `expected_revision`. Inspect state after a lost response before deciding whether to retry. Binding creation verifies native generations and captures the initial history boundary. Retirement disables dependent enrollments. Restoring the same owner and native registration preserves history and requires fresh enrollments.
+Use the [remote administration guide](../../docs/reference/gateway/cccc.md#live-administration-and-enrollment) to create bindings for existing passive Actors, enroll client public keys and import descriptors with matching local signers. Each mutation requires the current `expected_revision`. Inspect state after a lost response before deciding whether to retry. Binding creation verifies native generations and captures the initial history boundary. Retirement disables dependent enrollments. Restoring the same owner and native registration preserves history and requires fresh enrollments.
 
 Deploy verified HTTPS for remote clients and retain the configured base path. Numeric loopback HTTP also requires signed Actor requests. CCCC administration, Group creation and passive Actor creation remain the native operator's responsibility. Keep the private socket, native home and Web listener inaccessible to client accounts. Standalone profiles need only their selected endpoint, public descriptor and private local signing credential. Managed plugins need separate managed enrollments. Give recovery operators only reviewed recovery grants.
 

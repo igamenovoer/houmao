@@ -13,9 +13,9 @@ HOUMAO_CCCC_STOCK_BINARY=/absolute/path/to/cccc \
 
 This suite verifies passive Actors, exact native messaging and replies, live streams, Mail cursors, lifecycle and recreation, plus 99 independent ACKs and processing reports. The broadcast case restores service state and verifies one native linked reply with no extra chat. Native checks establish daemon behavior. HTTP authentication has its own integration tests.
 
-## Qualify Independent Wheels
+## Qualify Installed Wheel
 
-The runner builds core and optional wheels and installs them in an isolated target. Docker clients use this target and a read-only mount of the managed Python environment for dependencies. The daemon and gateway run on the trusted host. The client containers receive no native socket or daemon installation.
+The runner builds the `Houmao` wheel (which bundles `houmao` and `houmao_cccc`) and installs it in an isolated target. Docker clients use this target and a read-only mount of the managed Python environment for dependencies. The daemon and gateway run on the trusted host. The client containers receive no native socket or daemon installation.
 
 ```bash
 pixi run python scripts/qualification/cccc/installed.py prepare \

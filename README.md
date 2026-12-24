@@ -59,7 +59,7 @@ The normal experience stays conversational: your CLI agent reads Houmao's skills
 **Prerequisites:** Python 3.11+ with [`uv`](https://docs.astral.sh/uv/), tmux 3.3a or later, and Linux or macOS. The preferred skill installer also needs `npx`. Local managed sessions use tmux-backed supervision across your default server, a shared Houmao server, or isolated sockets.
 
 ```bash
-# 1. Install the CLI: `houmao-mgr --version` should print a version after this
+# 1. Install the CLIs (`houmao-mgr`, `houmao-passive-server`, `houmao-cccc`, `houmao-cccc-gateway`)
 uv tool install houmao
 
 # 2. Verify tmux is version 3.3a or later
@@ -176,7 +176,7 @@ For example, use `$houmao-admin-entrypoint agent-access help` for gateway permis
 | Subsystem | Description | Docs |
 |---|---|---|
 | Gateway and Access Policy | Per-agent FastAPI sidecar for request queues, state, reminders, SSHSIG/PyCasbin permissions, versioned skill/MCP edits, AG-UI routes, Web dashboard, and plugins | [Gateway Reference](docs/reference/gateway/index.md), [Authorization Policy](docs/reference/gateway/operations/authorization-policy.md) |
-| Mailbox and CCCC | Independent offline filesystem and online Stalwart JMAP bindings, plus optional `houmao-cccc` Actor chat and deferred mail | [Mailbox Reference](docs/reference/mailbox/index.md), [CCCC Integration](docs/reference/gateway/cccc.md) |
+| Mailbox and CCCC | Independent offline filesystem and online Stalwart JMAP bindings, plus bundled CCCC (`houmao-cccc`, `houmao-cccc-gateway`) Actor chat and deferred mail | [Mailbox Reference](docs/reference/mailbox/index.md), [CCCC Integration](docs/reference/gateway/cccc.md) |
 | Run Modes and Execution Owners | `tui`, `headless`, `service`, and `web` sessions across `local`, `sudo`, `ssh`, and `docker` execution contexts and configurable tmux servers | [Session Lifecycle](docs/reference/run-phase/session-lifecycle.md), [Execution Contexts](docs/reference/run-phase/execution-contexts.md) |
 | TUI and Hook Tracking | Shadow terminal state machine, CLI hook observation channel, detectors, and replay engine | [TUI Tracking Reference](docs/reference/tui-tracking/state-model.md) |
 | Usage and Native Refresh | Normalized per-turn usage ledgers and non-restarting native skill/MCP freshness inspection and refresh | [Usage Records](docs/reference/run-phase/usage-records.md), [Native Refresh](docs/reference/gateway/operations/native-refresh.md) |

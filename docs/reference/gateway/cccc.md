@@ -1,6 +1,8 @@
 # CCCC Chat and Deferred Mail
 
-The optional `houmao-cccc` wheel supplies a shared `houmao-cccc-gateway` service and two clients. Run the service in CCCC's trusted domain. Its private Unix socket connection reaches an unmodified CCCC daemon. Each enrolled client has a fixed Group, Actor and registration generation. The service authenticates and authorizes every operation.
+The core `Houmao` distribution bundles the `houmao-cccc-gateway` service, the `houmao-cccc` standalone client, and the `cccc` agent gateway plugin (`uv tool install houmao` installs all four CLIs and plugin entry points in one shared environment). Installation alone starts nothing and leaves CCCC inactive unless explicitly configured. Run the service in CCCC's trusted domain. Its private Unix socket connection reaches an unmodified CCCC daemon. Each enrolled client has a fixed Group, Actor and registration generation. The service authenticates and authorizes every operation.
+
+If you upgrade an environment that previously installed the retired standalone `houmao-cccc` package alongside `houmao`, uninstall `houmao-cccc` (`pip uninstall houmao-cccc`) or run `uv tool install --reinstall houmao` so only the bundled `Houmao` entry points remain registered.
 
 ## Managed Commands
 
@@ -35,7 +37,9 @@ Managed calls require a live owning agent gateway and verified caller proof. An 
 
 ## Standalone Profiles
 
-An independently launched agent or script can use `houmao-cccc --profile NAME` without an agent gateway. The profile selects the shared service endpoint, expected registration and private credential reference. An operator enrolls this client separately. [Profile Setup](../../../packages/houmao-cccc/README.md#standalone-profiles)
+An independently launched agent or script can use `houmao-cccc --profile NAME` without an agent gateway. The profile selects the shared service endpoint, expected registration and private credential reference. An operator enrolls this client separately. See [Live Administration and Enrollment](#live-administration-and-enrollment).
+
+Profiles live in `$XDG_CONFIG_HOME/houmao/cccc/profiles/NAME.json`, defaulting to `~/.config/houmao/cccc/profiles/NAME.json`. An explicit `HOUMAO_CCCC_PROFILE_DIR` selects another directory. Use owner-private files. A schema-version 2 profile contains `agent_id`, `endpoint`, `service_id`, `binding_id`, `group_id`, `group_generation`, `actor_id`, `actor_generation` and an absolute `credential_ref`. The referenced private JSON contains the enrollment and signing credential exported for that same binding. Keep native CCCC credentials and socket paths out of profiles.
 
 ```bash
 houmao-cccc --profile researcher chat members
@@ -134,7 +138,7 @@ The table uses paths relative to `<base_path>/v1/cccc/admin`. Every row uses the
 | PUT | `/clients/{id}/key` | Replace OpenSSH `public_key` and return a public descriptor |
 | DELETE | `/clients/{id}` | Revoke enrollment and retain identity history |
 
-List responses contain `items`, the current `revision` and optional `next_cursor`. Supply that opaque value as `cursor` for another page. The default `limit` is 50, with a range of 1 through 100. A changed revision requires a new listing. Status and writes report `mode` and `revision`. Counts and lists include retired bindings and revoked clients. Select fresh IDs for new bindings and enrollments. A previously used client key cannot be reassigned. Client enrollment and rotation return a public descriptor containing service ID and public key, binding and generations, enrollment ID, principal, client type, grants and key fingerprint. Import it with the matching local signer and explicitly selected service and binding. The service never distributes a client signing secret. See [client key preparation](../../../packages/houmao-cccc/README.md#live-administration-and-enrollment).
+List responses contain `items`, the current `revision` and optional `next_cursor`. Supply that opaque value as `cursor` for another page. The default `limit` is 50, with a range of 1 through 100. A changed revision requires a new listing. Status and writes report `mode` and `revision`. Counts and lists include retired bindings and revoked clients. Select fresh IDs for new bindings and enrollments. A previously used client key cannot be reassigned. Client enrollment and rotation return a public descriptor containing service ID and public key, binding and generations, enrollment ID, principal, client type, grants and key fingerprint. Import it with the matching local signer and explicitly selected service and binding. The service never distributes a client signing secret. See [Live Administration and Enrollment](#live-administration-and-enrollment).
 
 Each committed mutation advances the access revision and appends a sanitized audit record atomically. Admin changes also advance the roster revision. Client traffic does not compete for the access revision. A stale writer receives a conflict and has no partial effect. Inspect the affected resource and revision after a lost response. Retrying requires a fresh decision against current state.
 
@@ -149,3 +153,36 @@ Each committed mutation advances the access revision and appends a sanitized aud
 | 503 | Required durable authority or upstream state is unavailable |
 
 Unauthorized reads expose no administrator, client, binding or grant list. Public responses, errors, audit records and diagnostics omit private signing keys, private paths, reusable proofs and message bodies. Only an authorized admin key list exposes roster members. A client read remains limited to its enrolled registration and exact grants in both admin modes.
+
+## Live Administration and Enrollment
+
+Administration uses the selected endpoint and public service pin obtained through a trusted operator channel. Numeric loopback HTTP and verified remote HTTPS are supported, and redirects fail. The administrative CLI needs no service files or native CCCC access. A signer file is a private local JSON object containing `private_key`, generated by the same local key command used for clients.
+
+```bash
+houmao-cccc key generate --output "$PWD/admin-signer.json"
+ADMIN_PUBLIC_KEY=$(houmao-cccc key export --signer "$PWD/admin-signer.json" | jq -er .public_key)
+REVISION=$(houmao-cccc-gateway admin --endpoint "$ENDPOINT" --service-id "$SERVICE_ID" --service-public-key "$SERVICE_KEY" status | jq -er .revision)
+houmao-cccc-gateway admin --endpoint "$ENDPOINT" --service-id "$SERVICE_ID" --service-public-key "$SERVICE_KEY" --signer "$PWD/admin-signer.json" keys add --first --principal administrator --public-key "$ADMIN_PUBLIC_KEY" --expected-revision "$REVISION"
+```
+
+Omit `--signer` for unsigned calls while open. After first registration, review the existing clients and their grants with `clients list`. Use `--signer` for every keyed request and `--ca-bundle PATH` for a private HTTPS trust root. Every write requires the current `--expected-revision`. A conflict requires inspecting status and the affected resource before deciding on another write. A lost response has the same inspection requirement.
+
+`keys list`, `keys add` and `keys remove ID` manage administrators. `bindings list`, `bindings create --data PATH` and `bindings retire ID` manage bindings. `clients list`, `clients enroll --data PATH`, `clients permissions ID --action ACTION`, `clients rotate ID --public-key OPENSSH` and `clients revoke ID` manage client access. List commands accept `--cursor` and `--limit`. Permission replacement accepts repeatable `--action` and replaces the complete grant set. Omitting it removes every grant. Each write also needs `--expected-revision N`.
+
+A binding creation document contains `binding_id`, `agent_id` (the Houmao owner), `group_id` and `actor_id`. Optional `group_generation` and `actor_generation` assert expected generations. CCCC must already contain an eligible passive Actor. Binding creation never provisions native membership. Retirement disables dependent access while preserving coordination history. Reactivating the same owner and registration retains its observation boundary and needs fresh client enrollment.
+
+A client enrollment document contains `enrollment_id`, `principal_id`, `client_type`, `binding_id`, an OpenSSH `public_key` and an explicit `actions` list. Generate the client signer on the client host, send its public key to an authorized administrator and return the resulting public descriptor to the client. Rotation retains principal, type, binding and receipt identity. Revocation retains enrollment history. Neither client enrollment nor an ordinary profile command creates admin membership.
+
+The shared catalog in `service_protocol.actions_for()` defines valid grants. Common chat grants include `binding`, `capabilities`, `members`, `chat.history`, `chat.send`, `chat.reply`, `chat.reconcile`, `chat.retry`, `chat.deliveries`, `chat.inbox.status`, `chat.inbox.list`, `chat.inbox.details`, `chat.inbox.ack`, `progress.status` and `progress.inspect`. Mail grants include `mail.send`, `mail.reply`, `mail.peek`, `mail.cursor`, `mail.history`, `mail.read` and `mail.read-receipts`. Managed clients alone may receive `lease.acquire`, `lease.renew`, `lease.release`, `lease.notice.next`, `lease.outcome`, `lease.stream`, `chat.notice.start`, `chat.notice.settle` and `progress.observations`. Standalone clients alone may receive `chat.handle` and `mail.handle`. Recovery operators alone may receive `mail.recover`. Every operation still needs its exact grant.
+
+```bash
+houmao-cccc key generate --output "$PWD/client-signer.json"
+houmao-cccc key export --signer "$PWD/client-signer.json"
+# The administrator enrolls that public key and returns the .descriptor object as descriptor.json.
+houmao-cccc credential import --signer "$PWD/client-signer.json" --descriptor descriptor.json --endpoint "$ENDPOINT" --service-id "$SERVICE_ID" --service-public-key "$SERVICE_KEY" --binding-id "$BINDING_ID" --output "$PWD/credential.json" --profile-output "$PWD/researcher.json"
+HOUMAO_CCCC_PROFILE_DIR="$PWD" houmao-cccc --profile researcher binding
+```
+
+Descriptor import checks the intended service ID, service public key, binding ID and matching local signer before creating private files. It can create a standalone or recovery operator profile with `--profile-output`. Omit that option when preparing a managed credential. Point the managed plugin's credential reference to the resulting private credential and supply its matching public binding configuration.
+
+Access changes take effect on the running service. A superseded client key loses outstanding proofs and subscriptions. Withdrawn grants cannot authorize a later handoff or stream disclosure. Other enrollments retain their access, including peers on the same Actor. Reconcile existing operation receipts with the current key and grants. An uncertain native action needs operator reconciliation under its original operation ID. The separate gateway `--recover` operation requires an enrolled recovery operator credential and `mail.recover`.

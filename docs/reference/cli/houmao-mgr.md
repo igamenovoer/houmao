@@ -6,7 +6,7 @@ Houmao manager CLI for local projects and managed-agent workflows.
 
 ## Managed Operation Discovery
 
-Use `houmao-mgr agents self --help` offline and `houmao-mgr agents self capabilities` inside the selected runtime. The optional CCCC distribution adds live Actor chat, read-only operation reconciliation, and deferred Mail. Host lifecycle and retained policy use the manager. Live managed operations use the selected gateway. Only explicit `--no-gateway` sessions have same-host one-off control and email. [Gateway Lifecycle](../gateway/operations/lifecycle.md)
+Use `houmao-mgr agents self --help` offline and `houmao-mgr agents self capabilities` inside the selected runtime. The bundled CCCC integration adds live Actor chat, read-only operation reconciliation, and deferred Mail when configured on a gateway (and also ships `houmao-cccc` and `houmao-cccc-gateway`). Host lifecycle and retained policy use the manager. Live managed operations use the selected gateway. Only explicit `--no-gateway` sessions have same-host one-off control and email. [Gateway Lifecycle](../gateway/operations/lifecycle.md)
 
 | Intent | Canonical command | HTTP |
 | --- | --- | --- |

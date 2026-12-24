@@ -473,7 +473,7 @@ def test_documented_grants_match_client_type_catalog() -> None:
     import re
     from houmao_cccc.service_protocol import actions_for
 
-    guide = Path(__file__).parents[3] / "packages/houmao-cccc/README.md"
+    guide = Path(__file__).parents[3] / "docs/reference/gateway/cccc.md"
     paragraph = next(
         line for line in guide.read_text().splitlines() if line.startswith("The shared catalog")
     )

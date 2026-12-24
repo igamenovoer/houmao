@@ -1,6 +1,6 @@
 """Qualify installed clients across OS users and a TLS container boundary.
 
-These tests require an explicit stock binary, Docker and locally built wheels.
+These tests require an explicit stock binary, Docker and a locally built Houmao wheel.
 They start only owned processes and use disposable project-local state.
 """
 
@@ -90,15 +90,13 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
     wheelhouse = Path(
         os.environ.get("HOUMAO_CCCC_WHEELHOUSE", str(PROJECT / "tmp/cccc-gateway-dist"))
     )
-    wheels = sorted(wheelhouse.glob("houmao_cccc-*.whl"))
     core_wheels = sorted(wheelhouse.glob("houmao-*.whl"))
     if (
         not binary
-        or not wheels
         or not core_wheels
         or subprocess.run(["docker", "info"], capture_output=True).returncode
     ):
-        pytest.skip("Requires explicit stock binary, built optional wheel and Docker")
+        pytest.skip("Requires explicit stock binary, built Houmao wheel and Docker")
     root = Path(tempfile.mkdtemp(prefix="deployment-", dir=PROJECT / "tmp/cccc-stock"))
     root.chmod(0o755)
     provider = StockProvider(Path(binary), PROJECT / "tmp/cccc-stock")
@@ -183,7 +181,7 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
             )
             + ")\n"
         )
-        # Install the released wheel into a private client target without using its source package.
+        # Install the single released Houmao wheel into a private client target without using source imports.
         target = root / "installed"
         subprocess.run(
             [
@@ -195,7 +193,6 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
                 "--target",
                 str(target),
                 str(core_wheels[-1]),
-                str(wheels[-1]),
             ],
             # Share only the installed code with the second account, even under a private umask.
             umask=0o022,
@@ -203,7 +200,12 @@ def test_installed_profile_crosses_trusted_boundary(remote: bool) -> None:
             capture_output=True,
         )
 
-        for executable in ("houmao-cccc", "houmao-cccc-gateway"):
+        for executable in (
+            "houmao-mgr",
+            "houmao-passive-server",
+            "houmao-cccc",
+            "houmao-cccc-gateway",
+        ):
             help_result = subprocess.run(
                 [sys.executable, str(target / "bin" / executable), "--help"],
                 cwd=root,

@@ -15,11 +15,9 @@ import pytest
 
 
 @pytest.fixture
-def modules(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Load optional source explicitly for hermetic unit checks only."""
+def modules() -> SimpleNamespace:
+    """Import bundled CCCC modules for hermetic unit checks."""
 
-    source = Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src"
-    monkeypatch.syspath_prepend(str(source))
     return SimpleNamespace(
         configuration=importlib.import_module("houmao_cccc.configuration"),
         client=importlib.import_module("houmao_cccc.client"),

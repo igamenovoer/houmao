@@ -44,6 +44,14 @@ dependencies = [
 [project.scripts]
 houmao-mgr = "houmao.srv_ctrl.cli:main"
 houmao-passive-server = "houmao.passive_server.cli:main"
+houmao-cccc = "houmao_cccc.cli:main"
+houmao-cccc-gateway = "houmao_cccc.server:main"
+
+[project.entry-points."houmao.gateway_plugins"]
+cccc = "houmao_cccc.definition:definition"
+
+[project.entry-points."houmao.managed_commands"]
+cccc = "houmao_cccc.managed:commands"
 
 [project.urls]
 Homepage = "https://github.com/igamenovoer/houmao"
@@ -70,14 +78,14 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/houmao"]
-only-include = ["src/houmao"]
+packages = ["src/houmao", "src/houmao_cccc"]
+only-include = ["src/houmao", "src/houmao_cccc"]
 
 [tool.hatch.build.targets.wheel.sources]
 "src" = ""
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src/houmao", "README.md", "LICENSE", "NOTICE", "pyproject.toml"]
+only-include = ["src/houmao", "src/houmao_cccc", "README.md", "LICENSE", "NOTICE", "pyproject.toml"]
 exclude = [
   "tests/**",
   "scripts/**",
@@ -113,7 +121,6 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [tool.pixi.pypi-dependencies]
 houmao = { path = ".", editable = true }
-houmao-cccc = { path = "packages/houmao-cccc", editable = true }
 av = ">=17.0.0,<18"
 build = ">=1.3.0,<2"
 httpx = ">=0.28.1,<0.29"
@@ -146,9 +153,9 @@ ruff = ">=0.15.0,<0.16"
 asciinema = { cmd = "./extern/orphan/bin/asciinema-$(uname -m)-unknown-linux-gnu", description = "Run the locally downloaded asciinema standalone binary for the host architecture" }
 docs-build = { cmd = "mkdocs build --strict", description = "Build the MkDocs documentation site" }
 docs-serve = { cmd = "mkdocs serve --dev-addr 127.0.0.1:8000", description = "Serve the MkDocs documentation site locally" }
-format = { cmd = "ruff format src tests docs scripts packages/houmao-cccc/src", description = "Format runtime source, optional distributions, tests, docs, and scripts" }
-lint = { cmd = "ruff check src tests docs scripts packages/houmao-cccc/src", description = "Run Ruff lint checks" }
-typecheck = { cmd = "mypy src packages/houmao-cccc/src", description = "Run strict mypy checks" }
+format = { cmd = "ruff format src tests docs scripts", description = "Format runtime source, tests, docs, and scripts" }
+lint = { cmd = "ruff check src tests docs scripts", description = "Run Ruff lint checks" }
+typecheck = { cmd = "mypy src", description = "Run strict mypy checks" }
 test = { cmd = "workers=$(python -c 'import os; print(max(1, (os.cpu_count() or 2) // 2))'); python -m pytest tests/unit -n \"$workers\"", description = "Run destination unit tests in parallel using half the available CPU cores" }
 test-runtime = { cmd = "python -m pytest tests/unit/agents tests/unit/cao", description = "Run runtime-focused unit suites" }
 check-system-skill-versions = { cmd = "python scripts/check_system_skill_versions.py", description = "Check public system-skill frontmatter against the project version" }

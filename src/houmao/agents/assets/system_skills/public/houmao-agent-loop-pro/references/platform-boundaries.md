@@ -26,7 +26,7 @@ Use this reference whenever generated pro loops interact with Houmao platform me
 - `houmao-shared-routines->houmao-mailbox-mgr`: offline mailbox provisioning/repair/cleanup/export and `agents single|self mailbox online` Stalwart JMAP bindings.
 - `houmao-shared-routines->houmao-agent-email-comms` and `houmao-shared-routines->houmao-process-emails-via-gateway`: ordinary mail `status`/`list`/`read`/`peek`/`send`/`post`/`reply`/`mark`/`move`/`archive` and bounded gateway notifier rounds.
 - `houmao-shared-routines->houmao-agent-messaging`: live peer/self `request`, `prompt`, `interrupt`, and mailbox handoff routing.
-- `houmao-shared-routines->houmao-agent-gateway`: gateway lifecycle, notifier/reminder services, web-entry/dashboard, `open-browser`, and optional gateway plugins such as `houmao-cccc`.
+- `houmao-shared-routines->houmao-agent-gateway`: gateway lifecycle, notifier/reminder services, web-entry/dashboard, `open-browser`, and gateway plugins such as `houmao-cccc`.
 - `houmao-shared-routines->houmao-adv-usage-pattern`: multi-agent gateway/mailbox loop patterns and managed CCCC chat coordination.
 - `houmao-shared-routines->houmao-memory-mgr`: birth-time memo seeds and live `pages/` memory operations.
 - `houmao-shared-routines->houmao-agent-inspect`: read-only liveness, `state` (`headless`, `service`, `tui`, `web`), logs, usage records, artifacts, and socket-qualified `tmux -S` inspection.

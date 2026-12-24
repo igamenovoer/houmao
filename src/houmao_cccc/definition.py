@@ -1,4 +1,4 @@
-"""Independently installed CCCC integration for the public Houmao gateway SDK."""
+"""Bundled CCCC integration for the public Houmao gateway SDK."""
 
 from houmao.gateway.plugins import PluginCredentialReader, PluginDefinition
 from houmao_cccc.client import ProviderClient

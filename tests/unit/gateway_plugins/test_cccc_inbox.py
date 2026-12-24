@@ -6,7 +6,6 @@ import asyncio
 from hashlib import md5
 import importlib
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,12 +15,9 @@ import pytest
 
 
 @pytest.fixture
-def implementation(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Import the separately installed plugin source for the route contract tests."""
+def implementation() -> Any:
+    """Import the bundled CCCC inbox route module."""
 
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[3] / "packages/houmao-cccc/src")
-    )
     return importlib.import_module("houmao_cccc.inbox")
 
 

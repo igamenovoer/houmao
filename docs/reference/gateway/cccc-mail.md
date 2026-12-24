@@ -33,7 +33,7 @@ Use the original caller and operation ID to inspect the retained receipt. A conf
 
 If reconciliation cannot establish the outcome, an operator with separate recovery authority must verify the current boundary and prove that the original request cannot still execute before releasing the reservation. This recovery operation reads and records its decision without advancing Mail. The original operation remains unknown. Only a fresh operation ID can consume again.
 
-The service stores metadata and receipts privately. CCCC stores the original bodies and native cursor. Losing service state does not recreate authoritative Houmao receipts from native history. Preserve both stores during backup and recovery. [Service Deployment and Client Profiles](../../../packages/houmao-cccc/README.md)
+The service stores metadata and receipts privately. CCCC stores the original bodies and native cursor. Losing service state does not recreate authoritative Houmao receipts from native history. Preserve both stores during backup and recovery. [Service Deployment and Client Profiles](cccc.md#live-administration-and-enrollment)
 ## Recover an Interrupted Read
 
 After `mail receipt OP` or `cccc-mail receipt OP` returns `unknown`, inspect `expected_cursor`, `selected_through` and `current_cursor` if available. The selected boundary records the service's intent. A competing native reader may have advanced the cursor beyond that selection. Keep the registration blocked while the original request could still run.
