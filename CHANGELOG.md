@@ -4,6 +4,26 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.3.1] - 2026-12-24
+
+### Fixed
+
+- **Single-wheel packaging for `houmao-cccc` and `houmao-cccc-gateway`.** Moved `houmao_cccc` from the retired `packages/houmao-cccc/` distribution into `src/houmao_cccc/` inside the core `Houmao` wheel and source distribution. Running `uv tool install houmao` now installs all four executables (`houmao-mgr`, `houmao-passive-server`, `houmao-cccc`, `houmao-cccc-gateway`) alongside the `cccc` gateway plugin (`houmao.gateway_plugins`) and managed command (`houmao.managed_commands`) entry points in one environment without a second wheel or additional third-party dependencies. [CCCC Gateway Integration](https://igamenovoer.github.io/houmao/reference/gateway/cccc/) · [Gateway Plugins](https://igamenovoer.github.io/houmao/reference/gateway/plugins/)
+
+### Changed
+
+- **Preserved one-way plugin isolation and passive-until-configured startup.** Kept `src/houmao/` free of direct `houmao_cccc` imports and restricted `src/houmao_cccc/` to public `houmao.gateway` interfaces, backed by AST boundary unit tests. Unconfigured gateways still skip importing `houmao_cccc` and open no CCCC connection, while independent third-party plugin wheels remain supported. Consolidated unique CCCC operator reference material (profile JSON schema, client key generation, credential import, and per-client-type grant catalog) into `docs/reference/gateway/cccc.md` and updated CCCC qualification scripts, integration tests, docs, and active public system skills for single-wheel installation.
+- **Upgrade note for environments with a prior standalone `houmao-cccc` wheel.** If an environment still has an older standalone `houmao-cccc` distribution installed alongside `Houmao 3.3.1`, plugin discovery rejects the duplicate `cccc` entry point with `implementation_ambiguous`. Remove the retired standalone wheel (`pip uninstall houmao-cccc` or `uv tool install --reinstall houmao`) during upgrade.
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.3.1'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.3.1
+```
+
+[Compare v3.3.0 and v3.3.1](https://github.com/igamenovoer/houmao/compare/v3.3.0...v3.3.1)
+
 ## [3.3.0] - 2026-12-23
 
 ### Added
