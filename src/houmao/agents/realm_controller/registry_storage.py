@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1156,16 +1156,25 @@ def _managed_agent_record_lock(
     path = directory / f"{normalized}.lock"
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+@contextmanager
+def _removal_record_lock(agent_id: str) -> Iterator[None]:
+    """Report a busy record to removal callers without waiting for publication."""
+
+    with ExitStack() as stack:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.enter_context(_managed_agent_record_lock(agent_id, env=None, blocking=False))
         except BlockingIOError as exc:
             raise SessionManifestError(
                 f"Managed agent `{agent_id}` registry record is busy. Retry."
             ) from exc
         yield
-    finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
 
 
 def _pending_removal_path(agent_id: str, *, env: Mapping[str, str] | None = None) -> Path:
@@ -1235,7 +1244,7 @@ def finish_committed_removal(agent_id: str, *, purge: bool) -> bool:
         return False
     with (
         managed_lifecycle_lock(agent_id, removal=True),
-        _managed_agent_record_lock(agent_id, env=None, blocking=False),
+        _removal_record_lock(agent_id),
     ):
         receipt = _read_removal(path)
         if not receipt or receipt.get("purge") is not purge or receipt.get("agent_id") != agent_id:
@@ -1318,7 +1327,7 @@ def prepare_managed_removal(
 
     _lifecycle_directory()
     path = _pending_removal_path(record.agent_id)
-    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+    with _removal_record_lock(record.agent_id):
         binding = _removal_binding(record, root, purge)
         existing = _read_removal(path)
         if existing is not None:
@@ -1342,7 +1351,7 @@ def prepare_managed_removal(
 def cancel_intact_removal(record: ManagedAgentRegistryRecordV3, root: Path, *, purge: bool) -> None:
     """Release a reservation only while the original manifest is still verified."""
 
-    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+    with _removal_record_lock(record.agent_id):
         binding = _removal_binding(record, root, purge)
         path = _pending_removal_path(record.agent_id)
         if _read_removal(path) == binding and (root / "manifest.json").is_file():
@@ -1359,7 +1368,7 @@ def finalize_managed_removal(
     """Commit only the reserved record after its verified session was removed."""
 
     path = _pending_removal_path(record.agent_id)
-    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+    with _removal_record_lock(record.agent_id):
         binding = _removal_binding(record, root, retired is None)
         receipt = _read_removal(path)
         if receipt is not None:
