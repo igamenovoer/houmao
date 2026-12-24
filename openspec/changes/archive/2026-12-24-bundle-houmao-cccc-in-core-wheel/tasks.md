@@ -1,0 +1,22 @@
+# Tasks
+
+## 1. Relocate `houmao_cccc` Into Core Distribution and Packaging Metadata
+
+- [x] 1.1 Move `packages/houmao-cccc/src/houmao_cccc/` to `src/houmao_cccc/`, update root `pyproject.toml` (`[project.scripts]`, `[project.entry-points."houmao.gateway_plugins"]`, `[project.entry-points."houmao.managed_commands"]`, `[tool.hatch.build.targets.wheel]` and `[tool.hatch.build.targets.sdist]` to include `src/houmao_cccc`, and `[tool.pixi.*]` to drop the `packages/houmao-cccc` editable dependency and extra task paths), run `pixi install`, and verify `import houmao_cccc` and `importlib.metadata.entry_points()` resolve `cccc` exclusively from `Houmao` with zero duplicate entry points.
+- [x] 1.2 Update `tests/unit/test_packaging_entrypoints.py` to assert all four console scripts (`houmao-mgr`, `houmao-passive-server`, `houmao-cccc`, `houmao-cccc-gateway`) and both bundled `cccc` entry points while keeping retired `houmao-cli`/`houmao-server` excluded, add a package-boundary unit test verifying `src/houmao/**` never directly imports `houmao_cccc` and `src/houmao_cccc/**` imports only public `houmao` interfaces, and verify `pixi run pytest tests/unit/test_packaging_entrypoints.py tests/unit/gateway/test_plugin_discovery.py -q` passes.
+
+## 2. Clean Up Unit Tests, Qualification Drivers, and Retired `packages/houmao-cccc/`
+
+- [x] 2.1 Remove manual `packages/houmao-cccc/src` `sys.path` helpers from `tests/unit/gateway_plugins/test_cccc_{client,inbox,managed_commands,plugin,profile}.py`, reconcile any distribution-name assertions for real entry points (`Houmao`) while keeping synthetic ambiguity tests intact, and verify `pixi run pytest tests/unit/gateway_plugins tests/unit/gateway -q` passes.
+- [x] 2.2 Consolidate unique operator reference sections from `packages/houmao-cccc/README.md` (profile JSON schema, client key generation, credential import, and per-client-type grant catalog) into `docs/reference/gateway/cccc.md`, update `tests/unit/gateway_plugins/test_cccc_admin_client.py` to read `docs/reference/gateway/cccc.md`, remove `packages/houmao-cccc/`, and verify `pixi run pytest tests/unit/gateway_plugins/test_cccc_admin_client.py -q` passes.
+- [x] 2.3 Update `scripts/qualification/cccc/installed.py`, `scripts/qualification/cccc/README.md`, and `tests/integration/cccc/test_gateway_deployment.py` to build and install the single `houmao-*.whl` wheel rather than requiring two separate wheels (`houmao-*.whl` + `houmao_cccc-*.whl`), and verify `pixi run pytest tests/integration/cccc/test_gateway_deployment.py tests/integration/agents/realm_controller/test_gateway_plugin_packages.py -q` passes (or reports expected explicit prerequisite skips when Docker/stock binary are absent).
+
+## 3. Update Repository Docs, Release Docs, and Packaged System Skills
+
+- [x] 3.1 Update `AGENTS.md`, `README.md`, `docs/reference/gateway/{cccc,cccc-mail,plugins}.md`, `docs/reference/release-publishing.md`, and `examples/cccc-gateway/README.md` to document single-wheel `uv tool install houmao` installation, bundled `houmao-cccc`/`houmao-cccc-gateway` executables, passive-until-configured behavior, and upgrade cleanup of any retired standalone `houmao-cccc` wheel; verify zero broken links and zero stray `packages/houmao-cccc` references via `pixi run docs-build` and `git grep "packages/houmao-cccc"`.
+- [x] 3.2 Update active `src/houmao/agents/assets/system_skills/public/**` references that describe `houmao-cccc` as a separately installed optional wheel (leaving SHA-256-pinned `legacy/**` untouched), and verify `pixi run pytest tests/unit/agents/test_system_skills.py tests/unit/docs/ -q` passes.
+
+## 4. End-to-End Distribution and Release-Gate Verification
+
+- [x] 4.1 Run `pixi run ruff format --check src tests docs scripts`, `pixi run lint`, `pixi run typecheck`, `pixi run docs-build`, and `TMPDIR=/tmp env -u TMUX -u TMUX_PANE pixi run pytest -n 8 tests/unit -q` and confirm all checks exit 0.
+- [x] 4.2 Run `pixi run build-dist` and `pixi run check-dist`, inspect the built wheel and sdist inventories (`src/houmao` + `src/houmao_cccc` included; `extern/`, `openspec/`, `docs/`, `tests/`, and secrets excluded), install the single built `houmao-*.whl` into an isolated temporary virtual environment outside the repo (or `uv tool install`), and verify `houmao-mgr --help`, `houmao-mgr agents self chat --help`, `houmao-passive-server --help`, `houmao-cccc --help`, and `houmao-cccc-gateway --help` all run cleanly from the installed wheel without importing from the source checkout.

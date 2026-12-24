@@ -432,13 +432,13 @@ The gateway reference SHALL document how an authorized driver uses `GET /v1/stat
 
 ### Requirement: Gateway Plugin Guides Report Declared Compatibility
 
-The CCCC integration and gateway plugin author references SHALL report gateway SDK compatibility and Houmao dependency constraints consistent with the distributions they document. The CCCC reference SHALL distinguish agent gateway SDK compatibility, CCCC gateway client protocol and qualified stock daemon IPC capabilities. It SHALL explain installation, trust boundaries, enrollment, passive membership, shared state and the limits of native evidence.
+The CCCC integration and gateway plugin author references SHALL report SDK compatibility and packaging accurately. The CCCC reference SHALL instruct single-wheel `Houmao` installation (`uv tool install houmao`) and distinguish gateway SDK compatibility, CCCC client protocol, stock daemon IPC capabilities, upgrade cleanup of retired standalone `houmao-cccc` wheels, trust boundaries, enrollment, shared state, and native evidence limits.
 
 #### Scenario: Operator Checks CCCC Installation Requirements
 
-- **WHEN** an operator consults either reference to install the current optional CCCC package or the example plugin
-- **THEN** the reference reflects the corresponding SDK and Houmao dependency declarations and identifies their source
-- **AND THEN** the CCCC reference identifies the stock release tested and the required daemon operations
+- **WHEN** an operator consults the CCCC reference or the third-party plugin author guide
+- **THEN** the CCCC reference instructs single-wheel `Houmao` installation (`uv tool install houmao`) without a second `houmao-cccc` wheel and identifies the stock release tested and required daemon operations
+- **AND THEN** the plugin author guide reflects the SDK and Houmao dependency declarations for independent third-party packages such as the example plugin
 
 #### Scenario: An Operator Selects an Existing Local Daemon
 

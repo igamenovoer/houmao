@@ -503,13 +503,19 @@ The CCCC integration SHALL keep Houmao progress recorded by the shared CCCC gate
 
 ### Requirement: Installed Plugins Contribute Discoverable Managed Commands
 
-An optional package SHALL be able to declare a static managed command contribution through the public SDK. Its command metadata SHALL reference the selected implementation’s authorized route and effect. Installation SHALL permit offline help. The host SHALL activate service operations only on explicitly selected compatible instances.
+Both bundled integrations and separately installed third-party packages SHALL be able to declare static managed command contributions through the public SDK (`houmao.managed_commands`). Command metadata SHALL reference the selected implementation's authorized route and effect. Installation SHALL permit offline help without starting services or requiring credentials. The host SHALL activate service operations only on explicitly selected compatible instances.
 
 #### Scenario: Core and Optional Wheels Are Installed Separately
 
-- **WHEN** a core-only installation opens manager help before the plugin wheel is installed
-- **THEN** core help works and identifies the optional capability without importing or starting CCCC
-- **AND** adding the matching wheel enables local command help without requiring a running gateway or Actor credentials
+- **WHEN** a `Houmao` installation opens manager help before an independent third-party optional plugin wheel is installed
+- **THEN** core help works without importing or starting any unconfigured plugin
+- **AND** adding a matching third-party optional plugin wheel enables its local command help offline without requiring a running gateway or service credentials
+
+#### Scenario: Bundled CCCC Commands Stay Passive Until Configured
+
+- **WHEN** a fresh `Houmao` installation opens `houmao-mgr agents self --help` without configuring a CCCC instance or credentials
+- **THEN** offline help lists the bundled `chat` and `cccc-mail` command groups without starting any CCCC connection, worker, or gateway plugin lifespan
+- **AND** live execution requires an explicitly configured compatible instance on a live agent gateway
 
 #### Scenario: A Contribution Conflicts or Its Service Is Unavailable
 

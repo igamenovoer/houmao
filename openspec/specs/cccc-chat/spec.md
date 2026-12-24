@@ -8,7 +8,7 @@ Define owner-bound CCCC chat operations and delivery observations exposed to an 
 
 ### Requirement: Chat Operations Use the Selected Plugin Namespace
 
-The optional package SHALL contribute ordinary managed chat to `houmao-mgr agents self chat` and the selected `/v1/plugins/{instance}/chat` namespace. The host SHALL verify managed self and its configured owner. Standalone callers SHALL select an enrolled profile explicitly. Both paths SHALL use the shared CCCC gateway.
+The bundled CCCC integration SHALL contribute ordinary managed chat to `houmao-mgr agents self chat` and the selected `/v1/plugins/{instance}/chat` namespace through the public gateway plugin and managed command entry points. The host SHALL verify managed self and its configured owner. Standalone callers SHALL select an enrolled profile explicitly. Both paths SHALL use the shared CCCC gateway.
 
 #### Scenario: Agent Sends Through Its Local Gateway
 
@@ -307,13 +307,13 @@ The manager SHALL resolve verified self for managed operations. Explicit integra
 
 ### Requirement: The Installed CCCC CLI Explains Common Commands
 
-The optional distribution SHALL retain `houmao-cccc`, its plugin and managed command contributions and add `houmao-cccc-gateway`. Offline help SHALL identify managed operations and `--profile NAME` operations separately. The retired `--direct-profile` path SHALL grant no direct access to CCCC.
+The `Houmao` distribution SHALL ship `houmao-cccc`, `houmao-cccc-gateway`, and the `cccc` plugin and managed command contributions in the core wheel. Offline help SHALL identify managed operations and `--profile NAME` operations separately. The retired `--direct-profile` path SHALL grant no direct access to CCCC.
 
 #### Scenario: Operator Checks an Installed Build
 
-- **WHEN** a clean environment installs matching core and optional wheels outside the source tree
-- **THEN** the distribution version is available through package metadata and the manager advertises the plugin commands offline
-- **AND** both installed executables provide offline help without a live service, credentials or installed native CCCC client
+- **WHEN** a clean environment installs the `Houmao` wheel outside the source tree
+- **THEN** the package version is available through `Houmao` distribution metadata and `houmao-mgr` advertises the `cccc` managed commands offline
+- **AND** `houmao-cccc` and `houmao-cccc-gateway` provide offline help without a live service, credentials, an installed native CCCC client, or a second wheel
 
 #### Scenario: Agent Looks Up Common Gateway Commands
 

@@ -6,20 +6,25 @@ Define how an independently installed CCCC gateway integration binds a provision
 
 ## Requirements
 
-### Requirement: CCCC Integration Is an Optional Installed Distribution
+### Requirement: CCCC Integration Ships in the Core Houmao Distribution
 
-The optional distribution SHALL supply the `houmao-cccc-gateway` service, `houmao-cccc` client, agent gateway plugin and manager command contributions. Operators SHALL be able to install the same wheel independently on the service and client hosts without patching CCCC, modifying Houmao or configuring the agent body's MCP servers. Installation alone SHALL start nothing.
+The `Houmao` distribution SHALL bundle `houmao-cccc-gateway`, `houmao-cccc`, the `cccc` gateway plugin, and `cccc` managed command contributions inside the single core wheel while keeping `houmao_cccc` isolated behind the public gateway SDK and entry points. Installing `Houmao` (`uv tool install houmao`) on service and client hosts SHALL require no CCCC patches, agent MCP edits, or second wheel, and SHALL start nothing unless explicitly configured.
 
-#### Scenario: Independent Wheels Work Outside Their Source Checkouts
+#### Scenario: Single Installed Wheel Works Outside Its Source Checkout
 
-- **WHEN** Houmao and the CCCC plugin wheels are installed in a fresh environment and an operator selects the plugin
-- **THEN** the agent gateway plugin connects to a separately started CCCC gateway and both installed executables run from unrelated working directories
-- **AND THEN** neither checkout nor import-path modification is required
+- **WHEN** the `Houmao` wheel is installed in a fresh environment (such as `uv tool install houmao` or `pip install`) and an operator selects the `cccc` plugin or invokes `houmao-cccc` or `houmao-cccc-gateway`
+- **THEN** all four executables (`houmao-mgr`, `houmao-passive-server`, `houmao-cccc`, `houmao-cccc-gateway`) and the `cccc` entry points are available in that single environment from unrelated working directories
+- **AND THEN** neither checkout paths nor a second CCCC wheel installation is required
 
 #### Scenario: Installation Alone Does Not Connect
 
-- **WHEN** the CCCC distribution is installed without a configured instance
-- **THEN** no local binding is opened and no CCCC connection or worker starts
+- **WHEN** `Houmao` is installed without a configured CCCC plugin instance or standalone profile invocation
+- **THEN** no local CCCC binding is opened, `houmao_cccc` plugin implementation code is not imported by an unconfigured agent gateway, and no CCCC connection or worker starts
+
+#### Scenario: Legacy Standalone Package Triggers Explicit Ambiguity
+
+- **WHEN** an environment retains an older standalone `houmao-cccc` distribution alongside the bundled `Houmao` wheel and selects the `cccc` plugin
+- **THEN** plugin discovery rejects the duplicate `cccc` entry point with `implementation_ambiguous` naming both distributions instead of picking an import-order winner
 
 ### Requirement: Binding Authority Comes From the Gateway Owner
 
