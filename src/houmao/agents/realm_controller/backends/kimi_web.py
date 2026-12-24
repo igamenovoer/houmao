@@ -371,7 +371,7 @@ class KimiWebSession:
                     "working_directory": str(workspace),
                     "environment": detached_tool_environment(environment, session_name=name),
                     "command": [plan.executable, *_NATIVE_ARGS],
-                    "name": "Kimi Web",
+                    "provider": "kimi",
                 },
             )
             if created:
@@ -512,6 +512,10 @@ class KimiWebSession:
             except (OSError, ValueError, KeyError):
                 pass
             time.sleep(0.08)
+        if (root / "exit.json").is_file() and not (root / "supervisor.json").exists():
+            raise BackendExecutionError(
+                "Kimi Web supervisor could not prepare KIMI_CODE_HOME or start the native process"
+            )
         if api_failure is not None:
             raise BackendExecutionError(
                 f"Kimi Web native /meta verification failed ({api_failure.code})"

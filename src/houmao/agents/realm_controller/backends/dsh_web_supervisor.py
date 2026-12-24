@@ -1,4 +1,4 @@
-"""Own one native DSH Web process while keeping startup credentials off its console."""
+"""Own one native Web process while keeping startup credentials off its console."""
 
 from __future__ import annotations
 
@@ -73,7 +73,8 @@ def main() -> int:
     private: dict[str, Any] = json.loads(args.input.read_text(encoding="utf-8"))
     args.input.unlink()
     root = Path(private["root"])
-    name = "Kimi Web" if private.get("name") == "Kimi Web" else "DSH Web"
+    provider = str(private.get("provider"))
+    name = "Kimi Web" if provider == "kimi" else "DSH Web"
     stopped = threading.Event()
 
     def request_stop(signum: int, frame: object) -> None:
@@ -85,7 +86,24 @@ def main() -> int:
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGHUP, request_stop)
     environment = dict(private["environment"])
-    identity = prepare_native_identity(environment, [Path(environment["DSH_HOME"])])
+    home_key = {"kimi": "KIMI_CODE_HOME", "dsh": "DSH_HOME"}.get(provider, "")
+    try:
+        home = Path(environment[home_key])
+        if (
+            not home.is_absolute()
+            or home == home.parent
+            or home.resolve(strict=True) != home
+            or not home.is_dir()
+        ):
+            raise ValueError("Unsafe Web home")
+        identity = prepare_native_identity(environment, [home])
+    except (KeyError, OSError, ValueError, TypeError, RuntimeError):
+        reason = f"Cannot prepare {home_key or 'Web provider home'} for the native process"
+        _write_private_json(
+            root / "exit.json", {"returncode": 126, "ended_at": time.time(), "error": reason}
+        )
+        print(reason, flush=True)
+        return 126
     if native_home := environment.get("NATIVE_PROCESS_HOME"):
         environment.update(
             {

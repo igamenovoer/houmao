@@ -44,7 +44,7 @@ import click
 from pydantic import BaseModel, ValidationError
 
 from houmao.execution.context import execution_is_read_only, validate_execution_owner
-from houmao.execution.tmux import TmuxObservationError
+from houmao.execution.tmux import TmuxObservationError, TmuxServerAbsent
 from houmao.execution.locators import (
     ExecutorAgentLocatorV1,
     ExecutorLocatorError,
@@ -114,6 +114,8 @@ from houmao.agents.realm_controller.errors import (
 )
 from houmao.agents.realm_controller.terminal_recovery import (
     OwnerTerminalInspectionUnavailable,
+    confirmed_server_exit,
+    require_original_server,
     recorded_tmux_binding,
     require_owned_degraded_tmux_session,
     require_same_recovery_manifest,
@@ -130,6 +132,7 @@ from houmao.agents.realm_controller.gateway_client import GatewayClient, Gateway
 from houmao.agents.realm_controller.gateway_relaunch import ensure_legacy_codex_relaunch_allowed
 from houmao.agents.realm_controller.owner_admission import (
     OwnerAdmissionError,
+    _owner_operation_gate,
     guard_owner_operation,
     owner_operation_guard_exists,
 )
@@ -203,6 +206,7 @@ from houmao.agents.realm_controller.registry_models import (
     ManagedAgentRegistryRecordV3,
 )
 from houmao.agents.realm_controller.registry_storage import (
+    managed_lifecycle_lock,
     global_registry_paths,
     is_live_agent_record_fresh,
     list_external_managed_agent_records,
@@ -224,6 +228,7 @@ from houmao.agents.realm_controller.registry_storage import (
 from houmao.agents.realm_controller.runtime import (
     RuntimeSessionController,
     dsh_web_processes_have_exited,
+    settle_saved_execution,
     resume_runtime_session,
     resume_stopped_runtime_session,
 )
@@ -320,6 +325,7 @@ class ManagedAgentTarget:
     external_record: ExternalManagedAgentRegistryRecordV1 | None = None
     executor_locator: ExecutorAgentLocatorV1 | None = None
     self_manifest: VerifiedSelfManifest | None = None
+    terminal_observation: TmuxBackedAuthorityHealth | None = None
 
 
 @dataclass(frozen=True)
@@ -1597,6 +1603,7 @@ def resolve_restart_managed_agent_target(
             if health.state == "degraded_missing_primary":
                 return ManagedAgentTarget(
                     mode="local_degraded",
+                    terminal_observation=health,
                     agent_ref=normalized_ref,
                     identity=_identity_from_record(record),
                     record=record,
@@ -1604,6 +1611,7 @@ def resolve_restart_managed_agent_target(
             if health.state == "stale_missing_session":
                 return ManagedAgentTarget(
                     mode="local_stale",
+                    terminal_observation=health,
                     agent_ref=normalized_ref,
                     identity=_identity_from_record(record),
                     record=record,
@@ -3294,10 +3302,12 @@ def stop_managed_agent(target: ManagedAgentTarget) -> HoumaoManagedAgentActionRe
             raise click.ClickException(str(exc)) from exc
         if health.state == "degraded_missing_primary":
             return _stop_degraded_or_stale_local_managed_agent(
-                replace(target, mode="local_degraded")
+                replace(target, mode="local_degraded", terminal_observation=health)
             )
         if health.state == "stale_missing_session":
-            return _stop_degraded_or_stale_local_managed_agent(replace(target, mode="local_stale"))
+            return _stop_degraded_or_stale_local_managed_agent(
+                replace(target, mode="local_stale", terminal_observation=health)
+            )
 
     controller = _require_live_local_controller(target, operation="stop managed agent")
     manifest_path = str(controller.manifest_path)
@@ -3388,14 +3398,20 @@ def _recover_broken_active_local_record(
     manifest = _read_recovery_manifest(current)
     manifest_path = Path(current.runtime.manifest_path)
     guard = (
-        guard_owner_operation(manifest_path, current.generation_id, recover_lost_maintenance=True)
+        _owner_operation_gate(manifest_path, shared=True)
+        if manifest is not None and manifest.gateway_mode == "bare"
+        else guard_owner_operation(
+            manifest_path, current.generation_id, recover_lost_maintenance=True
+        )
         if owner_operation_guard_exists(manifest_path)
         else nullcontext()
     )
     with guard as maintenance:
         if maintenance is not None:
             _require_stopped_dsh_maintenance_owner(current, manifest)
-        result = _recover_verified_broken_active_record(current, manifest)
+        result = _recover_verified_broken_active_record(
+            current, manifest, target.terminal_observation
+        )
         if maintenance is not None:
             maintenance.fence_after_recovery()
         return result
@@ -3423,11 +3439,17 @@ def _require_stopped_dsh_maintenance_owner(
 
 
 def _recover_verified_broken_active_record(
-    current: ManagedAgentRegistryRecordV3, manifest: SessionManifestPayloadV4 | None
+    current: ManagedAgentRegistryRecordV3,
+    manifest: SessionManifestPayloadV4 | None,
+    selected: TmuxBackedAuthorityHealth | None = None,
 ) -> _BrokenActiveRecoveryResult:
     """Settle broken terminal authority while owner maintenance cannot start."""
 
     health = _probe_recorded_terminal(current, manifest)
+    if selected is not None and selected != health:
+        raise terminal_inspection_unavailable(
+            current, "The selected terminal changed before recovery"
+        )
     if health.state not in {"degraded_missing_primary", "stale_missing_session"}:
         raise SessionManifestError(
             "Broken-active recovery rechecked local tmux authority for "
@@ -3443,6 +3465,9 @@ def _recover_verified_broken_active_record(
     )
     require_same_recovery_record(current, load_managed_agent_record_by_agent_id(current.agent_id))
     require_same_recovery_manifest(manifest, _read_recovery_manifest(current))
+    if health != _probe_recorded_terminal(current, manifest):
+        raise terminal_inspection_unavailable(current, "The terminal changed during recovery")
+    settle_saved_execution(current, manifest, session_present=health.session_exists)
     if current.identity.tool == "hermes":
         if manifest is None:
             raise SessionManifestError("The recorded Hermes shutdown authority is unavailable.")
@@ -3453,11 +3478,20 @@ def _recover_verified_broken_active_record(
                 f"Could not retire the recorded Hermes owner: {exc}"
             ) from exc
     if session_id is not None:
+        # Closing the final auxiliary window can itself retire the degraded session.
+        remaining = _probe_recorded_terminal(current, manifest)
+        if not remaining.session_exists:
+            session_id = None
+        elif remaining != health:
+            raise terminal_inspection_unavailable(
+                current, "The surviving terminal changed during teardown"
+            )
+    if session_id is not None:
         from houmao.execution.tmux import tmux_server_scope
 
         assert binding.socket_path is not None
         try:
-            with tmux_server_scope(binding.socket_path):
+            with tmux_server_scope(binding.socket_path, allow_start=False):
                 kill_tmux_session(session_name=binding.session_name, session_id=session_id)
         except TmuxCommandError as exc:
             raise SessionManifestError(f"Could not stop the degraded tmux session: {exc}") from exc
@@ -3546,7 +3580,8 @@ def _stop_degraded_or_stale_local_managed_agent(
     assert target.record is not None
     record = target.record
     try:
-        recovery = _recover_broken_active_local_record(target)
+        with managed_lifecycle_lock(record.agent_id):
+            recovery = _recover_broken_active_local_record(target)
     except OwnerTerminalInspectionUnavailable as exc:
         return HoumaoManagedAgentActionResponse(
             success=False,
@@ -3745,11 +3780,15 @@ def restart_managed_agent(
 
     if target.mode in {"local_degraded", "local_stale"}:
         assert target.record is not None
-        return _restart_degraded_or_stale_local_managed_agent(
-            target,
-            chat_session=chat_session,
-            extra_warning=legacy_warning,
-        )
+        try:
+            with managed_lifecycle_lock(target.record.agent_id):
+                return _restart_degraded_or_stale_local_managed_agent(
+                    target,
+                    chat_session=chat_session,
+                    extra_warning=legacy_warning,
+                )
+        except SessionManifestError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     if target.mode == "server":
         if target.record is None:
@@ -6426,15 +6465,21 @@ def _probe_recorded_terminal(
     binding = recorded_tmux_binding(record, manifest)
     assert binding.socket_path is not None
     try:
-        with tmux_server_scope(binding.socket_path):
+        with tmux_server_scope(binding.socket_path, allow_start=False):
             if manifest is None:
                 return probe_tmux_backed_authority(session_name=binding.session_name)
-            return probe_tmux_backed_authority(
+            health = probe_tmux_backed_authority(
                 session_name=binding.session_name,
                 primary_window_id=binding.primary_window_id,
                 primary_pane_id=binding.primary_pane_id,
                 primary_window_name=binding.primary_window_name,
             )
+            require_original_server(record, binding)
+            return replace(health, observed_binding=binding)
+    except TmuxServerAbsent as exc:
+        if manifest is None:
+            raise terminal_inspection_unavailable(record, exc) from exc
+        return confirmed_server_exit(record, binding)
     except TmuxCommandError as exc:
         raise terminal_inspection_unavailable(record, exc) from exc
 

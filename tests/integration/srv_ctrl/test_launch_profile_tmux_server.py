@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 from io import BytesIO
 import json
 import os
@@ -34,13 +32,14 @@ from houmao.execution.tmux import TmuxServer, tmux_server_scope
 from houmao.passive_server.config import PassiveServerConfig
 from houmao.passive_server.service import PassiveServerService
 from houmao.srv_ctrl.commands.main import cli
+from tests.fixtures.cccc_registration import signed_registration
 
 
 def _invoke(*args: str) -> dict[str, Any]:
     """Run a manager command and decode its JSON object."""
 
     result = CliRunner().invoke(cli, ["--print-json", *args])
-    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.exit_code == 0, result.output
     payload, _ = json.JSONDecoder().raw_decode(result.stdout.lstrip())
     assert isinstance(payload, dict)
     return payload
@@ -604,7 +603,9 @@ def test_full_relaunch_retires_listener_when_successor_start_fails(
     try:
         with monkeypatch.context() as patch:
             patch.setattr(RuntimeSessionController, "_start_gateway", refuse_successor)
-            result = _invoke(*scope, "restart", "--full")
+            invocation = CliRunner().invoke(cli, ["--print-json", *scope, "restart", "--full"])
+            assert invocation.exit_code == 1
+            result = json.loads(invocation.stdout)
         assert not result["success"] and "Successor listener" in result["detail"]
         successor = json.loads(manifest.read_text())
         assert successor["registry_generation_id"] != original["registry_generation_id"]
@@ -627,70 +628,8 @@ def test_relaunch_recovers_only_the_original_registration(
 
     from houmao.agents.realm_controller.gateway_access_runtime import gateway_access_for_manifest
 
-    pytest.importorskip("houmao_cccc")
-    identity = {"group_id": "group", "actor_id": "reviewer", "actor_generation": "registered"}
-    calls: list[str] = []
-
-    class Receiver(BaseHTTPRequestHandler):
-        """Answer the non-consuming receiver binding RPC with the selected Actor identity."""
-
-        def do_POST(self) -> None:
-            """Supply fixture binding proof and refuse unrelated receiver traffic."""
-
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            calls.append(body["operation"])
-            valid = (
-                body["operation"] == "binding"
-                and self.headers.get("Authorization") == "Bearer fixture"
-            )
-            self.send_response(200 if valid else 503)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                json.dumps(
-                    {"ok": True, "result": {"protocol_version": 2, **identity}}
-                    if valid
-                    else {"ok": False, "error": {"code": "provider_unavailable"}}
-                ).encode()
-            )
-
-        def log_message(self, format: str, *args: object) -> None:
-            """Keep fixture HTTP requests private."""
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as receiver:
-        thread = Thread(target=receiver.serve_forever, daemon=True)
-        thread.start()
+    with signed_registration(socket_root, "test-recovery") as (config, identity, calls):
         try:
-            endpoint = f"http://127.0.0.1:{receiver.server_port}"
-            credential = socket_root / "actor.json"
-            credential.write_text(
-                json.dumps(
-                    {
-                        "agent_id": "test-recovery",
-                        "endpoint": endpoint,
-                        **identity,
-                        "token": "fixture",
-                    }
-                )
-            )
-            credential.chmod(0o600)
-            config = socket_root / "plugins.json"
-            config.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "gateway": {
-                            "plugins": {
-                                "team": {
-                                    "implementation": "cccc",
-                                    "config": {"endpoint": endpoint, **identity},
-                                    "credential_ref": {"file": str(credential)},
-                                }
-                            }
-                        },
-                    }
-                )
-            )
             first = _invoke(
                 "project",
                 "agents",
@@ -741,8 +680,10 @@ def test_relaunch_recovers_only_the_original_registration(
             )
             assert _invoke(*scope, "stop")["success"]
         finally:
-            receiver.shutdown()
-            thread.join()
+            CliRunner().invoke(
+                cli,
+                ["agents", "single", "--agent-id", "test-recovery", "remove", "--force", "--purge"],
+            )
 
 
 def test_stdio_owner_launches_and_controls_on_its_recorded_socket(socket_root: Path) -> None:
@@ -826,7 +767,22 @@ def test_stdio_owner_launches_and_controls_on_its_recorded_socket(socket_root: P
     )
     assert state.result["identity"]["agent_id"] == agent_id
     assert state.result["identity"]["transport"] == "headless"
-    assert [diagnostic["kind"] for diagnostic in state.result["diagnostics"]] == [
+    assert state.result["availability"] == "available"
+    assert state.result["control"]["freshness"] == "current"
+    assert not state.result["diagnostics"]
+    # Only loss of the live gateway leaves admission unverified.
+    index = born.result["gateway_tmux_window_index"]
+    assert int(index) > 0
+    server.checked_command(["kill-window", "-t", f"=owner-birth:{index}"])
+    offline = request_owner(
+        ExecutionRequestV1(
+            operation="state",
+            agent_id=agent_id,
+            expected_binding=born.binding,
+            generation_id=generation,
+        )
+    )
+    assert [diagnostic["kind"] for diagnostic in offline.result["diagnostics"]] == [
         "headless_admission_unverified"
     ]
     stopped = request_owner(
@@ -936,3 +892,88 @@ def test_existing_only_wins_one_birth_and_cannot_restart_server(socket_root: Pat
     persisted = json.loads(manifest.read_text())["tmux"]
     assert persisted["socket_path"] == str(socket)
     assert persisted["server_allow_start"] is False
+
+
+@pytest.mark.parametrize("scenario", ["sibling", "last", "gateway_exited", "bare"])
+def test_loss_recovery_uses_verified_server_and_predecessor(
+    socket_root: Path, scenario: str
+) -> None:
+    """Use real registry writes, manager dispatch and only fixture-owned tmux sockets."""
+
+    from houmao.agents.realm_controller.gateway_storage import load_gateway_current_instance
+    from houmao.agents.realm_controller.owner_admission import owner_process_has_exited
+    from houmao.agents.realm_controller.registry_storage import (
+        load_managed_agent_record_by_agent_id,
+    )
+    from houmao.agents.realm_controller.runtime import _stop_pinned_gateway
+
+    bare = scenario == "bare"
+    launch = _invoke(
+        "project",
+        "agents",
+        "launch",
+        "--profile",
+        "review",
+        "--no-gateway" if bare else "--gateway-background",
+    )
+    path = Path(launch["manifest_path"])
+    saved = json.loads(path.read_text())
+    binding = saved["tmux"]
+    address = Path(binding["socket_path"])
+    assert address.is_relative_to(socket_root)
+    server = TmuxServer(address, allow_start=False)
+    scope = ("agents", "single", "--agent-id", launch["agent_id"])
+    metadata = path.parent / "gateway/run/current-instance.json"
+    before = load_gateway_current_instance(metadata) if not bare else None
+    assert binding["server_pid"] and binding["server_birth_token"]
+    if before is not None:
+        assert before.execution_mode == "detached_process" and before.process_birth_token
+    try:
+        if scenario == "sibling":
+            _start_sibling(address, "keeper")
+        server.checked_command(["kill-session", "-t", f"={binding['session_name']}"])
+        if scenario != "sibling":
+            _wait_for_server_exit(address)
+            deadline = monotonic() + 5
+            while not owner_process_has_exited(
+                binding["server_pid"], binding["server_birth_token"]
+            ):
+                assert monotonic() < deadline
+                sleep(0.02)
+        if scenario == "gateway_exited":
+            assert before is not None
+            _stop_pinned_gateway(before)
+        elif before is not None:
+            assert not owner_process_has_exited(before.pid, before.process_birth_token)
+        result = _invoke(*scope, "restart", "--chat-session-mode", "new")
+        assert result["success"], result
+        after = json.loads(path.read_text())
+        record = load_managed_agent_record_by_agent_id(launch["agent_id"])
+        assert record and record.lifecycle.state == "active"
+        assert (
+            record.generation_id
+            == after["registry_generation_id"]
+            != saved["registry_generation_id"]
+        )
+        assert after["agent_id"] == saved["agent_id"]
+        assert after["launch_plan"]["home_selector"] == saved["launch_plan"]["home_selector"]
+        assert after["tmux"]["socket_path"] == str(address)
+        assert after["headless"]["session_id"] is None
+        expected = {after["tmux"]["session_name"]}
+        if scenario == "sibling":
+            expected.add("keeper")
+        assert server.list_sessions() == expected
+        if before is not None:
+            assert owner_process_has_exited(before.pid, before.process_birth_token)
+            current = load_gateway_current_instance(metadata)
+            assert current.endpoint_descriptor.target.incarnation == record.generation_id
+            assert current.port == before.port and current.execution_mode == "detached_process"
+            assert _invoke(*scope, "gateway", "status")["gateway_health"] == "healthy"
+        else:
+            assert record.gateway is None and not metadata.exists()
+        assert _invoke(*scope, "stop")["success"]
+        if scenario == "sibling":
+            assert server.list_sessions() == {"keeper"}
+    finally:
+        if metadata.exists():
+            _stop_pinned_gateway(load_gateway_current_instance(metadata))

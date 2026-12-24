@@ -14,6 +14,7 @@ from click.testing import CliRunner
 
 import houmao.srv_ctrl.commands.agents.gateway as gateway_commands
 import houmao.srv_ctrl.commands.runtime_cleanup as runtime_cleanup
+from houmao.srv_ctrl.commands import managed_agents
 from houmao.agents.realm_controller import registry_storage
 from houmao.agents.realm_controller.boundary_models import SessionManifestTmuxSectionV1
 from houmao.agents.realm_controller.errors import RetiredJoinedSessionError
@@ -249,11 +250,10 @@ def test_selected_cleanup_refuses_retired_adoption_before_any_effect(
 
     for name in (
         "_tmux_session_presence",
-        "probe_tmux_backed_authority",
-        "kill_tmux_session",
+        "_probe_recorded_terminal",
         "remove_path",
-        "publish_managed_agent_record",
-        "remove_managed_agent_record",
+        "prepare_managed_removal",
+        "finalize_managed_removal",
     ):
         monkeypatch.setattr(runtime_cleanup, name, unexpected_effect)
 
@@ -1083,102 +1083,106 @@ def test_managed_session_cleanup_blocks_live_session_removal(
     assert blocked_kinds == {"session_root"}
 
 
-def test_managed_session_cleanup_retires_stopped_registry_record_by_default(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+def _register(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: ManagedAgentRegistryRecordV3
+) -> ManagedAgentRegistryRecordV3:
+    """Publish an isolated real record, retaining a usable agent definition directory."""
+
+    monkeypatch.setenv("HOUMAO_GLOBAL_REGISTRY_DIR", str(tmp_path / "registry"))
+    record = record.model_copy(
+        update={"runtime": record.runtime.model_copy(update={"agent_def_dir": str(tmp_path)})}
+    )
+    return registry_storage.publish_managed_agent_record(record)
+
+
+@pytest.mark.parametrize("purge", [True, False])
+@pytest.mark.parametrize(
+    ("tool", "backend", "mode"),
+    [
+        ("kimi", "kimi_web", "web"),
+        ("dsh", "dsh_web", "web"),
+        ("kimi", "kimi_acp", "service"),
+        ("codex", "codex_headless", "headless"),
+    ],
+)
+def test_removal_consumes_its_manifest_and_preserves_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purge: bool, tool: str, backend: str, mode: str
 ) -> None:
-    manifest_path = _write_runtime_manifest(tmp_path)
-    session_root = manifest_path.parent.resolve()
-    record = _registry_record(
-        manifest_path=manifest_path,
-        session_root=session_root,
-        lifecycle_state="stopped",
-    )
-    captured: dict[str, ManagedAgentRegistryRecordV3] = {}
-    monkeypatch.setattr(runtime_cleanup, "load_managed_agent_record_by_agent_id", lambda _: record)
+    """Preview and perform retirement or purge with a real manifest and registry."""
 
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "_resolve_local_cleanup_registry_record",
-        lambda *, agent_id, agent_name: (
-            record if agent_id == "agent-joined" and agent_name is None else None
+    path = _write_runtime_manifest(tmp_path)
+    data = json.loads(path.read_text())
+    for section in (data, data["launch_plan"]):
+        section.update(tool=tool, backend=backend, mode=mode)
+    data["runtime"]["has_started"] = False
+    data["backend_state"] = {}
+    data["native_surface"] = None
+    if mode == "web":
+        data["headless"] = None
+        data["tmux"]["primary_window_role"] = "supervisor_logs"
+        data["launch_plan"]["native_surface_kind"] = "web"
+    write_session_manifest(path, data)
+    selected = _registry_record(manifest_path=path, session_root=path.parent)
+    selected = _register(
+        tmp_path,
+        monkeypatch,
+        selected.model_copy(
+            update={"identity": RegistryIdentityV1(tool=tool, backend=backend), "mode": mode}
         ),
     )
-    monkeypatch.setattr(
-        runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
-    )
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "publish_managed_agent_record",
-        lambda updated_record, **kwargs: captured.setdefault("record", updated_record),
-    )
+    if purge:
+        other = _register(
+            tmp_path,
+            monkeypatch,
+            _registry_record(
+                manifest_path=tmp_path / "other" / "manifest.json",
+                session_root=tmp_path / "other",
+                agent_id="other",
+                agent_name="other",
+            ),
+        )
+    memo = tmp_path / ".houmao/memory/agents/agent-joined/houmao-memo.md"
+    memo.write_text("keep")
+    page = memo.parent / "pages" / "notes"
+    page.write_text("saved")
+    monkeypatch.setattr(runtime_cleanup, "tmux_session_exists", lambda **_: False)
 
-    payload = runtime_cleanup.remove_managed_agent_session(
-        agent_id="agent-joined",
-        agent_name=None,
-        manifest_path=None,
-        session_root=None,
-        dry_run=False,
-    )
+    def remove(preview: bool) -> dict:
+        """Exercise the public removal operation."""
+        return runtime_cleanup.remove_managed_agent_session(
+            agent_id=selected.agent_id, agent_name=None, dry_run=preview, purge=purge
+        )
 
-    assert not session_root.exists()
-    assert {action["artifact_kind"] for action in payload["applied_actions"]} == {
-        "managed_agent_registry_record",
-        "session_root",
-    }
-    assert payload["summary"]["registry_lifecycle_action"] == "retire"
-    assert captured["record"].lifecycle.state == "retired"
-    assert captured["record"].lifecycle.relaunchable is False
-
-
-def test_managed_session_cleanup_purges_registry_record_when_requested(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    manifest_path = _write_runtime_manifest(tmp_path)
-    session_root = manifest_path.parent.resolve()
-    record = _registry_record(
-        manifest_path=manifest_path,
-        session_root=session_root,
-        lifecycle_state="stopped",
-    )
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(runtime_cleanup, "load_managed_agent_record_by_agent_id", lambda _: record)
-
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "_resolve_local_cleanup_registry_record",
-        lambda *, agent_id, agent_name: (
-            record if agent_id == "agent-joined" and agent_name is None else None
-        ),
-    )
-    monkeypatch.setattr(
-        runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
-    )
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "remove_managed_agent_record",
-        lambda agent_id, generation_id=None: (
-            captured.update({"agent_id": agent_id, "generation_id": generation_id}) or True
-        ),
-    )
-
-    payload = runtime_cleanup.remove_managed_agent_session(
-        agent_id="agent-joined",
-        agent_name=None,
-        manifest_path=None,
-        session_root=None,
-        dry_run=False,
-        purge=True,
-    )
-
-    assert not session_root.exists()
-    assert payload["summary"]["registry_lifecycle_action"] == "purge"
-    assert {action["proposed_action"] for action in payload["applied_actions"]} == {
+    before = path.read_bytes()
+    assert {a["proposed_action"] for a in remove(True)["planned_actions"]} == {
         "remove",
-        "purge",
+        "purge" if purge else "retire",
     }
-    assert captured == {"agent_id": "agent-joined", "generation_id": "generation-1"}
+    assert path.read_bytes() == before
+    assert registry_storage.load_managed_agent_record_by_agent_id(selected.agent_id) == selected
+    assert not registry_storage._pending_removal_path(selected.agent_id).exists()
+    result = remove(False)
+    assert not result["blocked_actions"]
+    assert not path.parent.exists()
+    assert memo.read_text() == "keep" and page.read_text() == "saved"
+    current = registry_storage.load_managed_agent_record_by_agent_id(selected.agent_id)
+    if purge:
+        assert current is None
+        assert registry_storage.load_managed_agent_record_by_agent_id("other") == other
+    else:
+        assert current.lifecycle.state == "retired" and not current.lifecycle.relaunchable
+        with pytest.raises(click.ClickException, match="retired"):
+            managed_agents.start_managed_agent(
+                managed_agents.select_local_managed_agent_record(
+                    current, agent_ref=current.agent_id
+                )
+            )
+        purged = runtime_cleanup.remove_managed_agent_session(
+            agent_id=selected.agent_id, agent_name=None, dry_run=False, purge=True
+        )
+        assert not purged["blocked_actions"]
+        assert registry_storage.load_managed_agent_record_by_agent_id(selected.agent_id) is None
+        assert memo.read_text() == "keep" and page.read_text() == "saved"
 
 
 def test_managed_session_cleanup_dry_run_reports_registry_lifecycle_action(
@@ -1206,12 +1210,12 @@ def test_managed_session_cleanup_dry_run_reports_registry_lifecycle_action(
     )
     monkeypatch.setattr(
         runtime_cleanup,
-        "publish_managed_agent_record",
+        "prepare_managed_removal",
         lambda updated_record: (_ for _ in ()).throw(AssertionError("unexpected publish")),
     )
     monkeypatch.setattr(
         runtime_cleanup,
-        "remove_managed_agent_record",
+        "finalize_managed_removal",
         lambda agent_id, generation_id=None: (_ for _ in ()).throw(
             AssertionError("unexpected purge")
         ),
@@ -1257,7 +1261,7 @@ def test_managed_session_cleanup_blocks_active_registry_record_even_without_live
     )
     monkeypatch.setattr(
         runtime_cleanup,
-        "publish_managed_agent_record",
+        "prepare_managed_removal",
         lambda updated_record: (_ for _ in ()).throw(AssertionError("unexpected retire")),
     )
 
@@ -1296,8 +1300,13 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
         session_root=session_root,
         lifecycle_state="active",
     )
-    current = record.model_copy(update={"generation_id": "next"}) if generation_changes else record
-    monkeypatch.setattr(runtime_cleanup, "load_managed_agent_record_by_agent_id", lambda _: current)
+    record = _register(tmp_path, monkeypatch, record)
+    if generation_changes:
+        monkeypatch.setattr(
+            runtime_cleanup,
+            "load_managed_agent_record_by_agent_id",
+            lambda _: record.model_copy(update={"generation_id": "next"}),
+        )
 
     monkeypatch.setattr(
         runtime_cleanup,
@@ -1310,7 +1319,7 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
         runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: False
     )
     monkeypatch.setattr(
-        runtime_cleanup,
+        managed_agents,
         "probe_tmux_backed_authority",
         lambda **kwargs: TmuxBackedAuthorityHealth(
             state="stale_missing_session",
@@ -1318,21 +1327,6 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
             primary_window_exists=False,
             primary_pane_exists=False,
         ),
-    )
-    cleanup_calls: list[str] = []
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "kill_tmux_session",
-        lambda *, session_name: cleanup_calls.append(session_name),
-    )
-    purge_calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "remove_managed_agent_record",
-        lambda agent_id, *, generation_id=None: (
-            purge_calls.append((agent_id, generation_id)),
-            True,
-        )[1],
     )
 
     payload = runtime_cleanup.remove_managed_agent_session(
@@ -1345,7 +1339,6 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
         purge=True,
     )
 
-    assert cleanup_calls == []
     assert session_root.exists() is (dry_run or generation_changes)
     if generation_changes:
         assert payload["planned_actions"] == []
@@ -1354,13 +1347,14 @@ def test_managed_session_cleanup_purge_registry_fences_stale_authority(
     else:
         actions = payload["planned_actions" if dry_run else "applied_actions"]
         assert {row["artifact_kind"] for row in actions} == {
+            "managed_agent_process",
             "session_root",
             "managed_agent_registry_record",
         }
         assert payload["blocked_actions"] == []
-    assert purge_calls == (
-        [] if dry_run or generation_changes else [(record.agent_id, record.generation_id)]
-    )
+    assert (
+        registry_storage.load_managed_agent_record_by_agent_id(record.agent_id) is not None
+    ) == (dry_run or generation_changes)
 
 
 @pytest.mark.parametrize(
@@ -1400,7 +1394,7 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         runtime_cleanup, "tmux_session_exists", lambda *, session_name, allow_missing_server: True
     )
     monkeypatch.setattr(
-        runtime_cleanup,
+        managed_agents,
         "probe_tmux_backed_authority",
         lambda **kwargs: TmuxBackedAuthorityHealth(
             state="degraded_missing_primary",
@@ -1433,12 +1427,12 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         if not kill_succeeds:
             raise TmuxCommandError("tmux kill-session exited with status 23", returncode=23)
 
-    monkeypatch.setattr(runtime_cleanup, "kill_tmux_session", _kill)
-    purged: list[str] = []
+    monkeypatch.setattr(managed_agents, "kill_tmux_session", _kill)
+    record = _register(tmp_path, monkeypatch, record)
     monkeypatch.setattr(
         runtime_cleanup,
-        "remove_managed_agent_record",
-        lambda agent_id, *, generation_id=None: purged.append(agent_id) or True,
+        "load_managed_agent_record_by_agent_id",
+        registry_storage.load_managed_agent_record_by_agent_id,
     )
 
     payload = runtime_cleanup.remove_managed_agent_session(
@@ -1451,6 +1445,11 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         purge=True,
     )
 
+    purged = (
+        [record.agent_id]
+        if registry_storage.load_managed_agent_record_by_agent_id(record.agent_id) is None
+        else []
+    )
     if dry_run:
         assert manifest_path.exists()
         assert cleanup_calls == [] and purged == []
@@ -1483,8 +1482,7 @@ def test_managed_session_cleanup_purge_registry_checks_degraded_remnant_teardown
         assert purged == []
         assert payload["applied_actions"] == []
         blocked = payload["blocked_actions"][0]
-        assert "teardown" in blocked["reason"]
-        assert "exited with status 23" in blocked["details"]["tmux_error"]
+        assert "exited with status 23" in blocked["reason"]
 
 
 @pytest.mark.parametrize("lifecycle_state", ["active", "stopped"])
@@ -1524,8 +1522,8 @@ def test_managed_session_cleanup_preserves_artifacts_when_owner_probe_fails(
     monkeypatch.setattr(
         runtime_cleanup, "_resolve_local_cleanup_registry_record", lambda **_: record
     )
-    monkeypatch.setattr(runtime_cleanup, "remove_managed_agent_record", _unexpected_mutation)
-    monkeypatch.setattr(runtime_cleanup, "publish_managed_agent_record", _unexpected_mutation)
+    monkeypatch.setattr(runtime_cleanup, "prepare_managed_removal", _unexpected_mutation)
+    monkeypatch.setattr(runtime_cleanup, "finalize_managed_removal", _unexpected_mutation)
 
     with tmux_server_scope(Path(owner_socket).with_name("enclosing.sock")):
         payload = runtime_cleanup.remove_managed_agent_session(
@@ -1576,7 +1574,7 @@ def test_managed_session_cleanup_without_force_blocks_broken_active_even_with_pu
     )
     probe_calls: list[str] = []
     monkeypatch.setattr(
-        runtime_cleanup,
+        managed_agents,
         "probe_tmux_backed_authority",
         lambda *, session_name: probe_calls.append(session_name),
     )
@@ -1719,19 +1717,9 @@ def test_remove_with_force_stops_healthy_active_agent_before_retiring(
         session_root=session_root,
         lifecycle_state="stopped",
     )
-    records = [active_record, stopped_record]
+    active_record = _register(tmp_path, monkeypatch, active_record)
     monkeypatch.setattr(
-        runtime_cleanup,
-        "load_managed_agent_record_by_agent_id",
-        lambda _: records.pop(0) if len(records) > 1 else records[0],
-    )
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "_resolve_local_cleanup_registry_record",
-        lambda **_: active_record,
-    )
-    monkeypatch.setattr(
-        runtime_cleanup,
+        managed_agents,
         "probe_tmux_backed_authority",
         lambda **_: TmuxBackedAuthorityHealth(
             state="healthy",
@@ -1746,14 +1734,10 @@ def test_remove_with_force_stops_healthy_active_agent_before_retiring(
         managed_agents,
         "stop_managed_agent",
         lambda target: (
-            stop_calls.append(target.agent_ref) or SimpleNamespace(success=True, detail="stopped")
+            stop_calls.append(target.agent_ref)
+            or _register(tmp_path, monkeypatch, stopped_record)
+            and SimpleNamespace(success=True, detail="stopped")
         ),
-    )
-    published: list[ManagedAgentRegistryRecordV3] = []
-    monkeypatch.setattr(
-        runtime_cleanup,
-        "publish_managed_agent_record",
-        lambda updated, **_: published.append(updated) or updated,
     )
 
     payload = runtime_cleanup.remove_managed_agent_session(
@@ -1767,10 +1751,10 @@ def test_remove_with_force_stops_healthy_active_agent_before_retiring(
     assert stop_calls == ["agent-joined"]
     assert not session_root.exists()
     assert payload["blocked_actions"] == []
-    assert len(published) == 1
-    assert published[0].lifecycle.state == "retired"
-    assert published[0].lifecycle.stop_reason == "removed"
-    assert published[0].lifecycle.relaunchable is False
+    published = registry_storage.load_managed_agent_record_by_agent_id(active_record.agent_id)
+    assert published.lifecycle.state == "retired"
+    assert published.lifecycle.stop_reason == "removed"
+    assert published.lifecycle.relaunchable is False
 
 
 def test_managed_session_logs_missing_manifest_still_cleans_remaining_artifacts(
@@ -2120,3 +2104,66 @@ def test_mailbox_cleanup_fancy_output_lists_action_lines(tmp_path: Path) -> None
     assert "mailbox_registration" in result.output
     assert "Preserved Actions" in result.output
     assert "canonical_messages" in result.output
+
+
+@pytest.mark.parametrize("failure", ["before", "delete", "commit", "after"])
+@pytest.mark.parametrize("purge", [False, True])
+def test_interrupted_removal_retries_only_the_same_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, purge: bool
+) -> None:
+    """Exercise both sides of each durable boundary with a real registry."""
+
+    manifest = _write_runtime_manifest(tmp_path)
+    root = manifest.parent
+    selected = _register(
+        tmp_path, monkeypatch, _registry_record(manifest_path=manifest, session_root=root)
+    )
+    monkeypatch.setattr(runtime_cleanup, "tmux_session_exists", lambda **_: False)
+    receipt = registry_storage._pending_removal_path(selected.agent_id)
+
+    def remove(action: bool = purge) -> dict:
+        """Retry by ID without creating a new session."""
+        return runtime_cleanup.remove_managed_agent_session(
+            agent_id=selected.agent_id, agent_name=None, purge=action
+        )
+
+    def fail(*args: object, **kwargs: object) -> None:
+        """Model a storage error."""
+        raise OSError("disk unavailable")
+
+    with monkeypatch.context() as patch:
+        if failure == "before":
+            patch.setattr(runtime_cleanup, "prepare_managed_removal", fail)
+        elif failure == "delete":
+            patch.setattr(runtime_cleanup, "remove_path", fail)
+        elif failure == "commit":
+            patch.setattr(runtime_cleanup, "finalize_managed_removal", fail)
+        else:
+            original = Path.unlink
+
+            def unlink(path: Path, **kwargs: object) -> None:
+                """Leave an already committed receipt."""
+                if path == receipt:
+                    fail()
+                original(path, **kwargs)
+
+            patch.setattr(Path, "unlink", unlink)
+        failed = remove()
+        reason = failed["blocked_actions"][0]["reason"]
+        assert selected.agent_id in reason and "disk unavailable" in reason
+    assert root.exists() == (failure in {"before", "delete"})
+    if failure == "commit":
+        assert "removed" in reason and "retry" in reason
+        assert remove(not purge)["blocked_actions"]
+        root.mkdir()
+        (root / "untouched").write_text("keep")
+        assert remove()["blocked_actions"]
+        assert (root / "untouched").read_text() == "keep"
+        (root / "untouched").unlink()
+        root.rmdir()
+    if failure == "after":
+        assert "committed" in reason
+    assert not remove()["blocked_actions"]
+    assert not root.exists() and not receipt.exists()
+    current = registry_storage.load_managed_agent_record_by_agent_id(selected.agent_id)
+    assert current is None if purge else current.lifecycle.state == "retired"

@@ -220,3 +220,33 @@ def test_persisted_socket_does_not_resolve_foreign_path(tmp_path: Path) -> None:
     record = SessionManifestTmuxSectionV1(session_name="agent", socket_path=str(target))
     assert record.socket_path == str(target)
     assert not target.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "error,absent",
+    [
+        ("no server running on /owner/test.sock", True),
+        ("error connecting to /owner/test.sock (No such file or directory)", True),
+        ("no server running on /owner/other.sock", False),
+        ("error connecting to /owner/test.sock (Connection refused)", False),
+        ("no server running on /owner/test.sock\nPermission denied", False),
+        ("", False),
+    ],
+)
+def test_observation_classifies_exact_absence(
+    monkeypatch: pytest.MonkeyPatch, error: str, absent: bool
+) -> None:
+    """Only an exact cold-socket result classifies as absence."""
+
+    server = TmuxServer("/owner/test.sock")
+    monkeypatch.setattr(
+        server, "command", lambda args: tmux.TmuxCommandResult(tuple(args), 1, "", error)
+    )
+    with pytest.raises(TmuxObservationUnavailable) as caught:
+        server.observe_session("agent")
+    assert isinstance(caught.value, tmux.TmuxServerAbsent) is absent
+    monkeypatch.setattr(
+        server, "command", lambda args: tmux.TmuxCommandResult(tuple(args), 0, "", "")
+    )
+    with pytest.raises(TmuxInvalidObservation):
+        server.list_sessions()

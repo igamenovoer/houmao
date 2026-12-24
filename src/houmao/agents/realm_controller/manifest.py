@@ -523,7 +523,9 @@ class MailboxBindingConflict(SessionManifestError):
 
 
 @contextmanager
-def _session_manifest_lock(path: Path, *, require_manifest: bool = False) -> Iterator[None]:
+def _session_manifest_lock(
+    path: Path, *, require_manifest: bool = False, blocking: bool = True
+) -> Iterator[None]:
     """Serialize participating processes without holding a replaceable inode lock."""
 
     lock_path = path.with_name(f".{path.name}.lock")
@@ -546,7 +548,12 @@ def _session_manifest_lock(path: Path, *, require_manifest: bool = False) -> Ite
             ) from None
         raise
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SessionManifestError(
+                "Runtime manifest is busy. Retry the lifecycle operation."
+            ) from exc
         if require_manifest and not path.is_file():
             raise SessionManifestError(
                 "Runtime generation handoff requires the existing session manifest"
@@ -1088,6 +1095,8 @@ def _build_manifest_tmux_section(
         "session_name": tmux_session_name,
         "socket_path": socket_path,
         "server_allow_start": current_tmux_allow_start(),
+        "server_pid": None,
+        "server_birth_token": None,
         "primary_window_index": "0",
         "primary_window_role": "supervisor_logs"
         if request.launch_plan.mode in {"service", "web"}

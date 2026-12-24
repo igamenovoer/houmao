@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 import shutil
@@ -155,6 +158,41 @@ def list_tmux_sessions() -> set[str]:
     return TmuxServer().list_sessions(allow_missing_server=True)
 
 
+_CREATED_TERMINALS: ContextVar[dict[tuple[str, str], tuple[int, str, str]] | None] = ContextVar(
+    "created_terminals", default=None
+)
+
+
+@contextmanager
+def terminal_receipt_scope() -> Iterator[None]:
+    """Collect exact tmux births during one launch or replacement."""
+
+    token = _CREATED_TERMINALS.set({})
+    try:
+        yield
+    finally:
+        _CREATED_TERMINALS.reset(token)
+
+
+def verified_terminal_server(socket_path: str, session_name: str) -> tuple[int, str] | None:
+    """Verify that the acquired session still belongs to the original server."""
+
+    receipt = (_CREATED_TERMINALS.get() or {}).get((socket_path, session_name))
+    if receipt is None:
+        return None
+    pid, birth, session_id = receipt
+    server = TmuxServer(socket_path, allow_start=False)
+    observed = server.display_format(
+        f"={session_name}:", "#{pid} #{session_id} #{session_name}", timeout_seconds=3
+    )
+    if (
+        observed != f"{pid} {session_id} {session_name}"
+        or _dispatch_origin_birth_token(pid) != birth
+    ):
+        raise SessionManifestError("New tmux server or session identity changed before publication")
+    return pid, birth
+
+
 def create_tmux_session(
     *, session_name: str, working_directory: Path, launch_plan: LaunchPlan | None = None
 ) -> None:
@@ -173,12 +211,14 @@ def create_tmux_session(
         server.native_environment(), excluded_names=masked_names
     )
     startup = current_runtime_startup()
+    receipts = _CREATED_TERMINALS.get()
+    capture = startup is not None or receipts is not None
     result = server.start(
         [
             "new-session",
             "-d",
             "-E",
-            *(["-P", "-F", "#{pid} #{session_id}"] if startup is not None else []),
+            *(["-P", "-F", "#{pid} #{session_id}"] if capture else []),
             "-s",
             session_name,
             "-c",
@@ -188,7 +228,7 @@ def create_tmux_session(
         environment=environment,
     )
     if result.returncode == 0:
-        if startup is not None:
+        if capture:
             match = re.fullmatch(r"(\d+) (\$\d+)", result.stdout.strip())
             if match is None:
                 raise TmuxCommandError("tmux did not return the new session's identity")
@@ -197,6 +237,10 @@ def create_tmux_session(
             birth = _dispatch_origin_birth_token(server_pid)
             if birth is None:
                 raise TmuxCommandError("Cannot verify the new session's tmux server")
+            if receipts is not None:
+                receipts[server.socket_path, session_name] = (server_pid, birth, session_id)
+        if startup is not None:
+            assert birth is not None
             startup.record_terminal(
                 socket=server.socket_path, session_name=session_name, session_id=session_id
             )
@@ -479,6 +523,8 @@ class TmuxBackedAuthorityHealth:
     primary_window_handle_valid: bool | None = None
     primary_pane_handle_valid: bool | None = None
     session_id: str | None = None
+    server_exited: bool = False
+    observed_binding: SessionManifestTmuxSectionV1 | None = None
 
 
 def probe_tmux_backed_authority(

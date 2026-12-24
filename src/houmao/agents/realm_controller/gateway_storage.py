@@ -1096,8 +1096,54 @@ def load_gateway_current_instance(path: Path) -> GatewayCurrentInstanceV1:
 def write_gateway_current_instance(path: Path, payload: GatewayCurrentInstanceV1) -> None:
     """Persist current-instance run metadata atomically."""
 
-    _write_json(path, payload.model_dump(mode="json"))
+    _write_json(path, payload.model_dump(mode="json"), private=True)
     _write_text(path.parent / "gateway.pid", f"{payload.pid}\n")
+
+
+def verify_gateway_process(
+    paths: GatewayPaths,
+    instance: GatewayCurrentInstanceV1,
+    *,
+    agent_id: str | None,
+    generation: str | None,
+    context_id: str | None,
+) -> bool:
+    """Return whether this exact gateway lives, rejecting ambiguous or conflicting evidence."""
+
+    from houmao.agents.realm_controller.backends.dispatch_control import (
+        _dispatch_origin_birth_token,
+    )
+    from houmao.agents.realm_controller.owner_admission import owner_process_has_exited
+
+    pid, birth = instance.pid, instance.process_birth_token
+    endpoint = instance.endpoint_descriptor
+    if (
+        not birth
+        or endpoint is None
+        or endpoint.target.incarnation != generation
+        or endpoint.target.owner.agent_id != agent_id
+        or endpoint.target.owner.context_id != context_id
+        or (paths.pid_path.exists() and read_pid_file(paths.pid_path) != pid)
+    ):
+        raise SessionManifestError("Predecessor gateway generation or process evidence conflicts")
+    if owner_process_has_exited(pid, birth):
+        return False
+    if _dispatch_origin_birth_token(pid) != birth:
+        raise SessionManifestError("Cannot verify the predecessor gateway process birth")
+    proc = Path(f"/proc/{pid}")
+    try:
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        module = b"houmao.agents.realm_controller.gateway_service"
+        if proc.stat().st_uid != os.geteuid() or argv[1:5] != [
+            b"-m",
+            module,
+            b"--gateway-root",
+            os.fsencode(paths.gateway_root),
+        ]:
+            raise SessionManifestError("Predecessor gateway process does not own the selected root")
+    except OSError as exc:
+        raise SessionManifestError("Cannot establish gateway process ownership") from exc
+    return True
 
 
 def build_gateway_manifest(
@@ -2568,16 +2614,18 @@ def _load_json_mapping(path: Path, *, missing_prefix: str) -> GatewayJsonObject:
     return cast(GatewayJsonObject, payload)
 
 
-def _write_json(path: Path, payload: GatewayJsonObject) -> None:
+def _write_json(path: Path, payload: GatewayJsonObject, *, private: bool = False) -> None:
     """Atomically persist one JSON object to disk."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temp_path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temp_path.replace(path)
+    try:
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _write_text(path: Path, text: str) -> None:

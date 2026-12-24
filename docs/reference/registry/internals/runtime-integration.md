@@ -159,6 +159,8 @@ On authoritative stop for a tmux-backed session:
 
 If stopped-record publication fails after the session was already stopped, the runtime keeps the successful stop result and falls back to clearing the record rather than turning the stop into a failure.
 
+The owner serializes start, restart, stop, rebuild, and removal by ID outside the removable session and record directories. Before removing a stopped session, it validates the manifest and records a private receipt under `.managed-agent-lifecycle/`. Ordinary registry writers cannot replace an agent pending removal. After deletion the owner compares the exact record and commits only the reserved retirement or purge. An interrupted commit can resume with the same command while the root is absent and the record unchanged. A missing manifest alone supplies no authority. Previewing with `--dry-run` creates no receipt.
+
 `agents single ... remove` is the destructive lifecycle step for managed sessions: after successful session-root removal (stopping live or broken active sessions first when `--force` is passed), `remove` retires the record (`retired`, `relaunchable = false`) by default or deletes it entirely when `--purge` is requested while preserving managed memory.
 
 ## Current Implementation Notes

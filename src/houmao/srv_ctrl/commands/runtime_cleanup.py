@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import os
 from pathlib import Path
@@ -20,8 +21,6 @@ from houmao.agents.hermes_profile_cleanup import (
 )
 from houmao.agents.realm_controller.backends.hermes_native import hermes_profile_lifecycle_lock
 from houmao.agents.realm_controller.backends.tmux_runtime import (
-    kill_tmux_session,
-    probe_tmux_backed_authority,
     tmux_session_exists,
 )
 from houmao.execution.tmux import TmuxCommandError, tmux_server_scope
@@ -37,16 +36,27 @@ from houmao.agents.realm_controller.errors import (
 from houmao.agents.realm_controller.gateway_storage import gateway_paths_from_session_root
 from houmao.agents.realm_controller.loaders import load_brain_manifest
 from houmao.agents.realm_controller.manifest import (
+    _session_manifest_lock,
     load_session_manifest,
     parse_session_manifest_payload,
     runtime_owned_session_root_from_manifest_path,
 )
+from houmao.agents.realm_controller.owner_admission import (
+    guard_owner_operation,
+    owner_operation_guard_exists,
+    OwnerAdmissionError,
+)
+from houmao.agents.realm_controller.runtime import settle_saved_execution
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
 from houmao.agents.realm_controller.registry_storage import (
+    managed_lifecycle_lock,
     load_managed_agent_record_by_agent_id,
-    publish_managed_agent_record,
+    prepare_managed_removal,
+    require_unreserved_session,
+    cancel_intact_removal,
+    finalize_managed_removal,
+    finish_committed_removal,
     record_path_for_agent_id,
-    remove_managed_agent_record,
     load_external_managed_agent_record_by_agent_id,
     resolve_cleanup_managed_agent_record_by_agent_id,
     resolve_cleanup_managed_agent_records_by_name,
@@ -68,7 +78,7 @@ from houmao.project.overlay import (
 )
 
 from .cleanup_support import CleanupAction, build_cleanup_payload, remove_path
-from .managed_agents import _list_registry_records
+from .managed_agents import _list_registry_records, _probe_recorded_terminal
 from .project_aware_wording import describe_runtime_root_selection
 
 
@@ -242,12 +252,58 @@ def remove_managed_agent_session(
 ) -> dict[str, object]:
     """Remove one managed-agent session envelope and retire or purge its registry record."""
 
+    if (
+        not dry_run
+        and agent_id
+        and not agent_name
+        and manifest_path is None
+        and session_root is None
+        and finish_committed_removal(agent_id, purge=purge)
+    ):
+        return build_cleanup_payload(
+            dry_run=False,
+            scope={"kind": "managed_agent_remove", "agent_id": agent_id, "purge": purge},
+            resolution={"authority": "agent_id", "value": agent_id},
+            planned_actions=[],
+            applied_actions=[],
+            blocked_actions=[],
+            preserved_actions=[],
+            extra_summary={
+                "registry_lifecycle_action": "purge" if purge else "retire",
+                "already_committed": True,
+            },
+        )
     target = resolve_managed_session_cleanup_target(
         agent_id=agent_id,
         agent_name=agent_name,
         manifest_path=manifest_path,
         session_root=session_root,
     )
+    selected_id = (
+        target.registry_record.agent_id
+        if target.registry_record
+        else (target.payload.agent_id if target.payload else None)
+    )
+    with (
+        managed_lifecycle_lock(selected_id, removal=True)
+        if selected_id and not dry_run
+        else nullcontext()
+    ):
+        return _remove_selected_session(
+            target, dry_run=dry_run, force=force, purge=purge, expected_record=expected_record
+        )
+
+
+def _remove_selected_session(
+    target: ResolvedManagedSessionCleanupTarget,
+    *,
+    dry_run: bool,
+    force: bool,
+    purge: bool,
+    expected_record: ManagedAgentRegistryRecordV3 | None,
+) -> dict[str, object]:
+    """Recheck the selected owner and remove its session under the lifecycle lock."""
+
     session_details = _cleanup_target_details(target)
 
     planned_actions: list[CleanupAction] = []
@@ -275,13 +331,14 @@ def remove_managed_agent_session(
     forced_stop = False
     live: bool | None = None
     inspection_error: str | None = None
-    tmux_teardown_error: TmuxCommandError | None = None
     force_stop_error: str | None = None
     lifecycle_state = registry_record.lifecycle.state if registry_record is not None else None
     active_record = lifecycle_state == "active"
     session_name: str | None = None
     profile = target.payload.launch_plan.hermes_profile if target.payload is not None else None
     try:
+        if session_root_present and registry_record and not dry_run:
+            require_unreserved_session(registry_record.agent_id)
         binding = _cleanup_target_tmux_binding(target)
         socket_path: str | None = None
         if binding is not None:
@@ -291,142 +348,69 @@ def remove_managed_agent_session(
         if active_record and force:
             assert registry_record is not None
             if binding is not None and session_name is not None and socket_path is not None:
-                with tmux_server_scope(socket_path):
-                    probe = probe_tmux_backed_authority(
-                        session_name=session_name,
-                        primary_window_id=binding.primary_window_id,
-                        primary_pane_id=binding.primary_pane_id,
-                        primary_window_name=binding.primary_window_name,
-                    )
-                    live = probe.session_exists
-                    session_details["terminal_health"] = probe.state
-                    if probe.state == "stale_missing_session":
-                        _require_current_cleanup_authority(target)
-                        force_active_allowed = True
-                        if not dry_run:
-                            if (
-                                registry_record.identity.tool == "hermes"
-                                and target.payload is not None
-                            ):
-                                from houmao.agents.hermes_profile_cleanup import (
-                                    stop_hermes_from_saved_session,
-                                )
-
-                                stop_hermes_from_saved_session(target.manifest_path, target.payload)
-                            forced_stop = True
-                            live = False
-                    elif probe.state == "degraded_missing_primary":
-                        session_id = require_owned_degraded_tmux_session(
-                            registry_record, binding, probe
-                        )
-                        _require_current_cleanup_authority(target)
-                        force_active_allowed = True
-                        stop_action = CleanupAction(
-                            artifact_kind="managed_agent_process",
-                            path=session_action_path,
-                            proposed_action="stop",
-                            reason="stop degraded active managed session because --force was supplied",
-                            details=session_details,
-                        )
-                        if dry_run:
-                            planned_actions.append(stop_action)
-                        else:
-                            if (
-                                registry_record.identity.tool == "hermes"
-                                and target.payload is not None
-                            ):
-                                from houmao.agents.hermes_profile_cleanup import (
-                                    stop_hermes_from_saved_session,
-                                )
-
-                                stop_hermes_from_saved_session(target.manifest_path, target.payload)
-                            try:
-                                kill_tmux_session(session_name=session_name, session_id=session_id)
-                            except TmuxCommandError as exc:
-                                tmux_teardown_error = exc
-                            else:
-                                applied_actions.append(stop_action)
-                                forced_stop = True
-                                live = False
-                    else:
-                        _require_current_cleanup_authority(target)
-                        stop_action = CleanupAction(
-                            artifact_kind="managed_agent_process",
-                            path=session_action_path,
-                            proposed_action="stop",
-                            reason="stop active managed agent because --force was supplied",
-                            details=session_details,
-                        )
-                        if dry_run:
-                            planned_actions.append(stop_action)
-                            force_active_allowed = True
-                        else:
-                            from .managed_agents import (
-                                select_local_managed_agent_record,
-                                stop_managed_agent,
-                            )
-
-                            try:
-                                stop_result = stop_managed_agent(
-                                    select_local_managed_agent_record(
-                                        registry_record,
-                                        agent_ref=registry_record.agent_id,
-                                    )
-                                )
-                            except click.ClickException as exc:
-                                force_stop_error = exc.message
-                            else:
-                                if not stop_result.success:
-                                    force_stop_error = stop_result.detail
-                                else:
-                                    applied_actions.append(stop_action)
-                                    registry_record = load_managed_agent_record_by_agent_id(
-                                        registry_record.agent_id
-                                    )
-                                    forced_stop = True
-                                    force_active_allowed = True
-                                    live = False
-                                    active_record = False
+                probe = _probe_recorded_terminal(registry_record, target.payload)
+                live = probe.session_exists
+                session_details["terminal_health"] = probe.state
+                if probe.state == "degraded_missing_primary":
+                    require_owned_degraded_tmux_session(registry_record, binding, probe)
             else:
-                _require_current_cleanup_authority(target)
-                stop_action = CleanupAction(
-                    artifact_kind="managed_agent_process",
-                    path=session_action_path,
-                    proposed_action="stop",
-                    reason="stop active managed agent because --force was supplied",
-                    details=session_details,
-                )
-                if dry_run:
-                    planned_actions.append(stop_action)
-                    force_active_allowed = True
-                    live = True
-                else:
-                    from .managed_agents import (
-                        select_local_managed_agent_record,
-                        stop_managed_agent,
-                    )
+                live = True
+            _require_current_cleanup_authority(target)
+            force_active_allowed = True
+            stop_action = CleanupAction(
+                artifact_kind="managed_agent_process",
+                path=session_action_path,
+                proposed_action="stop",
+                reason="stop the selected active generation under --force",
+                details=session_details,
+            )
+            if dry_run:
+                planned_actions.append(stop_action)
+            else:
+                from .managed_agents import select_local_managed_agent_record, stop_managed_agent
 
-                    try:
-                        stop_result = stop_managed_agent(
-                            select_local_managed_agent_record(
-                                registry_record,
-                                agent_ref=registry_record.agent_id,
-                            )
+                try:
+                    selected = select_local_managed_agent_record(
+                        registry_record, agent_ref=registry_record.agent_id
+                    )
+                    if binding is not None and probe.state in {
+                        "stale_missing_session",
+                        "degraded_missing_primary",
+                    }:
+                        selected = replace(
+                            selected,
+                            mode="local_stale" if not probe.session_exists else "local_degraded",
+                            terminal_observation=probe,
                         )
-                    except click.ClickException as exc:
-                        force_stop_error = exc.message
+                    stop_result = stop_managed_agent(selected)
+                except click.ClickException as exc:
+                    force_stop_error = exc.message
+                else:
+                    if not stop_result.success:
+                        force_stop_error = stop_result.detail
                     else:
-                        if not stop_result.success:
-                            force_stop_error = stop_result.detail
-                        else:
-                            applied_actions.append(stop_action)
-                            registry_record = load_managed_agent_record_by_agent_id(
-                                registry_record.agent_id
-                            )
-                            forced_stop = True
-                            force_active_allowed = True
-                            live = False
-                            active_record = False
+                        applied_actions.append(stop_action)
+                        stopped = load_managed_agent_record_by_agent_id(registry_record.agent_id)
+                        if (
+                            stopped is None
+                            or stopped.lifecycle.state != "stopped"
+                            or stopped.generation_id != registry_record.generation_id
+                            or stopped.runtime != registry_record.runtime
+                            or stopped.identity != registry_record.identity
+                            or stopped.execution_binding != registry_record.execution_binding
+                            or stopped.terminal.socket_path != registry_record.terminal.socket_path
+                            or stopped.terminal.session_name
+                            != registry_record.terminal.session_name
+                        ):
+                            raise SessionManifestError("Stopped generation changed before removal")
+                        target = _load_cleanup_target_from_registry_record(
+                            record=stopped, authority="agent_id", authority_value=stopped.agent_id
+                        )
+                        _cleanup_target_tmux_binding(target)
+                        registry_record = stopped
+                        forced_stop = True
+                        live = False
+                        active_record = False
         else:
             if profile is not None:
                 try:
@@ -441,13 +425,7 @@ def remove_managed_agent_session(
             if live is False:
                 _require_current_cleanup_authority(target)
 
-        if (
-            profile is not None
-            and forced_stop
-            and not dry_run
-            and tmux_teardown_error is None
-            and force_stop_error is None
-        ):
+        if profile is not None and forced_stop and not dry_run and force_stop_error is None:
             try:
                 require_hermes_profile_quiescent(profile)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -474,16 +452,6 @@ def remove_managed_agent_session(
                 details=session_details,
             )
         )
-    elif tmux_teardown_error is not None:
-        blocked_actions.append(
-            CleanupAction(
-                artifact_kind="session_root",
-                path=session_action_path,
-                proposed_action="remove",
-                reason="checked teardown of degraded managed tmux session failed",
-                details={**session_details, "tmux_error": str(tmux_teardown_error)},
-            )
-        )
     elif live is None:
         blocked_actions.append(
             CleanupAction(
@@ -492,7 +460,8 @@ def remove_managed_agent_session(
                 proposed_action="remove",
                 reason=(
                     "Managed session liveness could not be verified on the recorded tmux socket. "
-                    "Verify the session from the recorded execution owner and retry."
+                    "Verify the session from the recorded execution owner and retry. "
+                    f"{inspection_error or ''}"
                 ),
                 details={
                     **session_details,
@@ -524,23 +493,60 @@ def remove_managed_agent_session(
             )
         )
     else:
-        if session_root_present:
-            planned_count = len(planned_actions)
-            applied_count = len(applied_actions)
-            _apply_cleanup_action(
-                action=session_action,
-                dry_run=dry_run,
-                planned_actions=planned_actions,
-                applied_actions=applied_actions,
-                blocked_actions=blocked_actions,
-                allowed_roots=(runtime_root,),
+        lock = (
+            _session_manifest_lock(target.manifest_path, require_manifest=True, blocking=False)
+            if registry_record
+            and session_root_present
+            and target.payload is not None
+            and not dry_run
+            else nullcontext()
+        )
+        try:
+            guard = (
+                guard_owner_operation(target.manifest_path, registry_record.generation_id)
+                if registry_record
+                and session_root_present
+                and not dry_run
+                and owner_operation_guard_exists(target.manifest_path)
+                and target.payload is not None
+                and target.payload.gateway_mode == "managed"
+                else nullcontext()
             )
-            if dry_run:
-                session_cleanup_complete = len(planned_actions) > planned_count
-            else:
-                session_cleanup_complete = len(applied_actions) > applied_count
-        else:
-            session_cleanup_complete = True
+            with guard, lock:
+                if registry_record and not dry_run:
+                    _require_current_cleanup_authority(target)
+                    if session_root_present and target.payload is None:
+                        raise SessionManifestError("Cannot verify the registered session manifest")
+                    if session_root_present:
+                        settle_saved_execution(registry_record, target.payload)
+                    prepare_managed_removal(registry_record, session_action_path, purge=purge)
+                if session_root_present:
+                    _apply_cleanup_action(
+                        action=session_action,
+                        dry_run=dry_run,
+                        planned_actions=planned_actions,
+                        applied_actions=applied_actions,
+                        blocked_actions=blocked_actions,
+                        allowed_roots=(runtime_root,),
+                    )
+                    session_cleanup_complete = session_action in (
+                        planned_actions if dry_run else applied_actions
+                    )
+                    if registry_record and not dry_run and not session_cleanup_complete:
+                        _require_current_cleanup_authority(target)
+                        cancel_intact_removal(registry_record, session_action_path, purge=purge)
+                else:
+                    session_cleanup_complete = True
+        except (SessionManifestError, OwnerAdmissionError, OSError, ValueError) as exc:
+            blocked_actions.append(
+                CleanupAction(
+                    artifact_kind="session_root",
+                    path=session_action_path,
+                    proposed_action="remove",
+                    reason=f"Removal for {session_details.get('agent_id')} blocked before registry commit: {exc}. Verify the selected session before retrying.",
+                    details=session_details,
+                )
+            )
 
     if session_cleanup_complete and profile is not None and target.payload is not None:
         brain_manifest_path = Path(target.payload.brain_manifest_path).resolve()
@@ -1937,7 +1943,11 @@ def _apply_cleanup_action(
                 artifact_kind=action.artifact_kind,
                 path=action.path,
                 proposed_action=action.proposed_action,
-                reason=f"{action.reason}; removal failed: {exc}",
+                reason=(
+                    f"{action.reason}; removal failed: {exc}. Verify remaining artifacts before retrying."
+                    if action.artifact_kind != "session_root"
+                    else f"Session removal for {action.details.get('agent_id')} failed: {exc}. Registry unchanged. Verify remaining artifacts before retrying."
+                ),
                 details=action.details,
             )
         )
@@ -2084,33 +2094,42 @@ def _apply_cleanup_registry_lifecycle_action(
         return
 
     try:
-        if lifecycle_action.proposed_action == "retire":
-            publish_managed_agent_record(
-                _build_retired_registry_record_for_cleanup(
-                    record, stop_reason_override=stop_reason_override
-                ),
-                expected_generation_id=record.generation_id,
+        finalize_managed_removal(
+            record,
+            Path(record.runtime.manifest_path).parent,
+            retired=None
+            if purge_registry
+            else _build_retired_registry_record_for_cleanup(
+                record, stop_reason_override=stop_reason_override
+            ),
+        )
+    except (SessionManifestError, OSError, ValueError) as exc:
+        retry = f"houmao-mgr agents single --agent-id {record.agent_id} remove" + (
+            " --purge" if purge_registry else ""
+        )
+        try:
+            current = load_managed_agent_record_by_agent_id(record.agent_id)
+        except (SessionManifestError, OSError):
+            current = record
+        committed = (
+            current is None
+            if purge_registry
+            else (
+                current is not None
+                and current.generation_id == record.generation_id
+                and current.lifecycle.state == "retired"
             )
-        elif lifecycle_action.proposed_action == "purge":
-            removed = remove_managed_agent_record(
-                record.agent_id,
-                generation_id=record.generation_id,
-            )
-            if not removed:
-                raise SessionManifestError(
-                    "shared-registry record was missing or no longer matched the selected generation"
-                )
-        else:
-            raise AssertionError(
-                f"Unsupported cleanup registry lifecycle action {lifecycle_action.proposed_action!r}"
-            )
-    except (SessionManifestError, ValueError) as exc:
+        )
+        outcome = "committed, receipt cleanup failed" if committed else "failed"
         blocked_actions.append(
             CleanupAction(
                 artifact_kind=lifecycle_action.artifact_kind,
                 path=lifecycle_action.path,
                 proposed_action=lifecycle_action.proposed_action,
-                reason=f"{lifecycle_action.reason}; registry update failed: {exc}",
+                reason=(
+                    f"Session for `{record.agent_id}` removed. Registry {lifecycle_action.proposed_action} {outcome}: {exc}. "
+                    f"Verify the record and retry `{retry}` for the same generation."
+                ),
                 details=lifecycle_action.details,
             )
         )
@@ -2133,6 +2152,16 @@ def _require_current_cleanup_authority(target: ResolvedManagedSessionCleanupTarg
     except SessionManifestError:
         current = None
     require_same_recovery_manifest(target.payload, current)
+    if (
+        current is not None
+        and target.payload is not None
+        and (
+            current.backend_state.get("web_identity")
+            != target.payload.backend_state.get("web_identity")
+            or current.native_surface != target.payload.native_surface
+        )
+    ):
+        raise SessionManifestError("Native session identity changed before removal")
 
 
 def _build_cleanup_registry_lifecycle_action(
@@ -2205,6 +2234,7 @@ def _build_retired_registry_record_for_cleanup(
     record_payload["terminal"] = terminal_payload
     record_payload["liveness"] = None
     record_payload["gateway"] = None
+    record_payload["native_surface"] = None
     return ManagedAgentRegistryRecordV3.model_validate(record_payload)
 
 

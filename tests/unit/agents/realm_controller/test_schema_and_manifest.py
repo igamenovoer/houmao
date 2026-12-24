@@ -967,3 +967,32 @@ def test_persisted_legacy_codex_local_interactive_manifest_decodes_without_env(
     assert parsed.tool == "codex"
     assert parsed.mode == "tui"
     assert parsed.backend == "local_interactive"
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_tmux_server_identity_round_trip(tmp_path: Path, live: bool) -> None:
+    """Only a real acquisition carries process evidence across serialization."""
+
+    from houmao.agents.realm_controller.boundary_models import SessionManifestTmuxSectionV1
+
+    binding = SessionManifestTmuxSectionV1(
+        session_name="agent",
+        socket_path="/owner/address",
+        server_allow_start=True,
+        server_pid=123 if live else None,
+        server_birth_token="proc:456" if live else None,
+    )
+    payload = build_session_manifest_payload(
+        SessionManifestRequest(
+            launch_plan=_sample_plan(tmp_path),
+            role_name="role",
+            brain_manifest_path=tmp_path / "brain.yaml",
+            backend_state={},
+            tmux_binding=binding,
+            has_started=live,
+            **_identity_fields("agent"),
+        )
+    )
+    path = tmp_path / "manifest.json"
+    write_session_manifest(path, payload)
+    assert load_session_manifest(path).payload["tmux"] == binding.model_dump()

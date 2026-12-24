@@ -18,10 +18,12 @@ The probe checks the exact session on its recorded socket. For an existing sessi
 |---|---|
 | `healthy` | The selected session and its required primary surface are present. |
 | `degraded_missing_primary` | The selected session exists and its primary window or pane is missing. A gateway remnant may survive. |
-| `stale_missing_session` | A completed query on the recorded socket confirms the session is absent. |
+| `stale_missing_session` | A responding server confirms the exact session is absent, or the owner verifies that its managed server exited and its address has no listener. |
 | Inspection unavailable | An owner mismatch, inaccessible socket, permission error, timeout, or failed query leaves the terminal condition unknown. |
 
 The probe can also report a dead pane, ambiguous primary panes, or stale saved handles. Automatic broken-active recovery requires a confirmed missing session or a missing primary surface. To tear down a surviving session, Houmao verifies the observed session ID against the agent ID and manifest path published in the session.
+
+For `new` and `houmao-default`, the owner checks the saved startup permission, private socket path, original PID and process birth, and an exact tmux diagnostic. The socket file may be missing or left behind. Neither a missing path nor a refused connection alone establishes exit. A live server can lose its socket. Inspection never starts a server. Older records without independent evidence, existing-only sockets and native user defaults remain unavailable if the server cannot be queried.
 
 For unavailable inspection, verify the session from the recorded execution owner before retrying. The runtime artifacts and registry record remain available for verification.
 
@@ -37,11 +39,17 @@ flowchart TD
     E -->|inspection unavailable| L[Verify from the recorded owner]
     E -->|degraded_missing_primary| F[Degraded recovery path]
     E -->|stale_missing_session| G[Stale recovery path]
-    F --> H[Kill gateway remnant]
-    H --> I[Resume from preserved manifest]
-    G --> J{Manifest readable?}
-    J -->|Yes| I
-    J -->|No| K[Fail explicitly and direct to remove --force --purge]
+    F --> H{Can the owner verify shutdown?}
+    G --> H
+    H -->|No| L
+    H -->|Yes| I{Saved relaunch authority usable?}
+    I -->|No| K[Inspect remaining evidence before fresh launch]
+    I -->|Yes| M[Commit stopped record]
+    M -->|stop| N[Keep the home and leave the server alone]
+    M -->|restart| O[Start the successor on the recorded socket]
+    M -->|remove --force| P[Verify and remove the stopped session]
+    O -->|Ready| Q[Active with configured gateway posture]
+    O -->|Clean rollback| R[Correct failure and retry start]
 ```
 
 ## Recovery Paths
@@ -52,21 +60,19 @@ The tmux session exists and the primary window or pane is missing. A gateway rem
 
 **`agents single ... stop`**
 
-1. Stops the verified surviving tmux session.
-2. Publishes a `stopped` record when the saved manifest supports `start`.
-3. Removes the broken active record when revival authority is unavailable.
+The owner verifies the surviving session against the published agent ID and manifest. It checks the generation and process identities, stops the gateway and provider, and removes the verified remnant. A usable manifest lets the owner publish a relaunchable `stopped` record.
 
 **`agents single ... restart`**
 
-1. Stops the verified surviving tmux session (including any surviving auxiliary gateway window).
-2. Restarts through the saved manifest, rebuilding the primary surface and reprovisioning the gateway according to its recorded posture.
-3. Directs the operator to `agents single --agent-id <id> remove --force --purge` followed by `houmao-mgr project agents launch` if the saved authority cannot support a revival.
+After the same checks, the owner starts the successor and restores the primary surface and configured gateway. A bare agent stays bare.
 
 ### Stale (`stale_missing_session`)
 
-The tmux session is entirely missing.
+A detached gateway can outlive its tmux session. The owner checks the gateway process birth, root and generation, and checks the Web or service owner before shutdown. Teardown needs no terminal writes. Uncertain ownership or incomplete shutdown blocks replacement and deletion. Keep the evidence available for inspection.
 
-`stop` publishes a `stopped` record when the saved manifest supports `start`. `restart` revives a fresh live tmux container on the preserved home from that authority and republishes `active` lifecycle metadata. If the manifest authority is unreadable or unavailable, `restart` fails explicitly and directs the operator to `houmao-mgr agents single --agent-id <id> remove --force --purge` followed by `houmao-mgr project agents launch`.
+Use `houmao-mgr agents single --agent-id <id> restart` while the record is active. With a usable manifest this keeps the ID, home, memory, saved socket, chat selection policy, and gateway settings. The new tmux session can have a different name. A verified managed server exit needs no manual bootstrap. To leave the agent stopped, use `stop` instead.
+
+A failed action exits nonzero and retains its diagnostic. After a clean rollback to `stopped`, correct the failure and use `houmao-mgr agents single --agent-id <id> start`. If rollback reports incomplete cleanup, verify the generation and remaining processes first. When the manifest cannot support relaunch, resolve ownership and verify shutdown before attempting `remove --force --purge` and a fresh `houmao-mgr project agents launch`. Force cannot override missing evidence.
 
 ## Removal Integration
 
@@ -76,6 +82,10 @@ The tmux session is entirely missing.
 - If a session survives, `remove --force` verifies ownership and requires successful teardown before removing artifacts.
 - Registry deletion (`--purge`) follows successful session-root removal or validated absence.
 - With `--dry-run`, `remove` reports planned actions supported by the same evidence without mutating state.
+
+Preview with `houmao-mgr agents single --agent-id <id> remove --dry-run`. Add `--purge` to preview deletion of the registry record. A busy lifecycle operation must finish before removal can proceed.
+
+If deletion fails, check the remaining session files and the execution owner. A failed deletion leaves the registry unchanged. If deletion succeeded but the registry write failed, retry the same command, including the original purge choice. The owner checks its private receipt, the unchanged stopped generation, and the absence of the session directory. Do not start the agent from a leftover record or delete a directory that has reappeared. A changed owner or an incomplete, unverifiable session needs inspection.
 
 Default `remove` on a `stopped` session deletes the session root and retires the registry record to `retired` (`relaunchable = false`). Session-scoped log and mailbox-secret maintenance remains under `agents single ... cleanup logs|mailbox`.
 

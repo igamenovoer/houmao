@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import json
-import uuid
-import fcntl
-import os
-from errno import EEXIST, ENOTEMPTY
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from errno import EEXIST, ENOTEMPTY
+import fcntl
+import hashlib
+import json
+import os
 from pathlib import Path
+import stat
+import threading
+import uuid
 from typing import Callable, Iterator, Literal, Mapping
 
 from pydantic import ValidationError
@@ -517,6 +521,7 @@ def _publish_managed_agent_record_locked(
 ) -> ManagedAgentRegistryRecordV3:
     """Validate and replace one record while its logical owner lock is held."""
 
+    _require_no_pending_removal(record.agent_id, env=env)
     current_time = _coerce_now(now)
     try:
         publish_record = _coerce_publish_record(record)
@@ -766,6 +771,7 @@ def _remove_managed_agent_record_locked(
 ) -> bool:
     """Remove the captured owner while publication cannot replace its record."""
 
+    _require_no_pending_removal(agent_id, env=env)
     path = record_path_for_agent_id(agent_id, env=env)
     record_dir = path.parent
 
@@ -847,6 +853,9 @@ def cleanup_stale_managed_agent_records(
     actions: list[RegistryCleanupAction] = []
     for candidate in sorted(paths.live_agents_dir.iterdir()):
         with _managed_agent_record_lock(candidate.name, env=env):
+            if _pending_removal_path(candidate.name, env=env).exists():
+                preserved.append(candidate.name)
+                continue
             if candidate.is_symlink():
                 should_remove = True
                 remove_reason = "shared-registry entry is a symlink"
@@ -1084,6 +1093,55 @@ def _raise_if_conflicting_active_generation(
     )
 
 
+_LIFECYCLE_OWNER: ContextVar[tuple[Path, int, int] | None] = ContextVar(
+    "managed_lifecycle_owner", default=None
+)
+
+
+def _lifecycle_directory(*, env: Mapping[str, str] | None = None) -> Path:
+    """Keep lifecycle locks and pending removals outside both removable trees."""
+
+    directory = resolve_global_registry_root(env=env) / ".managed-agent-lifecycle"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if directory.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise SessionManifestError("Unsafe managed-agent lifecycle directory")
+    return directory
+
+
+@contextmanager
+def managed_lifecycle_lock(
+    agent_id: str, *, env: Mapping[str, str] | None = None, removal: bool = False
+) -> Iterator[None]:
+    """Refuse contention, allowing synchronous nested stop and revival by this owner."""
+
+    key = _normalize_agent_id_component(agent_id)
+    path = _lifecycle_directory(env=env) / f"{key}.lock"
+    owner = (path, os.getpid(), threading.get_ident())
+    if _LIFECYCLE_OWNER.get() == owner:
+        yield
+        return
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SessionManifestError(
+                f"Managed agent `{agent_id}` lifecycle is busy. Retry."
+            ) from exc
+        if not removal and _read_removal(_pending_removal_path(agent_id, env=env)) is not None:
+            raise SessionManifestError(
+                f"Managed agent `{agent_id}` has a pending removal. Retry remove."
+            )
+        token = _LIFECYCLE_OWNER.set(owner)
+        try:
+            yield
+        finally:
+            _LIFECYCLE_OWNER.reset(token)
+    finally:
+        os.close(descriptor)
+
+
 @contextmanager
 def _managed_agent_record_lock(
     agent_id: str, *, env: Mapping[str, str] | None, blocking: bool = True
@@ -1098,11 +1156,238 @@ def _managed_agent_record_lock(
     path = directory / f"{normalized}.lock"
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SessionManifestError(
+                f"Managed agent `{agent_id}` registry record is busy. Retry."
+            ) from exc
         yield
     finally:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         os.close(descriptor)
+
+
+def _pending_removal_path(agent_id: str, *, env: Mapping[str, str] | None = None) -> Path:
+    """Locate a receipt without creating an owner directory during ordinary reads."""
+
+    return (
+        resolve_global_registry_root(env=env)
+        / ".managed-agent-lifecycle"
+        / f"{_normalize_agent_id_component(agent_id)}.removal.json"
+    )
+
+
+def _record_fingerprint(record: ManagedAgentRegistryRecordV3 | None) -> str:
+    """Bind all selected fields without persisting another copy of private metadata."""
+
+    if record is None:
+        return "purged"
+    return hashlib.sha256(
+        json.dumps(record.model_dump(mode="json"), sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _read_removal(path: Path) -> dict[str, object] | None:
+    """Reject foreign, shared, linked, or malformed removal evidence."""
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+        or path.parent.is_symlink()
+    ):
+        raise SessionManifestError("Unsafe pending removal receipt")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise SessionManifestError("Invalid pending removal receipt") from exc
+    if not isinstance(data, dict):
+        raise SessionManifestError("Invalid pending removal receipt")
+    return data
+
+
+def _require_no_pending_removal(agent_id: str, *, env: Mapping[str, str] | None = None) -> None:
+    """Block refresh and teardown until the selected removal commits."""
+
+    path = _pending_removal_path(agent_id, env=env)
+    data = _read_removal(path)
+    if data is not None:
+        current = load_managed_agent_record_by_agent_id(agent_id, env=env)
+        if data.get("agent_id") == agent_id and data.get("result") == _record_fingerprint(current):
+            path.unlink()
+            return
+        raise SessionManifestError(
+            f"Managed agent `{agent_id}` has a pending removal. Retry remove."
+        )
+
+
+def finish_committed_removal(agent_id: str, *, purge: bool) -> bool:
+    """Discard only an exact completed receipt after a commit or unlink failure."""
+
+    path = _pending_removal_path(agent_id)
+    if not path.exists():
+        return False
+    with (
+        managed_lifecycle_lock(agent_id, removal=True),
+        _managed_agent_record_lock(agent_id, env=None, blocking=False),
+    ):
+        receipt = _read_removal(path)
+        if not receipt or receipt.get("purge") is not purge or receipt.get("agent_id") != agent_id:
+            return False
+        current = load_managed_agent_record_by_agent_id(agent_id)
+        if (
+            receipt.get("result") != _record_fingerprint(current)
+            or (purge and current is not None)
+            or (not purge and (current is None or current.lifecycle.state != "retired"))
+            or not isinstance(receipt.get("root"), str)
+        ):
+            return False
+        root = Path(str(receipt["root"]))
+        if root.exists() or root.is_symlink():
+            raise SessionManifestError(
+                "Completed removal has a reappeared session. Verify its owner."
+            )
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise SessionManifestError(
+                f"Removal for `{agent_id}` committed. Retry remove to clear the receipt."
+            ) from exc
+        return True
+
+
+def require_unreserved_session(agent_id: str) -> None:
+    """Never treat a reappeared directory as the subject of a prior reservation."""
+
+    if _read_removal(_pending_removal_path(agent_id)) is not None:
+        raise SessionManifestError("Pending removal conflicts with the present session directory")
+
+
+def _removal_binding(
+    record: ManagedAgentRegistryRecordV3, root: Path, purge: bool
+) -> dict[str, object]:
+    """Check lexical containment and identify the exact selected registry action."""
+
+    if (
+        (
+            record.lifecycle.state != "stopped"
+            and not (
+                purge
+                and record.lifecycle.state == "retired"
+                and not record.lifecycle.relaunchable
+                and not root.exists()
+                and not root.is_symlink()
+            )
+        )
+        or root.resolve() != root
+        or Path(record.runtime.manifest_path) != root / "manifest.json"
+        or (record.runtime.session_root and Path(record.runtime.session_root) != root)
+        or root.parent.parent.name != "sessions"
+    ):
+        raise SessionManifestError(
+            "Removal requires the selected stopped runtime and canonical session root"
+        )
+    path = record_path_for_agent_id(record.agent_id)
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        raise SessionManifestError("Unsafe registry path for removal")
+    current = load_managed_agent_record_by_agent_id(record.agent_id)
+    if current != record:
+        raise SessionManifestError("Registry generation or owner changed before removal")
+    locator = load_executor_locator(record.agent_id)
+    if locator is not None and locator.binding != record.execution_binding:
+        raise SessionManifestError("Execution owner changed before removal")
+    return {
+        "agent_id": record.agent_id,
+        "generation": record.generation_id,
+        "selected": _record_fingerprint(record),
+        "root": str(root),
+        "purge": purge,
+    }
+
+
+def prepare_managed_removal(
+    record: ManagedAgentRegistryRecordV3, root: Path, *, purge: bool
+) -> None:
+    """Reserve one deletion, or accept a matching receipt for an already absent root."""
+
+    _lifecycle_directory()
+    path = _pending_removal_path(record.agent_id)
+    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+        binding = _removal_binding(record, root, purge)
+        existing = _read_removal(path)
+        if existing is not None:
+            existing.pop("result", None)
+            if existing != binding or root.exists() or root.is_symlink():
+                raise SessionManifestError(
+                    "Pending removal conflicts with the selected action or session"
+                )
+            return
+        if record.lifecycle.state == "retired":
+            # A completed retirement already proves deletion. Only its exact tombstone may be purged.
+            _write_json_atomically(path, binding, private=True)
+            return
+        manifest = root / "manifest.json"
+        if not root.is_dir() or not manifest.is_file() or manifest.is_symlink():
+            raise SessionManifestError("Missing verified session and no matching removal receipt")
+        _require_current_runtime_manifest_generation(record)
+        _write_json_atomically(path, binding, private=True)
+
+
+def cancel_intact_removal(record: ManagedAgentRegistryRecordV3, root: Path, *, purge: bool) -> None:
+    """Release a reservation only while the original manifest is still verified."""
+
+    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+        binding = _removal_binding(record, root, purge)
+        path = _pending_removal_path(record.agent_id)
+        if _read_removal(path) == binding and (root / "manifest.json").is_file():
+            _require_current_runtime_manifest_generation(record)
+            path.unlink()
+
+
+def finalize_managed_removal(
+    record: ManagedAgentRegistryRecordV3,
+    root: Path,
+    *,
+    retired: ManagedAgentRegistryRecordV3 | None,
+) -> None:
+    """Commit only the reserved record after its verified session was removed."""
+
+    path = _pending_removal_path(record.agent_id)
+    with _managed_agent_record_lock(record.agent_id, env=None, blocking=False):
+        binding = _removal_binding(record, root, retired is None)
+        receipt = _read_removal(path)
+        if receipt is not None:
+            receipt.pop("result", None)
+        if receipt != binding or root.exists() or root.is_symlink():
+            raise SessionManifestError(
+                "Session removal cannot be verified for the selected generation"
+            )
+        if retired is not None:
+            _require_runtime_generation_handoff(record, retired, record.generation_id)
+            if retired.lifecycle.state != "retired" or retired.lifecycle.relaunchable:
+                raise SessionManifestError("Removal can only publish a retired record")
+            payload = retired.model_dump(mode="json")
+            ManagedAgentRegistryRecordV3.model_validate(payload)
+            validate_payload(payload, MANAGED_AGENT_REGISTRY_SCHEMA)
+        _write_json_atomically(
+            path, {**binding, "result": _record_fingerprint(retired)}, private=True
+        )
+        target = record_path_for_agent_id(record.agent_id)
+        if retired is None:
+            remove_tree_or_path(
+                target.parent, allowed_roots=(global_registry_paths().live_agents_dir,)
+            )
+        else:
+            _write_json_atomically(target, payload)
+        if load_managed_agent_record_by_agent_id(record.agent_id) != retired:
+            raise SessionManifestError("Registry removal commit could not be verified")
+        path.unlink()
 
 
 def _require_runtime_generation_handoff(
@@ -1245,12 +1530,19 @@ def _read_external_managed_agent_record(path: Path) -> ExternalManagedAgentRegis
         ) from exc
 
 
-def _write_json_atomically(path: Path, payload: dict[str, object]) -> None:
+def _write_json_atomically(
+    path: Path, payload: dict[str, object], *, private: bool = False
+) -> None:
     """Persist one JSON payload atomically."""
 
     temp_path = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
     try:
-        temp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with os.fdopen(
+            os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if private else 0o666),
+            "w",
+            encoding="utf-8",
+        ) as stream:
+            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)

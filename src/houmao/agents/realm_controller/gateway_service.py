@@ -2890,6 +2890,11 @@ class GatewayServiceRuntime:
         self.m_file_edits: GatewayFileEdits | None = None
         self.m_file_edit_thread: threading.Thread | None = None
         self.m_deployment: GatewayDeployment | None = None
+        from houmao.agents.realm_controller.backends.dispatch_control import (
+            _dispatch_origin_birth_token,
+        )
+
+        self.m_process_birth: str | None = _dispatch_origin_birth_token(os.getpid())
         self.m_presence_id: str = uuid.uuid4().hex
         self.m_capability_secret: bytes = os.urandom(32)
         self.m_public_attempts: list[float] = []
@@ -11449,6 +11454,7 @@ class GatewayServiceRuntime:
             self.m_paths.current_instance_path,
             GatewayCurrentInstanceV1(
                 pid=self._current_pid(),
+                process_birth_token=self.m_process_birth,
                 host=self.m_host,
                 port=self.m_port,
                 execution_mode=self.m_execution_mode,
@@ -11598,6 +11604,7 @@ class GatewayServiceRuntime:
             self.m_paths.current_instance_path,
             GatewayCurrentInstanceV1(
                 pid=self._current_pid(),
+                process_birth_token=self.m_process_birth,
                 host=self.m_host,
                 port=self.m_port,
                 execution_mode=self.m_execution_mode,

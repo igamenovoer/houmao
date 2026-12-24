@@ -492,6 +492,8 @@ class SessionManifestTmuxSectionV1(_StrictBoundaryModel):
     session_name: str
     socket_path: str | None = None
     server_allow_start: bool | None = None
+    server_pid: int | None = Field(default=None, gt=0, strict=True)
+    server_birth_token: str | None = Field(default=None, min_length=1)
     primary_window_index: str = "0"
     primary_window_role: Literal["managed_agent_surface", "supervisor_logs"] = (
         "managed_agent_surface"
@@ -499,6 +501,16 @@ class SessionManifestTmuxSectionV1(_StrictBoundaryModel):
     primary_window_name: str | None = None
     primary_window_id: str | None = None
     primary_pane_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_server_identity(self) -> "SessionManifestTmuxSectionV1":
+        """Keep a server process identity paired with its concrete address."""
+
+        if (self.server_pid is None) != (self.server_birth_token is None) or (
+            self.server_pid is not None and not self.socket_path
+        ):
+            raise ValueError("tmux server identity requires a PID, birth token and socket")
+        return self
 
     @field_validator("socket_path")
     @classmethod

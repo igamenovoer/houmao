@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import select
 import shlex
 import signal
 import socket
@@ -14,7 +15,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field, replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from datetime import UTC, datetime
 from pathlib import Path
@@ -173,6 +174,8 @@ from .backends.local_interactive import (
     validate_kimi_tui_chat_selection,
 )
 from .backends.tmux_runtime import (
+    terminal_receipt_scope,
+    verified_terminal_server,
     TmuxCommandError,
     TmuxPaneRecord,
     list_tmux_sessions as list_tmux_sessions_shared,
@@ -186,6 +189,7 @@ from .backends.tmux_runtime import (
 )
 from .errors import (
     BackendExecutionError,
+    BrainLaunchRuntimeError,
     GatewayAttachError,
     GatewayDiscoveryError,
     GatewayHttpError,
@@ -246,6 +250,7 @@ from .gateway_storage import (
     is_pid_running,
     live_gateway_env_var_names,
     load_gateway_current_instance,
+    verify_gateway_process,
     load_gateway_desired_config,
     load_gateway_status,
     persist_gateway_desired_config,
@@ -363,6 +368,7 @@ from .registry_models import (
     canonicalize_registry_agent_name,
 )
 from .registry_storage import (
+    managed_lifecycle_lock,
     TMUX_BACKED_REGISTRY_SENTINEL_LEASE_TTL,
     is_live_agent_record_fresh,
     load_managed_agent_record_by_agent_id,
@@ -682,8 +688,45 @@ def _execution_bound_controller(
             "build_shared_registry_record",
         }:
             raise SessionManifestError("Read-only execution scope cannot mutate runtime state")
-        with _runtime_execution_scope(controller.launch_plan, controller.m_tmux_binding):
+        lifecycle = operation.__name__ in {
+            "stop",
+            "restart",
+            "start_stopped_session",
+            "revive_stopped_session",
+        }
+        binding = controller.execution_binding
+        guard = (
+            managed_lifecycle_lock(
+                controller.agent_id, env={HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR: binding.registry_root}
+            )
+            if lifecycle and controller.agent_id and binding and controller.registry_generation_id
+            else nullcontext()
+        )
+        with (
+            _runtime_execution_scope(controller.launch_plan, controller.m_tmux_binding),
+            guard,
+            terminal_receipt_scope() if lifecycle else nullcontext(),
+        ):
             _validate_controller_generation(controller)
+            if lifecycle and binding and controller.agent_id and controller.registry_generation_id:
+                record = load_managed_agent_record_by_agent_id(
+                    controller.agent_id,
+                    env={HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR: binding.registry_root},
+                )
+                expected_state = (
+                    "active" if operation.__name__ in {"stop", "restart"} else "stopped"
+                )
+                if record is not None and (
+                    record.generation_id != controller.registry_generation_id
+                    or record.execution_binding != binding
+                    or record.lifecycle.state != expected_state
+                    or Path(record.runtime.manifest_path) != controller.manifest_path
+                ):
+                    raise SessionManifestError(
+                        "Managed agent lifecycle owner changed before operation"
+                    )
+                if not controller.manifest_path.is_file():
+                    raise SessionManifestError("Managed lifecycle manifest is no longer available")
             generation = controller.registry_generation_id
             if (
                 operation.__name__ not in _OWNER_MAINTENANCE_GUARDED_OPERATIONS
@@ -747,7 +790,11 @@ def _execution_scoped_start(
             allow_start = not (
                 socket_path == current_tmux_socket_path() and current_tmux_allow_start() is False
             )
-        with tmux_server_scope(socket_path, allow_start=allow_start), runtime_startup_scope():
+        with (
+            tmux_server_scope(socket_path, allow_start=allow_start),
+            runtime_startup_scope(),
+            terminal_receipt_scope(),
+        ):
             return operation(*args, **kwargs)
 
     return bound
@@ -895,8 +942,18 @@ class RuntimeSessionController:
         if socket_path is None:
             raise SessionManifestError("Managed terminal receipt requires an owner socket")
         window_name = backend_state.get("tmux_window_name")
+        server = verified_terminal_server(socket_path, session_name)
+        previous = self.m_tmux_binding
+        if previous and (
+            previous.socket_path != socket_path or previous.session_name != session_name
+        ):
+            previous = None
         self.m_tmux_binding = SessionManifestTmuxSectionV1(
             session_name=session_name,
+            server_pid=server[0] if server else (previous.server_pid if previous else None),
+            server_birth_token=server[1]
+            if server
+            else (previous.server_birth_token if previous else None),
             socket_path=socket_path,
             server_allow_start=(
                 self.m_tmux_binding.server_allow_start
@@ -1376,11 +1433,13 @@ class RuntimeSessionController:
             except GatewayDiscoveryError:
                 detach_result = None
             except (OSError, SessionManifestError) as exc:
-                self._record_registry_warning(
-                    "Shared-registry refresh failed during pre-stop gateway detach",
-                    exc,
+                return SessionControlResult(
+                    status="error", action="terminate", detail=f"Gateway shutdown failed: {exc}"
                 )
-                detach_result = None
+            if detach_result is not None and detach_result.status != "ok":
+                return SessionControlResult(
+                    status="error", action="terminate", detail=detach_result.detail
+                )
             if detach_result is not None and detach_result.status == "ok":
                 self.gateway_host = None
                 self.gateway_port = None
@@ -1946,6 +2005,17 @@ class RuntimeSessionController:
             if self.agent_id is not None
             else None
         )
+        if (
+            previous_record is not None
+            and previous_record.lifecycle.state == "stopped"
+            and self.execution_binding is not None
+        ):
+            try:
+                settle_saved_execution(
+                    previous_record, load_registry_mode_authority(previous_record)
+                )
+            except SessionManifestError as exc:
+                return SessionControlResult(status="error", action="start", detail=str(exc))
         previous_has_started = self.has_started
         previous_generation_id = self.registry_generation_id
         previous_web_identity = (
@@ -1955,24 +2025,63 @@ class RuntimeSessionController:
         previous_committed_tmux_binding = self.m_committed_tmux_binding
         previous_tmux_session_name = self.tmux_session_name
         gateway_attach_attempted = False
+        backend_acquired = False
         manifest_mutated = False
 
         def _rollback(detail: str) -> SessionControlResult:
             """Roll back partial startup resources, manifest, and registry state."""
 
             published_generation = self.registry_generation_id
-            _stop_hook_observation_for_controller(self)
-            if gateway_attach_attempted and self.gateway_mode == "managed":
-                try:
-                    self._stop_gateway()
-                except (
-                    GatewayDiscoveryError,
-                    OSError,
-                    SessionManifestError,
-                    TmuxCommandError,
+
+            def require_attempt_owner() -> None:
+                """Fence both teardown and restoration against a replacement."""
+
+                if self.agent_id is None or previous_manifest_bytes is None:
+                    return
+                saved = load_session_manifest(self.manifest_path).payload
+                current = load_managed_agent_record_by_agent_id(self.agent_id)
+                if (
+                    saved.get("agent_id") != self.agent_id
+                    or saved.get("registry_generation_id")
+                    not in {previous_generation_id, published_generation}
+                    or (current is None and previous_record is not None)
+                    or (
+                        current is not None
+                        and (
+                            current.generation_id
+                            not in {previous_generation_id, published_generation}
+                            or Path(current.runtime.manifest_path) != self.manifest_path
+                            or current.execution_binding != self.execution_binding
+                        )
+                    )
                 ):
-                    pass
-            _rollback_stopped_session_revival(self)
+                    raise SessionManifestError("Revival ownership changed before rollback")
+
+            def incomplete(reason: str) -> SessionControlResult:
+                """Keep the primary failure and report incomplete cleanup separately."""
+
+                warning = f"Stopped-session rollback incomplete: {reason}"
+                self.operation_warnings = (*self.operation_warnings, warning)
+                return SessionControlResult(status="error", action="start", detail=detail)
+
+            try:
+                require_attempt_owner()
+                _stop_hook_observation_for_controller(self)
+                if gateway_attach_attempted and self.gateway_mode == "managed":
+                    gateway = self._stop_gateway()
+                    if gateway.status != "ok":
+                        return incomplete(gateway.detail)
+                if backend_acquired:
+                    prior_warnings = self.operation_warnings
+                    _rollback_stopped_session_revival(self)
+                    if self.operation_warnings != prior_warnings:
+                        return incomplete("The successor provider could not be stopped")
+                if isinstance(
+                    self.backend_session, (ManagedServiceSession, KimiWebSession, DshWebSession)
+                ):
+                    self.backend_session.update_launch_plan(previous_launch_plan)
+            except (OSError, BrainLaunchRuntimeError, TmuxCommandError) as exc:
+                return incomplete(str(exc))
             self.has_started = previous_has_started
             self.registry_generation_id = previous_generation_id
             self.m_web_manifest_identity = previous_web_identity
@@ -1984,19 +2093,21 @@ class RuntimeSessionController:
             self.m_registry_handoff_generation = None
             if manifest_mutated and previous_manifest_bytes is not None:
                 try:
-                    with _session_manifest_lock(self.manifest_path):
+                    with _session_manifest_lock(self.manifest_path, require_manifest=True):
+                        require_attempt_owner()
                         _write_session_manifest_locked(
                             self.manifest_path,
                             json.loads(previous_manifest_bytes.decode("utf-8")),
                         )
                 except (OSError, ValueError, SessionManifestError) as restore_exc:
-                    self._record_registry_warning(
-                        "Failed to restore previous session manifest after startup failure",
-                        restore_exc,
-                    )
+                    return incomplete(f"Cannot restore the stopped manifest: {restore_exc}")
             if self.agent_id is not None and published_generation != previous_generation_id:
                 try:
                     if previous_record is not None:
+                        if load_managed_agent_record_by_agent_id(self.agent_id) == previous_record:
+                            return SessionControlResult(
+                                status="error", action="start", detail=detail
+                            )
                         publish_live_agent_record(
                             previous_record,
                             expected_generation_id=published_generation,
@@ -2030,7 +2141,6 @@ class RuntimeSessionController:
                     requested=None,
                 )
         except ValueError as exc:
-            _rollback_stopped_session_revival(self)
             return SessionControlResult(
                 status="error",
                 action="start",
@@ -2065,6 +2175,7 @@ class RuntimeSessionController:
                 self.backend_session.prepare_stopped_revival(
                     tmux_session_name=self.tmux_session_name or self._require_tmux_session_name()
                 )
+                backend_acquired = True
                 self._adopt_terminal_receipt()
                 self._bind_headless_terminal()
             except (BackendExecutionError, TmuxCommandError) as exc:
@@ -2072,18 +2183,18 @@ class RuntimeSessionController:
 
         try:
             result = _relaunch_backend_session(self, chat_session=effective_chat_session)
-        except (OSError, ValueError, SessionManifestError, GatewayAccessError):
-            return _rollback("Gateway generation setup failed.")
+        except (OSError, ValueError, SessionManifestError, GatewayAccessError) as exc:
+            return _rollback(f"Gateway generation setup failed: {exc}")
         except (BackendExecutionError, TmuxCommandError) as exc:
             return _rollback(str(exc))
         if result.status != "ok":
             return _rollback(result.detail)
-        self._adopt_terminal_receipt()
-        self._bind_headless_terminal()
-        self.m_stopped_revival = False
-        self.has_started = True
-
+        backend_acquired = True
         try:
+            self._adopt_terminal_receipt()
+            self._bind_headless_terminal()
+            self.m_stopped_revival = False
+            self.has_started = True
             manifest_mutated = True
             self.persist_manifest(refresh_registry=False)
             if isinstance(self.backend_session, (DshWebSession, KimiWebSession)):
@@ -2095,10 +2206,13 @@ class RuntimeSessionController:
             return _rollback(str(exc))
 
         gateway_attach_attempted = True
-        gateway_result = self._finish_gateway_relaunch(
-            SessionControlResult(status="ok", action="start", detail=result.detail),
-            action="start",
-        )
+        try:
+            gateway_result = self._finish_gateway_relaunch(
+                SessionControlResult(status="ok", action="start", detail=result.detail),
+                action="start",
+            )
+        except (OSError, BrainLaunchRuntimeError, TmuxCommandError, GatewayAccessError) as exc:
+            return _rollback(str(exc))
         if gateway_result.status != "ok":
             return _rollback(gateway_result.detail)
         return gateway_result
@@ -3587,8 +3701,13 @@ def rebuild_stopped_session(
             f"Managed agent `{normalized_agent_id}` does not have a runtime-owned session root."
         )
 
-    with _session_manifest_lock(manifest_path, require_manifest=True):
+    with (
+        managed_lifecycle_lock(normalized_agent_id),
+        _session_manifest_lock(manifest_path, require_manifest=True),
+    ):
         record = load_managed_agent_record_by_agent_id(normalized_agent_id)
+        if record != initial_record:
+            raise SessionManifestError("Managed agent changed before rebuild")
         if (
             record is None
             or record.lifecycle.state != "stopped"
@@ -6108,6 +6227,11 @@ def _preserve_controller_execution_authority(
         metadata={
             **launch_plan.metadata,
             "tmux_socket_path": controller.launch_plan.metadata.get("tmux_socket_path"),
+            **{
+                key: controller.launch_plan.metadata[key]
+                for key in ("managed_service_identity", "managed_web_identity")
+                if key in controller.launch_plan.metadata
+            },
         },
     )
 
@@ -7226,128 +7350,209 @@ def _attach_gateway_for_controller(
     )
 
 
-def _detach_gateway_for_controller(controller: RuntimeSessionController) -> GatewayControlResult:
-    """Detach a live gateway instance while preserving attachability metadata.
+def settle_saved_execution(
+    record: ManagedAgentRegistryRecordV3,
+    manifest: SessionManifestPayloadV4 | None,
+    *,
+    session_present: bool = False,
+) -> None:
+    """Stop only the selected predecessor, including a surviving detached gateway."""
 
-    Parameters
-    ----------
-    controller:
-        Runtime controller whose live gateway should be detached.
+    from .predecessor import verified_provider_shutdown
+    from .terminal_recovery import require_same_recovery_manifest, require_same_recovery_record
 
-    Returns
-    -------
-    GatewayControlResult
-        Structured detach outcome for CLI and API callers.
-    """
-
-    paths = _require_gateway_paths_for_controller(controller)
-    attach_contract = resolve_internal_gateway_attach_contract(paths)
+    path = Path(record.runtime.manifest_path)
+    if manifest is None:
+        if (
+            record.gateway is not None
+            or record.mode in {"web", "service"}
+            or (path.parent / "gateway/run/current-instance.json").exists()
+        ):
+            raise SessionManifestError(
+                "Cannot verify predecessor shutdown without its saved manifest"
+            )
+        return
+    _validate_saved_execution_binding(record.execution_binding)
     try:
-        current_instance = load_gateway_current_instance(paths.current_instance_path)
-    except SessionManifestError:
-        current_instance = None
-    session_name = controller._require_tmux_session_name()
-    if current_instance is not None and current_instance.execution_mode == "tmux_auxiliary_window":
-        try:
-            was_running = _same_session_gateway_is_alive(
-                session_name=session_name,
-                current_instance=current_instance,
+        shutdown = verified_provider_shutdown(path, manifest)
+        with _gateway_lifecycle_lock(path, wait=False):
+            require_same_recovery_record(
+                record, load_managed_agent_record_by_agent_id(record.agent_id)
             )
-        except TmuxCommandError as exc:
-            return GatewayControlResult(
-                status="error",
-                action="gateway_detach",
-                detail=f"Failed to inspect gateway tmux pane state: {exc}",
-                gateway_root=str(paths.gateway_root),
-            )
-        try:
-            _stop_same_session_gateway_surface(
-                session_name=session_name,
-                current_instance=current_instance,
-                strict=True,
-            )
-        except GatewayAttachError as exc:
-            return GatewayControlResult(
-                status="error",
-                action="gateway_detach",
-                detail=str(exc),
-                gateway_root=str(paths.gateway_root),
-            )
-        delete_gateway_current_instance(paths)
-        _clear_stale_gateway_runtime_state(
-            controller=controller,
-            paths=paths,
-            attach_contract=attach_contract,
+            current = load_registry_mode_authority(record)
+            require_same_recovery_manifest(manifest, current)
+            if manifest.backend_state != current.backend_state:
+                raise SessionManifestError("Provider identity changed before shutdown")
+            paths = _teardown_gateway_paths(path)
+            if paths.current_instance_path.exists() or paths.pid_path.exists():
+                if manifest.gateway_mode != "managed":
+                    raise SessionManifestError("Bare agent has conflicting gateway metadata")
+                assert manifest.tmux is not None
+                with tmux_server_scope(manifest.tmux.socket_path, allow_start=False):
+                    _settle_gateway(
+                        paths,
+                        agent_id=record.agent_id,
+                        generation=record.generation_id,
+                        binding=record.execution_binding,
+                        session_name=manifest.tmux.session_name if session_present else None,
+                    )
+            elif record.gateway is not None and not _gateway_listener_available_for_bind(
+                host=record.gateway.host, port=record.gateway.port
+            ):
+                raise SessionManifestError(
+                    "Gateway listener remains without verified process evidence"
+                )
+            if shutdown is not None:
+                shutdown()
+    except (
+        OSError,
+        TypeError,
+        KeyError,
+        ValueError,
+        GatewayDiscoveryError,
+        BackendExecutionError,
+        GatewayAttachError,
+        TmuxCommandError,
+    ) as exc:
+        raise SessionManifestError(
+            "Could not verify predecessor gateway or provider shutdown"
+        ) from exc
+
+
+def _teardown_gateway_paths(manifest_path: Path) -> GatewayPaths:
+    """Resolve owned teardown files without publishing capabilities into a terminal."""
+
+    paths = gateway_paths_from_manifest_path(manifest_path)
+    if (
+        paths is None
+        or paths.gateway_root != manifest_path.parent / "gateway"
+        or (
+            paths.run_dir != paths.gateway_root / "run"
+            or paths.current_instance_path != paths.run_dir / "current-instance.json"
+            or paths.pid_path != paths.run_dir / "gateway.pid"
         )
-        controller.gateway_host = None
-        controller.gateway_port = None
+    ):
+        raise GatewayDiscoveryError("Cannot verify the selected gateway root")
+    return paths
+
+
+def _stop_pinned_gateway(instance: GatewayCurrentInstanceV1) -> None:
+    """Wait for the original gateway process through its verified process handle."""
+
+    from .backends.headless_runner import HeadlessProcessMetadata, _pinned_worker, _signal_worker
+
+    birth = instance.process_birth_token
+    if not birth:
+        raise SessionManifestError("Gateway process birth is missing")
+    try:
+        with _pinned_worker(
+            HeadlessProcessMetadata(child_pid=instance.pid, child_birth_token=birth)
+        ) as fd:
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            _signal_worker(fd, signal.SIGTERM)
+            if not poll.poll(5000):
+                _signal_worker(fd, signal.SIGKILL)
+                if not poll.poll(1500):
+                    raise SessionManifestError("Gateway process failed to exit")
+    except (OSError, ValueError) as exc:
+        if not owner_process_has_exited(instance.pid, birth):
+            raise SessionManifestError("Could not stop the verified gateway process") from exc
+
+
+def _settle_gateway(
+    paths: GatewayPaths,
+    *,
+    agent_id: str | None,
+    generation: str | None,
+    binding: ExecutionBindingV1 | None,
+    session_name: str | None,
+    controller: RuntimeSessionController | None = None,
+) -> bool:
+    """Retire a verified gateway while the owner holds its lifecycle lock."""
+
+    _validate_saved_execution_binding(binding)
+    attach = resolve_internal_gateway_attach_contract(paths)
+    try:
+        instance = load_gateway_current_instance(paths.current_instance_path)
+    except SessionManifestError:
+        if paths.current_instance_path.exists() or paths.pid_path.exists():
+            raise SessionManifestError("Cannot verify predecessor gateway metadata") from None
+        instance = None
+
+    was_running = False
+    if instance is not None:
+        auxiliary = instance.execution_mode == "tmux_auxiliary_window"
+        if auxiliary and instance.tmux_window_index == _PRIMARY_AGENT_WINDOW_INDEX:
+            raise GatewayAttachError("Refusing to stop the reserved agent window `0`.")
+        was_running = verify_gateway_process(
+            paths,
+            instance,
+            agent_id=agent_id,
+            generation=generation,
+            context_id=binding.context_id if binding else None,
+        )
+        if auxiliary and session_name is not None:
+            if was_running and not _same_session_gateway_is_alive(
+                session_name=session_name, current_instance=instance
+            ):
+                raise GatewayAttachError("Could not verify the selected auxiliary gateway window")
+            _stop_same_session_gateway_surface(
+                session_name=session_name, current_instance=instance, strict=True
+            )
+        elif auxiliary and was_running:
+            raise GatewayAttachError("Cannot verify the surviving auxiliary gateway window")
+        if was_running:
+            _stop_pinned_gateway(instance)
+        deadline = time.monotonic() + 3.0
+        while not _gateway_listener_available_for_bind(host=instance.host, port=instance.port):
+            if time.monotonic() >= deadline:
+                raise GatewayAttachError("Predecessor gateway listener is still occupied")
+            time.sleep(0.05)
+        if paths.current_instance_path.exists():
+            current = load_gateway_current_instance(paths.current_instance_path)
+            if (
+                current.pid != instance.pid
+                or current.process_birth_token != instance.process_birth_token
+                or current.endpoint_descriptor != instance.endpoint_descriptor
+            ):
+                raise GatewayAttachError("Gateway ownership changed during shutdown")
+        delete_gateway_current_instance(paths)
+    _clear_stale_gateway_runtime_state(controller=controller, paths=paths, attach_contract=attach)
+    return was_running
+
+
+def _detach_gateway_for_controller(controller: RuntimeSessionController) -> GatewayControlResult:
+    """Detach a live gateway without requiring terminal publication."""
+
+    paths = _teardown_gateway_paths(controller.manifest_path)
+    try:
+        name = _tmux_session_name_for_controller(controller)
+        if controller.m_stopped_revival:
+            name = None
+        running = _settle_gateway(
+            paths,
+            agent_id=controller.agent_id,
+            generation=controller.registry_generation_id,
+            binding=controller.execution_binding,
+            session_name=name,
+            controller=controller if name else None,
+        )
+    except (SessionManifestError, GatewayAttachError, TmuxCommandError, OSError) as exc:
         return GatewayControlResult(
-            status="ok",
+            status="error",
             action="gateway_detach",
-            detail=(
-                "Detached live gateway instance."
-                if was_running
-                else "Cleared stale or absent live gateway bindings."
-            ),
+            detail=str(exc),
             gateway_root=str(paths.gateway_root),
         )
-
-    listener = _live_gateway_listener_from_status(paths)
-    pid = read_pid_file(paths.pid_path)
-    was_running = pid is not None and is_pid_running(pid)
-    if was_running and pid is not None:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError as exc:
-            return GatewayControlResult(
-                status="error",
-                action="gateway_detach",
-                detail=f"Failed to terminate gateway process {pid}: {exc}",
-                gateway_root=str(paths.gateway_root),
-            )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if _gateway_process_stopped(pid=pid, listener=listener):
-                break
-            time.sleep(0.1)
-        if not _gateway_process_stopped(pid=pid, listener=listener):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError as exc:
-                return GatewayControlResult(
-                    status="error",
-                    action="gateway_detach",
-                    detail=f"Failed to terminate gateway process {pid}: {exc}",
-                    gateway_root=str(paths.gateway_root),
-                )
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                if _gateway_process_stopped(pid=pid, listener=listener):
-                    break
-                time.sleep(0.1)
-            if not _gateway_process_stopped(pid=pid, listener=listener):
-                return GatewayControlResult(
-                    status="error",
-                    action="gateway_detach",
-                    detail=f"Gateway listener did not stop cleanly for process {pid}.",
-                    gateway_root=str(paths.gateway_root),
-                )
-
-    _clear_stale_gateway_runtime_state(
-        controller=controller,
-        paths=paths,
-        attach_contract=attach_contract,
-    )
     controller.gateway_host = None
     controller.gateway_port = None
     return GatewayControlResult(
         status="ok",
         action="gateway_detach",
-        detail=(
-            "Detached live gateway instance."
-            if was_running
-            else "Cleared stale or absent live gateway bindings."
-        ),
+        detail="Detached live gateway instance."
+        if running
+        else "Cleared stale or absent live gateway bindings.",
         gateway_root=str(paths.gateway_root),
     )
 
@@ -8199,7 +8404,7 @@ def _wait_for_gateway_endpoint(
 
 def _clear_stale_gateway_runtime_state(
     *,
-    controller: RuntimeSessionController,
+    controller: RuntimeSessionController | None,
     paths: GatewayPaths,
     attach_contract: GatewayAttachContractV1,
 ) -> None:
@@ -8215,7 +8420,7 @@ def _clear_stale_gateway_runtime_state(
         Stable attach contract used to rebuild offline status.
     """
 
-    session_name = _tmux_session_name_for_controller(controller)
+    session_name = _tmux_session_name_for_controller(controller) if controller is not None else None
     if session_name is not None:
         try:
             current_instance = load_gateway_current_instance(paths.current_instance_path)
@@ -8341,57 +8546,6 @@ def _gateway_health_readiness_timeout_detail(
     if last_error is not None:
         detail = f"{detail} Last health probe error: {last_error.detail}"
     return detail
-
-
-def _live_gateway_listener_from_status(paths: GatewayPaths) -> tuple[GatewayHost, int] | None:
-    """Return the last live gateway listener from persisted status.
-
-    Parameters
-    ----------
-    paths:
-        Gateway filesystem layout to inspect.
-
-    Returns
-    -------
-    tuple[GatewayHost, int] | None
-        Last published live listener, if the status snapshot still contains one.
-    """
-
-    try:
-        status = load_gateway_status(paths.state_path)
-    except SessionManifestError:
-        return None
-    if status.gateway_host is None or status.gateway_port is None:
-        return None
-    return status.gateway_host, status.gateway_port
-
-
-def _gateway_process_stopped(
-    *,
-    pid: int,
-    listener: tuple[GatewayHost, int] | None,
-) -> bool:
-    """Return whether a gateway process has stopped serving its listener.
-
-    Parameters
-    ----------
-    pid:
-        Gateway process identifier.
-    listener:
-        Last known live gateway listener, if available.
-
-    Returns
-    -------
-    bool
-        `True` when the process is gone or the listener can be rebound locally.
-    """
-
-    if listener is not None:
-        return _gateway_listener_available_for_bind(
-            host=listener[0],
-            port=listener[1],
-        )
-    return not is_pid_running(pid)
 
 
 def _gateway_listener_available_for_bind(*, host: GatewayHost, port: int) -> bool:

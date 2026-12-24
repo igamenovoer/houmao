@@ -1920,3 +1920,36 @@ def test_failed_managed_turn_cannot_be_reported_as_successful_qualification(
         fixture_launch.prompt_run(case.root, prompt="controlled")
     saved = fixture_prepare.load_run(case.root)
     assert saved["turns"] == [{"record_id": "failed-row", "status": "failed"}]
+
+
+def test_manager_wrapper_keeps_unsuccessful_action_and_private_warning(
+    fixture_prepare: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single failed lifecycle result remains available through the fixture exception."""
+
+    from houmao.srv_ctrl.commands.agents import core
+
+    calls = []
+
+    def refuse(target: object) -> HoumaoManagedAgentActionResponse:
+        """Issue a separate diagnostic on a refused owner action."""
+        calls.append(target)
+        click.echo("owner warning", err=True)
+        return HoumaoManagedAgentActionResponse(
+            success=False, tracked_agent_id="selected", detail="service failed"
+        )
+
+    monkeypatch.setattr(core, "resolve_start_managed_agent_target", lambda **_: "selected")
+    monkeypatch.setattr(core, "start_managed_agent", refuse)
+    tmp_path.chmod(0o700)
+    with pytest.raises(fixture_prepare.ManagedCommandError) as caught:
+        fixture_prepare.manager_root_call(
+            ["agents", "single", "--agent-id", "selected", "start"],
+            env={"HOUMAO_GLOBAL_RUNTIME_DIR": str(tmp_path / "runtime")},
+        )
+    assert calls == ["selected"]
+    assert caught.value.payload["success"] is False
+    assert caught.value.payload["detail"] == "service failed"
+    diagnostic = caught.value.diagnostic_reference()
+    assert diagnostic["manager_exit_code"] == 1
+    assert "owner warning" in Path(diagnostic["diagnostic_path"]).read_text()

@@ -423,7 +423,10 @@ def test_web_publishes_before_starting_private_supervisor(
             assert "synthetic-private" not in args[-1]
             artifact = Path(shlex.split(args[-1])[-1])
             assert stat.S_IMODE(artifact.stat().st_mode) == 0o600
-            environment = json.loads(artifact.read_text())["environment"]
+            private = json.loads(artifact.read_text())
+            assert private["provider"] == "kimi"
+            environment = private["environment"]
+            assert "DSH_HOME" not in environment
             assert environment["KIMI_CODE_HOME"] == str(plan.home_path.resolve())
             assert environment["REVIEW_FLAG"] == "enabled"
             assert environment["PROVIDER_KEY"] == "synthetic-private"

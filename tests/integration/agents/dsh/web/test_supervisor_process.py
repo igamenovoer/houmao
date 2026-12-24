@@ -15,10 +15,11 @@ import pytest
 from houmao.agents.realm_controller.backends.dispatch_control import _dispatch_origin_birth_token
 
 
+@pytest.mark.parametrize("provider", ["kimi", "dsh"])
 @pytest.mark.parametrize("escape_group", [False, True])
 @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGHUP])
 def test_supervisor_keeps_native_output_private_and_reaps_captured_descendants(
-    tmp_path: Path, escape_group: bool, stop_signal: signal.Signals
+    tmp_path: Path, provider: str, escape_group: bool, stop_signal: signal.Signals
 ) -> None:
     """Retained native stdout and escaped children cannot outlive exact owned shutdown."""
 
@@ -32,13 +33,27 @@ def test_supervisor_keeps_native_output_private_and_reaps_captured_descendants(
             "time.sleep(60)",
         ]
     )
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    other = tmp_path / "unrelated"
+    other.mkdir(mode=0o700)
+    marker = other / "data"
+    marker.write_text("intact")
+    before = other.stat()
+    selected, unused = (
+        ("KIMI_CODE_HOME", "DSH_HOME") if provider == "kimi" else ("DSH_HOME", "KIMI_CODE_HOME")
+    )
+    environment = {selected: str(home)}
+    if escape_group:
+        environment[unused] = str(other)
     invocation = tmp_path / "input.json"
     invocation.write_text(
         json.dumps(
             {
                 "root": str(tmp_path),
                 "working_directory": str(tmp_path),
-                "environment": dict(os.environ),
+                "provider": provider,
+                "environment": environment,
                 "command": [sys.executable, "-u", "-c", script],
             }
         )
@@ -81,6 +96,8 @@ def test_supervisor_keeps_native_output_private_and_reaps_captured_descendants(
         assert _dispatch_origin_birth_token(child_pid) != child_birth
         assert _dispatch_origin_birth_token(native["native_pid"]) != native["native_birth_token"]
         assert not invocation.exists()
+        assert marker.read_text() == "intact"
+        assert (other.stat().st_uid, other.stat().st_mode) == (before.st_uid, before.st_mode)
     finally:
         # Only these captured children may be signalled; no tmux server is used.
         for pid, birth in [
@@ -95,3 +112,39 @@ def test_supervisor_keeps_native_output_private_and_reaps_captured_descendants(
             ):
                 os.kill(pid, signal.SIGKILL)
         supervisor.wait(timeout=5)
+
+
+@pytest.mark.parametrize("provider,key", [("kimi", "KIMI_CODE_HOME"), ("dsh", "DSH_HOME")])
+@pytest.mark.parametrize("bad", ["missing", "link", "identity"])
+def test_home_preparation_fails_privately(
+    tmp_path: Path, provider: str, key: str, bad: str
+) -> None:
+    """Fail before spawning and report a fixed safe reason to the parent."""
+
+    invocation = tmp_path / "input.json"
+    link = tmp_path / "secret-marker"
+    link.symlink_to(tmp_path)
+    env = {"SECRET": "secret-marker"}
+    if bad == "link":
+        env[key] = str(link)
+    elif bad == "identity":
+        env.update({key: str(tmp_path), "NATIVE_PROCESS_UID": "secret-marker"})
+    invocation.write_text(
+        json.dumps({"root": str(tmp_path), "provider": provider, "environment": env})
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "houmao.agents.realm_controller.backends.dsh_web_supervisor",
+            "--input",
+            str(invocation),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 126
+    reason = json.loads((tmp_path / "exit.json").read_text())["error"]
+    assert key in reason and "secret-marker" not in reason + result.stdout + result.stderr
+    assert not invocation.exists() and not (tmp_path / "supervisor.json").exists()

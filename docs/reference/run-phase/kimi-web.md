@@ -8,6 +8,8 @@ houmao-mgr --print-json agents single --agent-id "$agent_id" open-browser
 houmao-mgr agents single --agent-id "$agent_id" control prompt --text 'Inspect the workspace.'
 ```
 
+For launch, restart, and stopped startup, Houmao prepares only the selected `KIMI_CODE_HOME`. It must be an existing absolute directory without symlinks. No DSH setup is required. If the supervisor cannot prepare the home, check the directory and configured native user and group. Startup reports the home variable without exposing private values.
+
 The browser command reports the owner-local action with the same outcome fields in text and JSON.
 
 ```json

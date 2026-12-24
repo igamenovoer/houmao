@@ -1624,6 +1624,32 @@
           "default": null,
           "title": "Server Allow Start"
         },
+        "server_pid": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Server Pid"
+        },
+        "server_birth_token": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Server Birth Token"
+        },
         "primary_window_index": {
           "default": "0",
           "title": "Primary Window Index",

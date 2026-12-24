@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from houmao.agents.realm_controller.agent_identity import (
     AGENT_ID_ENV_VAR,
@@ -20,7 +21,8 @@ from houmao.agents.realm_controller.errors import SessionManifestError
 from houmao.agents.realm_controller.manifest import validate_registry_mode_authority
 from houmao.agents.realm_controller.registry_models import ManagedAgentRegistryRecordV3
 from houmao.execution.context import require_owner_tmux_socket
-from houmao.execution.tmux import TmuxCommandError, tmux_server_scope
+from houmao.execution.tmux import TmuxCommandError, TmuxServer, tmux_server_scope
+from houmao.execution.tmux_selection import require_absent_managed_server
 
 
 class OwnerTerminalInspectionUnavailable(SessionManifestError):
@@ -72,6 +74,66 @@ def recorded_tmux_binding(
     if not name:
         raise terminal_inspection_unavailable(record, "No tmux session name is recorded")
     return tmux or SessionManifestTmuxSectionV1(session_name=name, socket_path=socket)
+
+
+def confirmed_server_exit(
+    record: ManagedAgentRegistryRecordV3, binding: SessionManifestTmuxSectionV1
+) -> TmuxBackedAuthorityHealth:
+    """Require independent evidence of server death after an exact cold-socket reply."""
+
+    from houmao.agents.realm_controller.owner_admission import owner_process_has_exited
+
+    pid, birth = binding.server_pid, binding.server_birth_token
+    if (
+        binding.server_allow_start is not True
+        or not pid
+        or not birth
+        or not re.fullmatch(r"proc:[0-9]+|ps:[^\n]+", birth)
+        or binding.socket_path != record.terminal.socket_path
+        or binding.session_name != record.terminal.session_name
+    ):
+        raise terminal_inspection_unavailable(record, "No verified managed server identity")
+    try:
+        address = require_owner_tmux_socket(record.execution_binding, binding.socket_path)
+        require_absent_managed_server(address, record.execution_binding)
+    except (OSError, ValueError) as exc:
+        raise terminal_inspection_unavailable(
+            record, "Cannot verify the managed server address"
+        ) from exc
+    if not owner_process_has_exited(pid, birth):
+        raise terminal_inspection_unavailable(
+            record, "Cannot confirm exit of the original tmux server"
+        )
+    return TmuxBackedAuthorityHealth(
+        state="stale_missing_session",
+        session_exists=False,
+        primary_window_exists=False,
+        primary_pane_exists=False,
+        server_exited=True,
+        observed_binding=binding,
+    )
+
+
+def require_original_server(
+    record: ManagedAgentRegistryRecordV3, binding: SessionManifestTmuxSectionV1
+) -> None:
+    """Reject a new server answering at a previously selected address."""
+
+    from houmao.agents.realm_controller.backends.dispatch_control import (
+        _dispatch_origin_birth_token,
+    )
+
+    if binding.server_pid is None:
+        return
+    result = TmuxServer(binding.socket_path, allow_start=False).checked_command(
+        ["list-sessions", "-F", "#{pid}"]
+    )
+    if (
+        set(result.stdout.splitlines()) != {str(binding.server_pid)}
+        or result.stderr.strip()
+        or _dispatch_origin_birth_token(binding.server_pid) != binding.server_birth_token
+    ):
+        raise terminal_inspection_unavailable(record, "The recorded tmux server identity changed")
 
 
 def require_same_recovery_record(

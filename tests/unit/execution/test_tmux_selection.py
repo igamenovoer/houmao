@@ -310,3 +310,75 @@ def test_read_only_and_agent_cleanup_leave_default_state_untouched(
     assert cleanup.removed_agent_ids == ("stale-agent",)
     assert record.read_bytes() == old_content
     assert not managed_namespace.exists()
+
+
+@pytest.mark.parametrize("filename", ["default.sock", "a" * 32 + ".sock"])
+def test_checked_managed_absence(managed_namespace: Path, filename: str) -> None:
+    """Distinguish a leftover socket from an unsafe object and a live listener."""
+
+    import socket
+
+    owner = tmux_selection._observed_owner_scope(None)
+    path = owner.socket_directory / filename
+    tmux_selection.require_absent_managed_server(str(path), None)
+    assert not managed_namespace.exists()
+    path.parent.mkdir(parents=True, mode=0o700)
+    managed_namespace.chmod(0o700)
+    path.touch()
+    with pytest.raises(ValueError, match="Unsafe"):
+        tmux_selection.require_absent_managed_server(str(path), None)
+    path.unlink()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        path.chmod(0o700)
+        listener.listen()
+        with pytest.raises(ValueError, match="absent"):
+            tmux_selection.require_absent_managed_server(str(path), None)
+    tmux_selection.require_absent_managed_server(str(path), None)
+    with pytest.raises(ValueError):
+        tmux_selection.require_absent_managed_server(str(path.with_name("default")), None)
+
+
+@pytest.mark.parametrize("filename", ["default.sock", "c" * 32 + ".sock"])
+def test_verified_exit_needs_a_dead_server_and_owner_permission(
+    managed_namespace: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str
+) -> None:
+    """A live PID with an unlinked socket or unverifiable permission cannot recover."""
+
+    from houmao.agents.realm_controller import terminal_recovery as recovery
+    from houmao.agents.realm_controller.backends.dispatch_control import (
+        _dispatch_origin_birth_token,
+    )
+    from houmao.agents.realm_controller.boundary_models import SessionManifestTmuxSectionV1
+    from tests.unit.srv_ctrl.test_managed_agents import _degraded_or_stale_record
+
+    monkeypatch.setattr(TmuxServer, "start", lambda *a, **kw: pytest.fail("unexpected start"))
+    owner = tmux_selection._observed_owner_scope(None)
+    address = str(owner.socket_directory / filename)
+    record = _degraded_or_stale_record(
+        tmp_path=tmp_path, manifest_present=False, session_name="lost"
+    )
+    record = record.model_copy(
+        update={"terminal": record.terminal.model_copy(update={"socket_path": address})}
+    )
+    binding = SessionManifestTmuxSectionV1(
+        session_name="lost",
+        socket_path=address,
+        server_allow_start=True,
+        server_pid=os.getpid(),
+        server_birth_token=_dispatch_origin_birth_token(os.getpid()),
+    )
+    for candidate in (
+        binding,
+        binding.model_copy(update={"server_allow_start": False}),
+        binding.model_copy(update={"server_birth_token": None}),
+        binding.model_copy(update={"socket_path": "/tmp/tmux-0/default"}),
+    ):
+        with pytest.raises(recovery.OwnerTerminalInspectionUnavailable):
+            recovery.confirmed_server_exit(record, candidate)
+    old = binding.model_copy(update={"server_birth_token": "proc:0"})
+    assert recovery.confirmed_server_exit(record, old).server_exited
+    monkeypatch.setattr(tmux_selection.os, "geteuid", lambda: owner.uid + 1)
+    with pytest.raises(recovery.OwnerTerminalInspectionUnavailable):
+        recovery.confirmed_server_exit(record, old)
+    assert not managed_namespace.exists()

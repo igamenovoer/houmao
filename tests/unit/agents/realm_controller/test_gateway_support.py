@@ -2689,8 +2689,22 @@ def test_runtime_owned_foreground_gateway_attach_persists_tmux_execution_handle(
     assert second_current_instance.tmux_pane_id == "%10"
     assert second_desired_config.desired_execution_mode == "tmux_auxiliary_window"
 
+    # The fixture models pane ownership. No real process corresponds to its synthetic PID.
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime.verify_gateway_process", lambda *a, **kw: True
+    )
+    signals = []
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime._stop_pinned_gateway",
+        lambda item: signals.append(item.pid),
+    )
+    monkeypatch.setattr(
+        "houmao.agents.realm_controller.runtime._gateway_listener_available_for_bind",
+        lambda **kw: True,
+    )
     detach_result = controller._stop_gateway()
     assert detach_result.status == "ok"
+    assert signals == [4242]
     assert tmux_state["kill_calls"] == [
         ["kill-window", "-t", "@9"],
         ["kill-window", "-t", "@10"],
@@ -9407,3 +9421,133 @@ def test_plugin_body_death_after_completed_response_does_not_resend_or_revise_su
     finally:
         adapter.finish.set()
         runtime.shutdown()
+
+
+def test_gateway_birth_is_private_and_generation_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reread refreshed instance evidence and never expose it through gateway discovery."""
+
+    from houmao.agents.realm_controller import gateway_storage as storage
+    from houmao.agents.realm_controller.gateway_models import GatewayCurrentInstanceV1
+    from houmao.agents.realm_controller.backends.dispatch_control import (
+        _dispatch_origin_birth_token,
+    )
+    import os
+
+    _seed_local_interactive_gateway_root(tmp_path)
+    paths = storage.gateway_paths_from_manifest_path(
+        default_manifest_path(tmp_path, "local_interactive", "local-interactive-1")
+    )
+    assert paths is not None
+    instance = GatewayCurrentInstanceV1(
+        pid=os.getpid(),
+        process_birth_token=_dispatch_origin_birth_token(os.getpid()),
+        host="127.0.0.1",
+        port=41234,
+        managed_agent_instance_epoch=1,
+        endpoint_descriptor={
+            "protocol": "test",
+            "presence_id": "test",
+            "advertised_url": None,
+            "admin_mode": "open",
+            "target": {
+                "owner": {"agent_id": "selected", "context_id": "ctx"},
+                "incarnation": "gen",
+            },
+        },
+    )
+    for epoch in (1, 2):
+        instance = instance.model_copy(update={"managed_agent_instance_epoch": epoch})
+        storage.write_gateway_current_instance(paths.current_instance_path, instance)
+        assert storage.load_gateway_current_instance(paths.current_instance_path) == instance
+    assert paths.current_instance_path.stat().st_mode & 0o077 == 0
+    assert (
+        "process_birth_token"
+        not in storage.refresh_gateway_manifest_publication(paths).model_dump_json()
+    )
+
+    def check(item: GatewayCurrentInstanceV1, gen: str = "gen") -> bool:
+        """Select the exact gateway incarnation."""
+        return storage.verify_gateway_process(
+            paths, item, agent_id="selected", context_id="ctx", generation=gen
+        )
+
+    with pytest.raises(SessionManifestError, match="generation"):
+        check(instance, "other")
+    with pytest.raises(SessionManifestError, match="root"):
+        check(instance)
+    assert not check(instance.model_copy(update={"process_birth_token": "proc:0"}))
+    paths.pid_path.write_text("42")
+    with pytest.raises(SessionManifestError, match="conflicts"):
+        check(instance)
+
+
+@pytest.mark.parametrize("mode", ["lost", "auxiliary", "conflict"])
+def test_checked_gateway_teardown_needs_no_live_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Only a verified process and its exact auxiliary handles permit teardown."""
+
+    from houmao.agents.realm_controller import runtime, gateway_storage as storage
+    from houmao.agents.realm_controller.gateway_models import GatewayCurrentInstanceV1
+
+    root = _seed_local_interactive_gateway_root(tmp_path)
+    paths = runtime._teardown_gateway_paths(root.parent / "manifest.json")
+    aux = mode == "auxiliary"
+    instance = GatewayCurrentInstanceV1(
+        pid=234,
+        process_birth_token="proc:45",
+        host="127.0.0.1",
+        port=43012,
+        managed_agent_instance_epoch=1,
+        execution_mode="tmux_auxiliary_window" if aux else "detached_process",
+        tmux_window_id="@4" if aux else None,
+        tmux_window_index="2" if aux else None,
+        tmux_pane_id="%7" if aux else None,
+    )
+    storage.write_gateway_current_instance(paths.current_instance_path, instance)
+    sent = []
+    monkeypatch.setattr(
+        runtime, "unset_tmux_session_environment_shared", lambda **_: pytest.fail("terminal write")
+    )
+    monkeypatch.setattr(
+        runtime.RuntimeSessionController,
+        "ensure_gateway_capability",
+        lambda *_: pytest.fail("publication"),
+    )
+    monkeypatch.setattr(runtime, "_stop_pinned_gateway", lambda item: sent.append(item.pid))
+    monkeypatch.setattr(runtime, "_gateway_listener_available_for_bind", lambda **_: True)
+
+    def settle() -> bool:
+        """Use saved paths with no controller or live publication."""
+        return runtime._settle_gateway(
+            paths,
+            agent_id="selected",
+            generation="gen",
+            binding=None,
+            session_name="aux" if aux else None,
+        )
+
+    if mode == "conflict":
+        with pytest.raises(SessionManifestError, match="conflicts"):
+            settle()
+        assert not sent and paths.current_instance_path.exists()
+        return
+    monkeypatch.setattr(runtime, "verify_gateway_process", lambda *a, **k: True)
+    if aux:
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            runtime,
+            "_find_tmux_pane",
+            lambda **k: SimpleNamespace(
+                pane_id="%7", window_id="@4", window_index="2", pane_dead=False
+            ),
+        )
+        monkeypatch.setattr(
+            runtime.TmuxServer, "checked_command", lambda self, args: sent.append(args)
+        )
+    assert settle()
+    assert sent == ([["kill-window", "-t", "@4"], 234] if aux else [234])
+    assert not paths.current_instance_path.exists() and not paths.pid_path.exists()

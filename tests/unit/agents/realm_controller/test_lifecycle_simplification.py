@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib import resources
@@ -83,6 +84,7 @@ from houmao.agents.realm_controller.registry_models import (
 )
 from houmao.agents.realm_controller.registry_storage import (
     load_managed_agent_record_by_agent_id,
+    managed_lifecycle_lock,
     publish_live_agent_record,
     resolve_live_agent_record,
 )
@@ -1142,6 +1144,21 @@ def test_rebuild_stopped_session_updates_home_preserves_continuity_and_rejects_i
         auth="personal-a",
         role_prompt_override="Updated prompt v2",
     )
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        managed_lifecycle_lock(created.agent_id, removal=True),
+    ):
+        with pytest.raises(SessionManifestError, match="busy"):
+            pool.submit(
+                rebuild_stopped_session,
+                agent_id=created.agent_id,
+                brain_build_request=rebuilt_request,
+                agent_def_dir=agent_def_dir,
+                role_name="reviewer",
+                runtime_root=runtime_root,
+                mode="headless",
+            ).result(timeout=3)
+
     rebuilt = rebuild_stopped_session(
         agent_id="rebuild-agent-1",
         brain_build_request=rebuilt_request,
@@ -1361,6 +1378,13 @@ def test_first_start_ignores_stored_profile_chat_policy_and_second_start_applies
         session_manifest_path=prepared.manifest_path,
     )
     assert controller_1.has_started is False
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        managed_lifecycle_lock(prepared.agent_id, removal=True),
+    ):
+        with pytest.raises(SessionManifestError, match="busy"):
+            pool.submit(controller_1.start_stopped_session).result(timeout=3)
+    assert all(not session.m_relaunch_chat_sessions for session in fake_sessions)
     start_1 = controller_1.start_stopped_session()
     assert start_1.status == "ok", start_1.detail
     assert start_1.action == "start"
@@ -1391,7 +1415,9 @@ def test_first_start_ignores_stored_profile_chat_policy_and_second_start_applies
     )
 
 
+@pytest.mark.parametrize("failure", ["readiness", "changed_owner", "cleanup", "service_setup"])
 def test_first_start_honors_explicit_chat_session_override_and_rolls_back_on_gateway_failure(
+    failure: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1459,6 +1485,71 @@ def test_first_start_honors_explicit_chat_session_override_and_rolls_back_on_gat
         agent_def_dir=agent_def_dir,
         session_manifest_path=prepared.manifest_path,
     )
+    if failure == "service_setup":
+        # The service has a previous identity but no successor to stop yet.
+        from types import SimpleNamespace
+        from houmao.agents.realm_controller.backends.service_runtime import ManagedServiceSession
+
+        service = ManagedServiceSession()
+        service.m_plan = replace(
+            controller.launch_plan,
+            tool="kimi",
+            backend="kimi_acp",
+            metadata={
+                **controller.launch_plan.metadata,
+                "managed_service_identity": {
+                    "agent_id": "rollback-start-1",
+                    "runtime_session_id": "runtime",
+                    "generation": controller.registry_generation_id,
+                },
+            },
+        )
+        service.m_state = SimpleNamespace(runtime_session_id="runtime")
+        controller.launch_plan = service.m_plan
+        controller.backend_session = service
+        monkeypatch.setattr(
+            runtime_module, "_build_provider_start_launch_plan_for_relaunch", lambda _: service.plan
+        )
+        monkeypatch.setattr(
+            runtime_module,
+            "_provision_relaunch_gateway_generation",
+            lambda *_: (_ for _ in ()).throw(SessionManifestError("synthetic generation refusal")),
+        )
+        monkeypatch.setattr(service, "terminate", lambda: pytest.fail("no successor exists"))
+        result = controller._revive_stopped_session_impl(
+            chat_session=RelaunchChatSessionSelection(mode="new")
+        )
+        assert result.status == "error" and "synthetic generation refusal" in result.detail
+        assert not controller.operation_warnings
+        assert prepared.manifest_path.read_bytes() == original_manifest_bytes
+        assert (
+            service.plan.metadata["managed_service_identity"]["generation"]
+            == controller.registry_generation_id
+        )
+        return
+    if failure == "changed_owner":
+
+        def replace_owner(*args: object, **kwargs: object) -> GatewayControlResult:
+            """Simulate a different writer taking the session before rollback."""
+
+            saved = json.loads(prepared.manifest_path.read_text())
+            saved["registry_generation_id"] = saved["runtime"]["registry_generation_id"] = (
+                "successor"
+            )
+            prepared.manifest_path.write_text(json.dumps(saved))
+            return GatewayControlResult(
+                status="error", action="gateway_attach", detail="synthetic gateway bind failure"
+            )
+
+        monkeypatch.setattr(runtime_module, "_attach_gateway_for_controller", replace_owner)
+    if failure == "cleanup":
+        monkeypatch.setattr(
+            controller,
+            "_stop_gateway",
+            lambda: GatewayControlResult(
+                status="error", action="gateway_detach", detail="cleanup refused"
+            ),
+        )
     failed = controller.start_stopped_session(
         chat_session=RelaunchChatSessionSelection(mode="exact", session_id="chat-explicit-9")
     )
@@ -1468,6 +1559,14 @@ def test_first_start_honors_explicit_chat_session_override_and_rolls_back_on_gat
     assert fake_sessions[-1].m_relaunch_chat_sessions[-1] == RelaunchChatSessionSelection(
         mode="exact", session_id="chat-explicit-9"
     )
+    if failure in {"changed_owner", "cleanup"}:
+        assert any("rollback incomplete" in warning for warning in controller.operation_warnings)
+        if failure == "changed_owner":
+            assert (
+                json.loads(prepared.manifest_path.read_text())["registry_generation_id"]
+                == "successor"
+            )
+        return
     # Rollback terminated the started backend and restored manifest (has_started=False) + stopped record.
     assert fake_sessions[-1].m_terminated >= 1
     assert controller.has_started is False
@@ -1476,6 +1575,17 @@ def test_first_start_honors_explicit_chat_session_override_and_rolls_back_on_gat
     assert restored_record is not None
     assert restored_record.lifecycle.state == "stopped"
     assert restored_record.lifecycle.stop_reason == "created"
+    monkeypatch.setattr(
+        runtime_module,
+        "_attach_gateway_for_controller",
+        lambda *args, **kwargs: GatewayControlResult(
+            status="ok", action="gateway_attach", detail="ready"
+        ),
+    )
+    retried = resume_stopped_runtime_session(
+        agent_def_dir=agent_def_dir, session_manifest_path=prepared.manifest_path
+    )
+    assert retried.start_stopped_session().status == "ok"
 
 
 def test_restart_performs_gateway_only_recovery_when_original_body_is_live(

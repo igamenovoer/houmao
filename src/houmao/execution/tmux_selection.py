@@ -7,7 +7,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
+import errno
 import os
+import re
+import socket as unix_socket
 from pathlib import Path
 import stat
 import sys
@@ -266,6 +269,21 @@ def _prepare_managed_socket(socket_path: Path, owner: _OwnerScope, *, create: bo
     ):
         raise ValueError(f"Unsafe object at the owner-private tmux socket: {socket_path}")
     return True
+
+
+def require_absent_managed_server(socket_path: str, binding: ExecutionBindingV1 | None) -> None:
+    """Verify a cold managed address without creating a directory or server."""
+
+    path = Path(socket_path)
+    owner = _observed_owner_scope(binding)
+    _require_admitted_socket(socket_path, binding.tmux_socket if binding else None)
+    if path.name != "default.sock" and not re.fullmatch(r"[0-9a-f]{32}\.sock", path.name):
+        raise ValueError("Expected a managed tmux server address")
+    if _prepare_managed_socket(path, owner, create=False):
+        with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(socket_path) != errno.ECONNREFUSED:
+                raise ValueError("The managed tmux address is no longer verifiably absent")
 
 
 def _resolve_houmao_default(registry: Path, owner: _OwnerScope, pinned: str | None) -> str:

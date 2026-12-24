@@ -702,6 +702,7 @@ class DshWebSession:
             _write_private_json(
                 invocation,
                 {
+                    "provider": "dsh",
                     "root": str(root),
                     "working_directory": str(self.plan.working_directory),
                     "environment": detached_tool_environment(environment, session_name=name),

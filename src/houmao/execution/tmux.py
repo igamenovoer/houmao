@@ -87,6 +87,10 @@ class TmuxObservationUnavailable(TmuxObservationError):
     """The server did not complete the requested observation."""
 
 
+class TmuxServerAbsent(TmuxObservationUnavailable):
+    """The addressed server returned an exact cold-socket diagnostic."""
+
+
 class TmuxInvalidObservation(TmuxObservationError):
     """The server returned a result that cannot establish a target binding."""
 
@@ -280,18 +284,28 @@ class TmuxServer:
         """List exact names, optionally treating a cold socket as empty during startup."""
 
         result = self._observe_command(["list-sessions", "-F", "#{session_name}"])
-        if (
-            allow_missing_server
-            and result.returncode == 1
-            and result.stderr.strip()
+        if self._server_absent(result):
+            if allow_missing_server:
+                return set()
+            raise TmuxServerAbsent("No server at the recorded tmux socket", returncode=1)
+        _require_observation(result)
+        names = result.stdout.splitlines()
+        if not names or not all(name.strip() for name in names) or result.stderr.strip():
+            raise TmuxInvalidObservation("tmux returned invalid session names")
+        return set(names)
+
+    def _server_absent(self, result: TmuxCommandResult) -> bool:
+        """Match only unambiguous diagnostics naming this exact socket."""
+
+        return (
+            result.returncode == 1
+            and not result.stdout
+            and result.stderr.removesuffix("\n")
             in {
                 f"no server running on {self.m_socket_path}",
                 f"error connecting to {self.m_socket_path} (No such file or directory)",
             }
-        ):
-            return set()
-        _require_observation(result)
-        return set(result.stdout.removesuffix("\n").split("\n")) if result.stdout else set()
+        )
 
     def observe_session(self, session_name: str) -> tuple[TmuxPaneRecord, ...] | None:
         """Observe all panes in the exact session, including inactive windows."""
@@ -299,8 +313,11 @@ class TmuxServer:
         result = self._observe_command(
             ["list-panes", "-s", "-t", f"={session_name}:", "-F", _PANE_FORMAT]
         )
+        if self._server_absent(result):
+            raise TmuxServerAbsent("No server at the recorded tmux socket", returncode=1)
         if (
             result.returncode == 1
+            and not result.stdout
             and result.stderr.strip()
             in {
                 f"can't find session: {session_name}",

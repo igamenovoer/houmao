@@ -1270,7 +1270,10 @@ def test_stale_terminal_alone_cannot_fence_lost_file_publication(
             (claim.claim_id,),
         )
     manifest = SimpleNamespace(
-        backend="dsh_web", runtime=SimpleNamespace(session_id="saved-runtime"), backend_state={}
+        backend="dsh_web",
+        gateway_mode="managed",
+        runtime=SimpleNamespace(session_id="saved-runtime"),
+        backend_state={},
     )
     state = SimpleNamespace(
         web_identity={
@@ -3594,3 +3597,50 @@ def test_state_renderer_and_passive_service_detail_project_live_activity_fields(
     assert rendered["activity_sequence"] == "9"
     assert rendered["active_tool_count"] == "2"
     assert rendered["last_activity_at_utc"] == "2026-12-03T00:00:05.000000+00:00"
+
+
+@pytest.mark.parametrize("race", ["server", "generation"])
+def test_changed_selection_blocks_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    """Reappearance at the same socket or replacement invalidates the original selection."""
+
+    monkeypatch.setenv(HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR, str(tmp_path / "registry"))
+    record = _degraded_or_stale_record(
+        tmp_path=tmp_path, manifest_present=True, session_name="lost"
+    )
+    publish_live_agent_record(record)
+    observation = TmuxBackedAuthorityHealth(
+        state="stale_missing_session",
+        session_exists=False,
+        primary_window_exists=False,
+        primary_pane_exists=False,
+        server_exited=True,
+    )
+    target = ManagedAgentTarget(
+        mode="local_stale",
+        agent_ref=record.agent_id,
+        identity=_managed_identity(),
+        record=record,
+        terminal_observation=observation,
+    )
+    if race == "generation":
+        target = ManagedAgentTarget(
+            mode="local_stale",
+            agent_ref=record.agent_id,
+            identity=_managed_identity(),
+            record=record.model_copy(update={"generation_id": "prior"}),
+            terminal_observation=observation,
+        )
+    monkeypatch.setattr(
+        managed_agents_module,
+        "probe_tmux_backed_authority",
+        lambda **_: TmuxBackedAuthorityHealth(
+            state="stale_missing_session",
+            session_exists=False,
+            primary_window_exists=False,
+            primary_pane_exists=False,
+        ),
+    )
+    assert not stop_managed_agent(target).success
+    assert load_managed_agent_record_by_agent_id(record.agent_id) == record

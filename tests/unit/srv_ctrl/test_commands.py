@@ -53,6 +53,7 @@ from houmao.agents.realm_controller.self_manifest import VerifiedSelfManifest
 from houmao.gateway.authorization_models import STATUS_READ_PERMISSION
 from houmao.owned_paths import HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR
 from houmao.server.models import (
+    HoumaoManagedAgentActionResponse,
     HoumaoManagedAgentIdentity,
     HoumaoManagedAgentListResponse,
 )
@@ -2374,11 +2375,11 @@ def test_agents_start_and_restart_with_explicit_target_use_managed_agent_helpers
         "houmao.srv_ctrl.commands.agents.core.start_managed_agent",
         lambda resolved_target: (
             captured.setdefault("start_target", resolved_target),
-            {
-                "success": True,
-                "tracked_agent_id": "tracked-alpha",
-                "detail": "Started through managed authority.",
-            },
+            HoumaoManagedAgentActionResponse(
+                success=True,
+                tracked_agent_id="tracked-alpha",
+                detail="Started through managed authority.",
+            ),
         )[1],
     )
     start_result = CliRunner().invoke(
@@ -2396,6 +2397,7 @@ def test_agents_start_and_restart_with_explicit_target_use_managed_agent_helpers
         "success": True,
         "tracked_agent_id": "tracked-alpha",
         "detail": "Started through managed authority.",
+        "turn_id": None,
     }
 
     monkeypatch.setattr(
@@ -2406,11 +2408,11 @@ def test_agents_start_and_restart_with_explicit_target_use_managed_agent_helpers
         "houmao.srv_ctrl.commands.agents.core.restart_managed_agent",
         lambda resolved_target: (
             captured.setdefault("restart_target", resolved_target),
-            {
-                "success": True,
-                "tracked_agent_id": "tracked-alpha",
-                "detail": "Restarted through managed authority.",
-            },
+            HoumaoManagedAgentActionResponse(
+                success=True,
+                tracked_agent_id="tracked-alpha",
+                detail="Restarted through managed authority.",
+            ),
         )[1],
     )
     restart_result = CliRunner().invoke(
@@ -2428,6 +2430,7 @@ def test_agents_start_and_restart_with_explicit_target_use_managed_agent_helpers
         "success": True,
         "tracked_agent_id": "tracked-alpha",
         "detail": "Restarted through managed authority.",
+        "turn_id": None,
     }
 
 
@@ -2445,7 +2448,9 @@ def test_agents_start_and_restart_forward_chat_session_selection(
         "houmao.srv_ctrl.commands.agents.core.start_managed_agent",
         lambda resolved_target, *, chat_session=None: (
             captured.update({"start_target": resolved_target, "start_chat_session": chat_session})
-            or {"success": True, "tracked_agent_id": "tracked-alpha", "detail": "Started."}
+            or HoumaoManagedAgentActionResponse(
+                success=True, tracked_agent_id="tracked-alpha", detail="Started."
+            )
         ),
     )
     start_result = CliRunner().invoke(
@@ -2478,7 +2483,9 @@ def test_agents_start_and_restart_forward_chat_session_selection(
                     "restart_full": full,
                 }
             )
-            or {"success": True, "tracked_agent_id": "tracked-alpha", "detail": "Restarted."}
+            or HoumaoManagedAgentActionResponse(
+                success=True, tracked_agent_id="tracked-alpha", detail="Restarted."
+            )
         ),
     )
     restart_result = CliRunner().invoke(
@@ -2752,3 +2759,64 @@ def test_agents_launch_paths_are_not_public() -> None:
         result = runner.invoke(cli, argv)
         assert result.exit_code != 0
         assert "No such command 'launch'" in result.output
+
+
+@pytest.mark.parametrize("operation", ["start", "restart", "stop"])
+@pytest.mark.parametrize("style", ["plain", "fancy", "json"])
+@pytest.mark.parametrize("route", ["local", "executor"])
+@pytest.mark.parametrize("success", [True, False])
+def test_selected_lifecycle_status(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    style: str,
+    route: str,
+    success: bool,
+) -> None:
+    """Render one local or delegated result and route warnings only to stderr."""
+
+    from houmao.srv_ctrl.commands.agents import core
+
+    resolver = (
+        "resolve_" + ("" if operation == "stop" else operation + "_") + "managed_agent_target"
+    )
+    monkeypatch.setattr(core, resolver, lambda **_: SimpleNamespace(mode=route))
+    calls = []
+
+    def action(target: object) -> HoumaoManagedAgentActionResponse:
+        """Return one owner result, retaining the original diagnostic."""
+        calls.append(target.mode)
+        managed_agents._surface_operator_warnings(["owner-warning"])
+        return HoumaoManagedAgentActionResponse(
+            success=success, tracked_agent_id="selected", detail="owner-result"
+        )
+
+    monkeypatch.setattr(core, operation + "_managed_agent", action)
+    argv = [f"--print-{style}", "agents", "single", "--agent-id", "selected", operation]
+    assert main(argv) == (0 if success else 1)
+    result = capsys.readouterr()
+    assert calls == [route] and result.out.count("owner-result") == 1
+    assert "owner-warning" not in result.out and result.err.count("owner-warning") == 1
+    if style == "json":
+        data = json.loads(result.out)
+        assert data["success"] is success and data["tracked_agent_id"] == "selected"
+
+
+def test_selected_lifecycle_resolution_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resolution failures have no action result."""
+
+    from houmao.srv_ctrl.commands.agents import core
+
+    monkeypatch.setattr(
+        core,
+        "resolve_restart_managed_agent_target",
+        lambda **_: (_ for _ in ()).throw(click.ClickException("owner unavailable")),
+    )
+    monkeypatch.setattr(
+        core, "restart_managed_agent", lambda *_: pytest.fail("unexpected dispatch")
+    )
+    assert main(["--print-json", "agents", "single", "--agent-id", "a", "restart"]) == 1
+    result = capsys.readouterr()
+    assert not result.out and "owner unavailable" in result.err

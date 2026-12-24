@@ -155,7 +155,11 @@ from houmao.agents.realm_controller.registry_storage import (
     load_managed_agent_record_by_agent_id,
 )
 from houmao.agents.realm_controller.self_manifest import resolve_self_manifest
-from houmao.server.models import HoumaoErrorDetail, HoumaoManagedAgentStateResponse
+from houmao.server.models import (
+    HoumaoErrorDetail,
+    HoumaoManagedAgentActionResponse,
+    HoumaoManagedAgentStateResponse,
+)
 from houmao.execution.context import current_execution_binding, observed_local_binding
 from houmao.owned_paths import (
     HOUMAO_GLOBAL_MAILBOX_DIR_ENV_VAR,
@@ -2897,6 +2901,14 @@ def open_agent_browser_command(agent_id: str | None, agent_name: str | None) -> 
     emit_receipt({"status": result.status, "action": result.action, "detail": result.detail})
 
 
+def _emit_lifecycle_result(response: HoumaoManagedAgentActionResponse) -> None:
+    """Render the owner's action once and convey its outcome to the invoking shell."""
+
+    emit(response)
+    if not response.success:
+        click.get_current_context().exit(1)
+
+
 @agents_group.command(name="stop")
 @pair_port_option()
 @managed_agent_selector_options
@@ -2904,7 +2916,7 @@ def stop_agent_command(port: int | None, agent_id: str | None, agent_name: str |
     """Stop one managed agent."""
 
     target = resolve_managed_agent_target(agent_id=agent_id, agent_name=agent_name, port=port)
-    emit(stop_managed_agent(target))
+    _emit_lifecycle_result(stop_managed_agent(target))
 
 
 @agents_group.command(name="start")
@@ -2951,7 +2963,7 @@ def start_agent_command(
         if chat_session is not None
         else start_managed_agent(target)
     )
-    emit(response)
+    _emit_lifecycle_result(response)
 
 
 @agents_group.command(name="restart")
@@ -3004,7 +3016,7 @@ def restart_agent_command(
         if chat_session is not None or full
         else restart_managed_agent(target)
     )
-    emit(response)
+    _emit_lifecycle_result(response)
 
 
 def _require_single_scope_context() -> ManagedAgentScopeContext:

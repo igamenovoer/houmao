@@ -247,7 +247,7 @@ def restart(
 
 Process lifecycle cleanly separates starting a `stopped` session from restarting or recovering an `active` session without rebuilding the brain home. Both reuse the runtime-owned session root, existing built home, persisted launch authority, and recorded birth tmux socket:
 
-- **`start` (`agents single ... start`, backed by `start_stopped_session()` / `revive_stopped_session()`)**: transitions `stopped -> active` for created (`stop_reason = "created"`), stopped (`stop_reason = "operator_stop"`), or rebuilt (`stop_reason = "rebuilt"`) agents. Rejects healthy `active` records (directing to `restart`) and `retired` records. When `manifest.runtime.has_started` is `False` (a freshly `create`d agent) and no explicit `--chat-session-mode` was passed, `start` skips live-body gateway recovery and forces a fresh provider chat (`new`) rather than firing a launch profile's stored restart chat-session policy. On success, Houmao flips `has_started = True` so later `stop` + `start` or `restart` cycles follow normal continuation policy. Partial startup failures roll back cleanly.
+- **`start` (`agents single ... start`, backed by `start_stopped_session()` / `revive_stopped_session()`)**: transitions `stopped -> active` for created (`stop_reason = "created"`), stopped (`stop_reason = "operator_stop"`), or rebuilt (`stop_reason = "rebuilt"`) agents. Rejects healthy `active` records (directing to `restart`) and `retired` records. When `manifest.runtime.has_started` is `False` (a freshly `create`d agent) and no explicit `--chat-session-mode` was passed, `start` skips live-body gateway recovery and forces a fresh provider chat (`new`) rather than firing a launch profile's stored restart chat-session policy. On success, Houmao flips `has_started = True` so later `stop` + `start` or `restart` cycles follow normal continuation policy. Check rollback diagnostics before retrying a failed startup.
 - **`restart` (`agents single ... restart` and active-only `agents self restart`, backed by `controller.restart()`)**: handles `active` (healthy, `degraded_missing_primary`, or `stale_missing_session`) sessions and rejects `stopped` records (directing to `start`). After gateway loss on a verified live body and original CCCC registration, ordinary `restart` recovers the original signing generation and retains private launch inputs. Passing `--full` replaces the body explicitly and rotates the runtime generation and self-signing key under the runtime owner lock, restoring durable settings and the saved root context (one-off `--env-set` assignments expire at that boundary). See [Launch Environment](launch-plan.md#managed-launch-environment).
 
 After `start` or `restart`, use `houmao-mgr agents single --agent-id ID gateway status` to verify the selected listener before submitting more work.
@@ -276,7 +276,21 @@ The Kimi TUI unattended posture requires `auto`. An `as_is` `start` or `restart`
 
 When a managed agent's registry record claims `active` but the underlying tmux session is broken, selected-agent `agents single ... stop`, `agents single ... restart`, and `agents single ... remove --force --purge` route through dedicated recovery helpers instead of failing with a generic unusable-target error. The runtime probes tmux authority on the recorded socket first, classifies the session as `healthy`, `degraded_missing_primary`, or `stale_missing_session`, and then dispatches to the appropriate recovery path.
 
-For degraded sessions, the gateway remnant is cleaned up and the primary surface is rebuilt on `restart`. For stale sessions with unreadable manifest authority, `restart` fails explicitly and directs the operator to `agents single ... remove --force --purge` followed by a fresh `project agents launch`. See [Degraded and Stale Active Recovery](degraded-stale-recovery.md) for the full probe model, recovery paths, and removal integration.
+The owner verifies the saved process identities before shutting down any surviving provider or gateway. Confirmed exit of an eligible managed server permits `restart` on its original socket. A separate `stop` leaves that server down. An unavailable probe or uncertain shutdown preserves the artifacts for inspection. See [Degraded and Stale Active Recovery](degraded-stale-recovery.md) for recovery and safe removal.
+
+### Selected-Agent Exit Status
+
+`agents single` commands `start`, `stop` and `restart` return 0 on a successful action and 1 on an unsuccessful action. This changes earlier releases that could exit 0 with `success: false`. The CLI renders one action result on standard output and sends warnings to standard error. Resolution failures may have only a diagnostic.
+
+```bash
+status=0
+result=$(houmao-mgr --print-json agents single --agent-id "$agent_id" start) || status=$?
+if [ "$status" -ne 0 ] && [ -n "$result" ]; then
+    printf '%s\n' "$result" | jq -r '.detail // .error.message'
+fi
+```
+
+Check the current lifecycle after failure. Retry `start` only after a clean rollback to `stopped` and correction of the original problem. If ownership changed or cleanup failed, inspect the remaining processes and the saved generation before attempting further changes.
 
 ## Lifecycle Flow
 

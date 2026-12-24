@@ -381,7 +381,10 @@ def test_dsh_publishes_before_starting_private_supervisor(
             assert "synthetic-private" not in args[-1]
             artifact = Path(shlex.split(args[-1])[-1])
             assert stat.S_IMODE(artifact.stat().st_mode) == 0o600
-            environment = json.loads(artifact.read_text())["environment"]
+            private = json.loads(artifact.read_text())
+            assert private["provider"] == "dsh"
+            environment = private["environment"]
+            assert "KIMI_CODE_HOME" not in environment
             command = json.loads(artifact.read_text())["command"]
             patch = json.loads(Path(command[command.index("--patch") + 1]).read_text())
             managers = [row for row in patch if row.get("id") == "mcp-manager"]

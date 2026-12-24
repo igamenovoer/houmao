@@ -1098,3 +1098,97 @@ def test_registry_cleanup_preserves_fresh_record_without_owner_liveness_authorit
     assert "unavailable" in result.actions[0].reason
     assert published.agent_id == result.actions[0].agent_id
     assert (result.actions[0].path / "record.json").is_file()
+
+
+def test_lifecycle_lock_is_stable_and_nonblocking(tmp_path: Path) -> None:
+    """Removal can call stop, but a parallel start or rebuild must fail promptly."""
+
+    from concurrent.futures import ThreadPoolExecutor
+    from houmao.agents.realm_controller.registry_storage import managed_lifecycle_lock
+
+    env = {HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR: str(tmp_path)}
+
+    def contender() -> None:
+        """Simulate another owner attempting to enter the same critical section."""
+        with managed_lifecycle_lock("selected", env=env):
+            pass
+
+    with ThreadPoolExecutor() as pool:
+        with managed_lifecycle_lock("selected", env=env):
+            contender()
+            with pytest.raises(SessionManifestError, match="busy"):
+                pool.submit(contender).result(timeout=2)
+            with managed_lifecycle_lock("other", env=env):
+                pass
+        pool.submit(contender).result(timeout=2)
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_pending_web_removal_fences_refresh_and_other_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purge: bool
+) -> None:
+    """Only a matching, owner-private receipt can complete deletion of a Web manifest."""
+
+    from houmao.agents.realm_controller import registry_storage as storage
+    from houmao.srv_ctrl.commands.runtime_cleanup import _build_retired_registry_record_for_cleanup
+
+    monkeypatch.setenv(HOUMAO_GLOBAL_REGISTRY_DIR_ENV_VAR, str(tmp_path / "registry"))
+    root = tmp_path / "sessions" / "kimi_web" / "run"
+    root.mkdir(parents=True)
+    manifest = root / "manifest.json"
+    record = _sample_lifecycle_record(lifecycle_state="stopped")
+    record = record.model_copy(
+        update={
+            "identity": RegistryIdentityV1(tool="kimi", backend="kimi_web"),
+            "mode": "web",
+            "runtime": record.runtime.model_copy(
+                update={"manifest_path": str(manifest), "session_root": str(root)}
+            ),
+        }
+    )
+    manifest.write_text(
+        json.dumps(
+            {
+                "mode": "web",
+                "backend": "kimi_web",
+                "agent_id": record.agent_id,
+                "registry_generation_id": record.generation_id,
+                "backend_state": {},
+            }
+        )
+    )
+    record = storage.publish_managed_agent_record(record)
+    retired = None if purge else _build_retired_registry_record_for_cleanup(record)
+    storage.prepare_managed_removal(record, root, purge=purge)
+    receipt = storage._pending_removal_path(record.agent_id)
+    assert receipt.stat().st_mode & 0o077 == 0
+    with pytest.raises(SessionManifestError, match="pending"):
+        with storage.managed_lifecycle_lock(record.agent_id):
+            pytest.fail("A new lifecycle operation acquired a reserved agent")
+    with storage._managed_agent_record_lock(record.agent_id, env=None):
+        with pytest.raises(SessionManifestError, match="busy"):
+            storage.finish_committed_removal(record.agent_id, purge=purge)
+    with pytest.raises(SessionManifestError, match="pending"):
+        storage.publish_managed_agent_record(record)
+    with pytest.raises(SessionManifestError, match="pending"):
+        storage.remove_managed_agent_record(record.agent_id)
+    with pytest.raises(SessionManifestError, match="verified"):
+        storage.finalize_managed_removal(record, root, retired=retired)
+    manifest.unlink()
+    root.rmdir()
+    receipt.chmod(0o644)
+    with pytest.raises(SessionManifestError, match="Unsafe"):
+        storage.finalize_managed_removal(record, root, retired=retired)
+    receipt.chmod(0o600)
+    changed = record.model_copy(update={"agent_name": "other"})
+    target = storage.record_path_for_agent_id(record.agent_id)
+    target.write_text(changed.model_dump_json())
+    with pytest.raises(SessionManifestError, match="changed"):
+        storage.finalize_managed_removal(record, root, retired=retired)
+    assert storage.load_managed_agent_record_by_agent_id(record.agent_id) == changed
+    target.write_text(record.model_dump_json())
+    storage.finalize_managed_removal(record, root, retired=retired)
+    assert storage.load_managed_agent_record_by_agent_id(record.agent_id) == retired
+    assert not receipt.exists()
+    with pytest.raises(SessionManifestError, match="stale manifest"):
+        storage.publish_managed_agent_record(record)

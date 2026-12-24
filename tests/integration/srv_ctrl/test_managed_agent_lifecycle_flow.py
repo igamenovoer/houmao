@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
@@ -11,7 +10,6 @@ from pathlib import Path
 import pwd
 import shutil
 from tempfile import TemporaryDirectory
-from threading import Thread
 from typing import Any
 
 from click.testing import CliRunner
@@ -32,6 +30,7 @@ from houmao.execution.owner import OwnerPolicyV1, serve_stdio
 from houmao.execution.protocol import decode_response, encode_request
 from houmao.execution.tmux import TmuxObservationUnavailable, TmuxServer
 from houmao.srv_ctrl.commands.main import cli
+from tests.fixtures.cccc_registration import signed_registration
 
 
 def _invoke(*args: str) -> dict[str, Any]:
@@ -137,158 +136,10 @@ def socket_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pat
 def test_full_managed_agent_lifecycle_with_gateway_plugin_continuity(socket_root: Path) -> None:
     """Exercise create -> start -> stop -> rebuild -> start -> restart -> remove with plugins."""
 
-    pytest.importorskip("houmao_cccc")
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from houmao_cccc.service_auth import (
-        API_PATH,
-        PROOF_PURPOSE,
-        SERVER_PURPOSE,
-        Challenges,
-        encode,
-        public_key,
-        sign,
-    )
-
     agent_id = "lifecycle-e2e"
     scope = ["agents", "single", "--agent-id", agent_id]
-    service_id = "svc-lifecycle-e2e"
-    binding_id = "bind-lifecycle-e2e"
-    enrollment_id = "enroll-lifecycle-e2e"
-    server_priv = encode(Ed25519PrivateKey.generate().private_bytes_raw())
-    server_pub = public_key(server_priv)
-    client_priv = encode(Ed25519PrivateKey.generate().private_bytes_raw())
-    client_pub = public_key(client_priv)
-    identity = {
-        "group_id": "group-e2e",
-        "group_generation": "group-gen-1",
-        "actor_id": "reviewer",
-        "actor_generation": "gen-1",
-    }
-    binding_doc = {"binding_id": binding_id, "agent_id": agent_id, **identity}
-    challenges = Challenges()
-    plugin_calls: list[str] = []
-
-    class Receiver(BaseHTTPRequestHandler):
-        """Speak the signed CCCC v1 challenge/RPC protocol for gateway plugin continuity."""
-
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-            """Write one JSON response."""
-
-            raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_GET(self) -> None:
-            """Serve public CCCC service identity metadata."""
-
-            if self.path == f"{API_PATH}/identity":
-                self._send_json(
-                    200,
-                    {
-                        "service_id": service_id,
-                        "protocol_version": 1,
-                        "incarnation": challenges.incarnation,
-                    },
-                )
-                return
-            self._send_json(404, {"error": "not_found"})
-
-        def do_POST(self) -> None:
-            """Issue signed challenges and answer authenticated binding RPC calls."""
-
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if self.path == f"{API_PATH}/challenge":
-                challenge = challenges.issue(
-                    service_id,
-                    PROOF_PURPOSE,
-                    body["target"],
-                    client_pub,
-                    enrollment_id=enrollment_id,
-                    binding=binding_doc,
-                    enrollment_revision=1,
-                )
-                signature = sign(server_priv, {"purpose": SERVER_PURPOSE, "challenge": challenge})
-                self._send_json(200, {"challenge": challenge, "signature": signature})
-                return
-            if self.path == f"{API_PATH}/rpc":
-                operation = str(body.get("operation", ""))
-                plugin_calls.append(operation)
-                if operation == "binding":
-                    self._send_json(
-                        200,
-                        {"ok": True, "result": {"protocol_version": 2, **identity}},
-                    )
-                    return
-                if operation == "capabilities":
-                    self._send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "result": {
-                                "protocol_version": 2,
-                                "operations": ["binding", "capabilities", "events"],
-                            },
-                        },
-                    )
-                    return
-                self._send_json(200, {"ok": True, "result": {"events": [], "cursor": "0"}})
-                return
-            self._send_json(404, {"ok": False, "error": {"code": "not_found"}})
-
-        def log_message(self, format: str, *args: object) -> None:
-            """Suppress HTTP server logging during pytest runs."""
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as receiver:
-        thread = Thread(target=receiver.serve_forever, daemon=True)
-        thread.start()
+    with signed_registration(socket_root, agent_id) as (plugins_config, _, plugin_calls):
         try:
-            endpoint = f"http://127.0.0.1:{receiver.server_port}"
-            credential = socket_root / "actor.json"
-            credential.write_text(
-                json.dumps(
-                    {
-                        "agent_id": agent_id,
-                        "endpoint": endpoint,
-                        "service_id": service_id,
-                        "binding_id": binding_id,
-                        "enrollment_id": enrollment_id,
-                        "private_key": client_priv,
-                        "server_public_key": server_pub,
-                        **identity,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            credential.chmod(0o600)
-            plugins_config = socket_root / "plugins.json"
-            plugins_config.write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "gateway": {
-                            "plugins": {
-                                "team": {
-                                    "implementation": "cccc",
-                                    "config": {
-                                        "endpoint": endpoint,
-                                        "service_id": service_id,
-                                        "binding_id": binding_id,
-                                        **identity,
-                                        "delivery": {"transport": "pull", "pull_interval": 0.25},
-                                    },
-                                    "credential_ref": {"file": str(credential)},
-                                }
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-
             # 1. Retired flags & non-live --env-set guardrails.
             code, out = _invoke_raw(
                 "project", "agents", "launch", "--profile", "review", "--reuse-home"
@@ -517,8 +368,6 @@ def test_full_managed_agent_lifecycle_with_gateway_plugin_continuity(socket_root
             assert "durable lifecycle memo" in memo_path.read_text(encoding="utf-8")
         finally:
             _invoke_raw(*scope, "remove", "--force", "--purge")
-            receiver.shutdown()
-            thread.join()
 
 
 def test_stdio_owner_create_start_stop_rebuild_restart_remove_lifecycle(

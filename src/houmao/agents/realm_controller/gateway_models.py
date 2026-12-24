@@ -1039,6 +1039,7 @@ class GatewayCurrentInstanceV1(_StrictGatewayModel):
     schema_version: int = Field(default=GATEWAY_CURRENT_INSTANCE_SCHEMA_VERSION)
     protocol_version: GatewayProtocolVersion = Field(default=GATEWAY_PROTOCOL_VERSION)
     pid: int
+    process_birth_token: str | None = Field(default=None, min_length=1)
     host: GatewayHost
     port: int
     execution_mode: GatewayCurrentExecutionMode = Field(default="detached_process")
