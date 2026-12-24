@@ -4,6 +4,28 @@ This changelog tracks published Houmao releases.
 
 The entries below summarize user-visible changes from the tagged release history rather than listing every commit verbatim.
 
+## [3.3.2] - 2026-12-24
+
+### Fixed
+
+- **Managed agent recovery after tmux loss.** After a session disappears or the owner confirms that a Houmao-managed server exited, `stop` and `restart` can shut down the verified gateway and provider. Restart preserves the agent ID, home, memory, and socket. A clean rollback leaves the stopped agent ready for a later `start`. [Issue #110](https://github.com/igamenovoer/houmao/issues/110)
+- **Web removal on a fresh registry.** Removing a stopped agent retires its record even after the session manifest is gone. With `--purge`, removal deletes the record. A matching retry can finish an interrupted registry update while protecting a replacement agent.
+- **Kimi Web startup.** The supervisor uses `KIMI_CODE_HOME` independently of `DSH_HOME` and reports home preparation errors without exposing credentials.
+
+### Changed
+
+- **Shell scripts.** Selected-agent `start`, `stop`, and `restart` now exit 1 when the action returns `success: false`. JSON output still contains one result with the failure detail.
+- **Existing sessions.** Stop active agents with the version that launched them before upgrading. Older records can lack the process identity needed to verify shutdown. Houmao blocks recovery if it cannot establish ownership or confirm server exit.
+
+### Installation
+
+```bash
+uv tool install 'houmao==3.3.2'
+npx skills add https://github.com/igamenovoer/houmao-skills#v3.3.2
+```
+
+[Compare v3.3.1 and v3.3.2](https://github.com/igamenovoer/houmao/compare/v3.3.1...v3.3.2)
+
 ## [3.3.1] - 2026-12-24
 
 ### Fixed
